@@ -1,0 +1,59 @@
+module example::systems13 where
+  /// aos-to-soa: particles stored as one column per field.
+  @[layout(soa)]
+  structure Particle where
+    x : Int
+    y : Int
+    vx : Int
+    vy : Int
+
+  total fn fill (1 a : Array Particle) (n : Nat) (i : Nat) : Array Particle
+    decreases n - i
+    = if i ≥ n then a
+      else fill (array_set a i (Particle.mk i (i + 1) 1 2)) n (i + 1)
+
+  total fn sumX (a : Array Particle) (i : Nat) (acc : Int) : Int
+    decreases array_len a - i
+    = if i ≥ array_len a then acc else sumX a (i + 1) (acc +% (array_get a i).x)
+
+  /// field-hotness: the scanned fields move to the record's first line.
+  @[hot_fields(vx, x)]
+  structure Body where
+    id : Int
+    x : Int
+    flags : Int
+    vx : Int
+
+  total fn speed (b : Body) : Int = b.vx + b.x
+
+  /// tagged-repr: a small optional count fits one word (Absent is 0).
+  @[layout(tagged)]
+  data Small where
+    Absent : Small
+    Present : {v : Int | 1 ≤ v ∧ v ≤ 1000} -> Small
+
+  total fn orZero (s : Small) : Int
+    = match s with
+      | Absent => 0
+      | Present v => v
+
+  /// footprint-grade: the arena bytes of one call are bounded.
+  total fn sumAll (a : Array Int) (i : Nat) (acc : Int) : Int
+    decreases array_len a - i
+    = if i ≥ array_len a then acc else sumAll a (i + 1) (acc +% array_get a i)
+
+  @[footprint(128)]
+  fn table : Int =
+    let t = array_new 8 3 in
+    sumAll t 0 0
+
+  fn particles (n : Nat) : Int =
+    let a = fill (array_new n (Particle.mk 0 0 0 0)) n 0 in
+    sumX a 0 0
+
+  /// zero-copy-lower: the greeting is written in parts, never joined.
+  fn greet (name : String) : Unit = println (string_concat "hello, " name)
+
+  fn main : Int =
+    let u = greet "world" in
+    particles 8 + table + speed (Body.mk 1 2 3 4) + orZero (Present 5)

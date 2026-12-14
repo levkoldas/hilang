@@ -1,0 +1,37 @@
+/// Length-indexed vectors: `Vect n a` holds exactly n values of type a.
+module std::vect where
+  @[open] import std::list
+
+  data Vect (n : Nat) (a : Type) where
+    VNil : Vect 0 a
+    VCons : a -> Vect n a -> Vect (n + 1) a
+
+  /// The first element of a non-empty vector (no runtime check: the index
+  /// rules out the empty vector).
+  total fn vhead (xs : Vect (n + 1) a) : a
+    = match xs with
+      | VCons y ys => y
+
+  /// All but the first element.
+  total fn vtail (xs : Vect (n + 1) a) : Vect n a
+    = match xs with
+      | VCons y ys => ys
+
+  /// f applied to each element; the length is unchanged.
+  total fn vmap (f : a -> b) (xs : Vect n a) : Vect n b
+    = match xs with
+      | VNil => VNil
+      | VCons y ys => VCons (f y) (vmap f ys)
+
+  /// The sum of a vector of integers.
+  total fn vsum (xs : Vect n Int) : Int
+    = match xs with
+      | VNil => 0
+      | VCons y ys => y + vsum ys
+
+  /// The elements as a list.
+  total fn vtoList (xs : Vect n a) : List a
+    = match xs with
+      | VNil => Nil
+      | VCons y ys => Cons y (vtoList ys)
+

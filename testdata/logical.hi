@@ -1,0 +1,4 @@
+module example::logical where
+
+  total fn run (n : Int) : Int
+    = if ((n ≡ 5) || (n ≡ 4)) && (n ≤ 9) then n else 1

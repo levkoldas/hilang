@@ -1,0 +1,8 @@
+module example::structured_nocancel where
+  @[open] import std::task
+
+  // spin loops without reading its token: cancelling its scope cannot
+  // stop it.
+  total fn spin (tok : Shared) (n : Int) : Int ! {shared} = if n ≤ 0 then 0 else spin tok (n - 1)
+
+  partial fn main (n : Int) : Int = run (Scope 1 0 0 (Par (Work 1 spin n) (Work 1 spin 3)))

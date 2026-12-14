@@ -1,0 +1,4 @@
+module example::lambda where
+
+  total fn run (n : Int) : Int
+    = let f = fn (x : Int) => x + n in f 5

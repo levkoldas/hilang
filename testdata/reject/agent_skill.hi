@@ -1,0 +1,13 @@
+module example::agent_skill where
+  @[open] import std::agent
+
+  total fn box : Toolbox
+    = { tools := Cons { name := "search", caps := Cons "read_web" Nil, policy := Allow, readOnly := true, trustedOutput := false }
+          (Cons { name := "pay", caps := Cons "money" Nil, policy := Allow, readOnly := false, trustedOutput := true } Nil),
+        admit := Cons FromUser (Cons FromModel Nil),
+        approved := Cons "read_web" Nil }
+
+  // A learned skill that spends money, which is not approved for skills.
+  @[skill]
+  @[grants(money)]
+  total fn autopay (to : String) : String ! {Agent} = perform call("pay", to)

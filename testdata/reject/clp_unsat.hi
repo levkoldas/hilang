@@ -1,0 +1,11 @@
+/// x + y = 20 with both digits has no solution: solve-lower rejects the
+/// problem at its perform.
+module example::clp_unsat where
+  @[open] import std::solve
+
+  total fn impossible : Problem
+    = { domains := Cons { name := "x", lo := 0, hi := 9 } (Cons { name := "y", lo := 0, hi := 9 } Nil),
+        constraints := Cons (Linear (Cons { coeff := 1, var := "x" } (Cons { coeff := 1, var := "y" } Nil)) Equal 20) Nil,
+        minimize := Nil, budget := 1000 }
+
+  total fn answer : List Int ! {Solve} = perform solve(impossible)

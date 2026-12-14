@@ -1,0 +1,10 @@
+/// Automatic differentiation as an effect (§15.4). `jvp f x dx` is the
+/// derivative of f at x along the tangent dx (forward mode: a
+/// Jacobian-vector product), `jvp2 f x y dx dy` that of a binary f along
+/// (dx, dy); f is a `@[grad]` function of Float parameters. The compiler
+/// handles the effect: ad-lower generates the derivative code of every
+/// `@[grad]` function, checks it against finite differences, and replaces
+/// each operation by a call of it, so no handler, no row label and no
+/// operation remain (the effect is native: its handler is the compiler).
+module std::ad where
+  @[native] effect AD { jvp : (Float -> Float) -> Float -> Float -> Float; jvp2 : (Float -> Float -> Float) -> Float -> Float -> Float -> Float -> Float }

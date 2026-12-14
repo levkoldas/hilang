@@ -1,0 +1,163 @@
+/// Persistent maps from Int keys to Int values: binary search trees whose
+/// updates copy only the path to the changed node, so every earlier
+/// version stays valid and shares the rest of its structure. Nodes live in
+/// the region of the computation that builds them.
+///
+/// `Persistent DS M` is the measured family: a persistent structure of
+/// shape DS (here `MapDS`, a search tree) whose every node caches the
+/// measure M of its subtree, an instance of the class `Measured` (a monoid
+/// with the measure of one binding). The cache makes the measure of any
+/// version O(1) and is kept by the smart constructor `bin`; the compiler's
+/// finger-tree-invariant-check rejects a node built around it, and
+/// measure-index-check requires the monoid laws of every instance.
+module std::persistent where
+  @[open] import std::option
+
+  data PMap where
+    Leaf : PMap
+    Node : PMap -> Int -> Int -> PMap -> PMap
+
+  /// The empty map.
+  total fn empty : PMap = Leaf
+
+  /// The map with k bound to v (a new version; m is unchanged).
+  total fn insert (k : Int) (v : Int) (m : PMap) : PMap
+    = match m with
+      | Leaf => Node Leaf k v Leaf
+      | Node l key val r =>
+          if k < key then Node (insert k v l) key val r
+          else if k > key then Node l key val (insert k v r)
+          else Node l key v r
+
+  /// The value bound to k, if any.
+  total fn lookup (k : Int) (m : PMap) : Option Int
+    = match m with
+      | Leaf => None
+      | Node l key val r =>
+          if k < key then lookup k l
+          else if k > key then lookup k r
+          else Some val
+
+  /// The number of bindings.
+  total fn bindings (m : PMap) : Nat
+    = match m with
+      | Leaf => 0
+      | Node l key val r => bindings l + 1 + bindings r
+
+  /// Whether k is bound.
+  total fn member (k : Int) (m : PMap) : Bool = isSome (lookup k m)
+
+  // Laws, proved by induction on the map.
+  theorem lookup_insert (k : Int) (v : Int) (m : PMap) : lookup k (insert k v m) = Some v := by { induction m }
+  theorem insert_insert (k : Int) (v : Int) (w : Int) (m : PMap) : insert k v (insert k w m) = insert k v m := by { induction m }
+
+
+  /// A monoid of measures with the measure of one binding.
+  class Measured (m : Type) where
+    measureOf : Int -> Int -> m
+    mcombine : m -> m -> m
+    mzero : m
+
+  /// The number of bindings.
+  structure Size where
+    size : Int
+
+  /// The sum of the bound values.
+  structure Total where
+    sum : Int
+
+  instance sizeMeasured : Measured Size where
+    measureOf k v = { size := 1 }
+    mcombine a b = { size := a.size + b.size }
+    mzero = { size := 0 }
+
+  instance totalMeasured : Measured Total where
+    measureOf k v = { sum := v }
+    mcombine a b = { sum := a.sum + b.sum }
+    mzero = { sum := 0 }
+
+  /// The class laws, stated for an instance: combining is associative and
+  /// mzero is its unit.
+  total fn combineLeft [i : Measured m] (a : m) (b : m) (c : m) : m = mcombine (mcombine a b) c
+  total fn combineRight [i : Measured m] (a : m) (b : m) (c : m) : m = mcombine a (mcombine b c)
+  total fn combineUnit [i : Measured m] (a : m) : m = mcombine mzero a
+
+  theorem size_assoc (a : Size) (b : Size) (c : Size) : combineLeft sizeMeasured a b c = combineRight sizeMeasured a b c := by { simp }
+  theorem size_unit (a : Size) : combineUnit sizeMeasured a = a := by { cases a }
+  theorem total_assoc (a : Total) (b : Total) (c : Total) : combineLeft totalMeasured a b c = combineRight totalMeasured a b c := by { simp }
+  theorem total_unit (a : Total) : combineUnit totalMeasured a = a := by { cases a }
+
+  /// The shape of a search tree from keys to values.
+  data MapDS where
+    MapShape : MapDS
+
+  /// A persistent structure of shape DS whose nodes cache their measure M.
+  data Persistent (DS : Type) (M : Type) where
+    Tip : Persistent DS M
+    Bin : Persistent DS M -> Int -> Int -> M -> Persistent DS M -> Persistent DS M
+
+  /// The measure of a version, read from its root.
+  total fn pmeasure [i : Measured m] (t : Persistent ds m) : m
+    = match t with
+      | Tip => mzero
+      | Bin l k v c r => c
+
+  /// A node with its measure computed from its children (the only way the
+  /// library builds one).
+  total fn bin [i : Measured m] (l : Persistent ds m) (k : Int) (v : Int) (r : Persistent ds m) : Persistent ds m
+    = Bin l k v (mcombine (mcombine (pmeasure l) (measureOf k v)) (pmeasure r)) r
+
+  /// The empty version.
+  total fn pempty : Persistent ds m = Tip
+
+  /// A new version with k bound to v; t is unchanged and shares every
+  /// node off the path to k.
+  total fn pinsert [i : Measured m] (k : Int) (v : Int) (t : Persistent MapDS m) : Persistent MapDS m
+    = match t with
+      | Tip => bin Tip k v Tip
+      | Bin l key val c r =>
+          if k < key then bin (pinsert k v l) key val r
+          else if k > key then bin l key val (pinsert k v r)
+          else bin l key v r
+
+  /// The value bound to k in a version, if any.
+  total fn plookup (k : Int) (t : Persistent MapDS m) : Option Int
+    = match t with
+      | Tip => None
+      | Bin l key val c r =>
+          if k < key then plookup k l
+          else if k > key then plookup k r
+          else Some val
+
+  /// The measure recomputed from the bindings (what the cache stands for).
+  total fn remeasure [i : Measured m] (t : Persistent ds m) : m
+    = match t with
+      | Tip => mzero
+      | Bin l k v c r => mcombine (mcombine (remeasure l) (measureOf k v)) (remeasure r)
+
+  // Laws of the measured family.
+  theorem plookup_pinsert (k : Int) (v : Int) (t : Persistent MapDS Size) : plookup k (pinsert sizeMeasured k v t) = Some v := by { induction t }
+  theorem pmeasure_bin (l : Persistent MapDS Size) (k : Int) (v : Int) (r : Persistent MapDS Size) : pmeasure sizeMeasured (bin sizeMeasured l k v r) = combineLeft sizeMeasured (pmeasure sizeMeasured l) (pmeasure sizeMeasured (bin sizeMeasured Tip k v Tip)) (pmeasure sizeMeasured r) := by { simp }
+
+  /// The update histories the compiler checks (§34.3): a 32-way persistent
+  /// vector (`push`, `assoc`, named `snapshot`s, transient batches between
+  /// `beginBatch` and `endBatch`), a measured finger tree (`cons`, `snoc`),
+  /// shared cells with ghost ownership (`cell` names its owner, `mutate`
+  /// the writer) and a persistent-memory history (`pwrite`, `pflush`,
+  /// `pfence`, `complete`, `crash`).
+  effect Persist {
+    push : Int -> Unit;
+    assoc : Nat -> Int -> Unit;
+    snapshot : String -> Unit;
+    beginBatch : Unit -> Unit;
+    endBatch : Unit -> Unit;
+    cons : Int -> Unit;
+    snoc : Int -> Unit;
+    cell : String -> String -> Unit;
+    mutate : String -> String -> Unit;
+    pwrite : Nat -> Unit;
+    pflush : Nat -> Unit;
+    pfence : Unit -> Unit;
+    complete : Nat -> Unit;
+    crash : Unit -> Unit
+  }

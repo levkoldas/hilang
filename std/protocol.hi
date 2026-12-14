@@ -1,0 +1,56 @@
+/// Security protocols in the symbolic Dolev–Yao model (§44): messages,
+/// roles and claims as data, checked against an attacker who controls the
+/// network, and executable implementations checked against them.
+module std::protocol where
+  @[open] import std::list
+
+  /// A message term. `Name` is an atom: a public constant, or a fresh or
+  /// long-term secret the protocol declares; the other constructors are
+  /// pairing, symmetric encryption `Enc key msg`, asymmetric encryption
+  /// `AEnc (Pk k) msg`, public keys, hashing and Diffie–Hellman
+  /// exponentiation (exp(exp(g, x), y) = exp(exp(g, y), x)).
+  data Msg where
+    Name : String -> Msg
+    Pair : Msg -> Msg -> Msg
+    Enc : Msg -> Msg -> Msg
+    AEnc : Msg -> Msg -> Msg
+    Pk : Msg -> Msg
+    Hash : Msg -> Msg
+    Exp : Msg -> Msg -> Msg
+
+  /// The steps of a role, each followed by the rest: sending and
+  /// receiving over the public network, authentication events (injective
+  /// agreement of `End e t` on a prior `Begin e t`), and a conditional
+  /// `Branch yes no rest` whose two arms must look alike to the attacker.
+  data Steps where
+    Stop : Steps
+    Send : Msg -> Steps -> Steps
+    Recv : Msg -> Steps -> Steps
+    Begin : String -> Msg -> Steps -> Steps
+    End : String -> Msg -> Steps -> Steps
+    Branch : Steps -> Steps -> Steps -> Steps
+
+  /// A role: its name and steps.
+  structure Role where
+    name : String
+    steps : Steps
+
+  /// A protocol `crypto_protocol<Model, Adversary>`: the names fresh per
+  /// session and the long-term keys (both secret), what the attacker knows
+  /// initially, the secrecy claims and the roles.
+  structure SecurityProtocol where
+    fresh : List String
+    longterm : List String
+    known : List Msg
+    secrets : List Msg
+    roles : List Role
+
+  /// `verify p` declares a protocol model; an implementation of a role
+  /// starts with `implement "role"` and exchanges messages with `transmit`
+  /// and `receive`.
+  effect CryptoProtocol {
+    verify : SecurityProtocol -> Unit;
+    implement : String -> Unit;
+    transmit : Msg -> Unit;
+    receive : Unit -> Msg
+  }

@@ -1,0 +1,8 @@
+/// A token the module builds itself: provenance that no base tuple was
+/// issued, so forgery-prevent rejects it.
+module example::prov_forged where
+  @[open] import std::provenance
+
+  total fn audit : Token ! {Lineage}
+    = let a = perform insert("Emp", Cons "ann" Nil) in
+      Issued 7

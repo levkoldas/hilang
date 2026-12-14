@@ -1,0 +1,3 @@
+module example::search where
+  total fn main : Int
+    = 7 + 5

@@ -1,0 +1,6 @@
+module example::refine where
+
+  total fn run (n : Int) : Int
+    requires n ≥ 2
+    ensures n ≥ 1
+    = n

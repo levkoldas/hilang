@@ -1,0 +1,10 @@
+module example::llm_schema where
+  @[open] import std::llm
+
+  // qty < max with qty ≥ 10 and max ≤ 5: no object satisfies the schema.
+  total fn order : Schema
+    = { name := "Order",
+        fields := Cons { name := "qty", kind := Bounded 10 20 } (Cons { name := "max", kind := Bounded 1 5 } Nil),
+        constraints := Cons { left := "qty", relation := Below, right := "max" } Nil }
+
+  total fn extractor : Unit ! {LLM} = perform schema(order)

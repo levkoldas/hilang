@@ -1,0 +1,34 @@
+/// Firmware for an energy-harvesting sensor node (§18.9): a synchronous
+/// controller, its reactors, an intermittent task chain and a filter
+/// polynomial with its error specification.
+module example::firmware where
+  @[open] import std::list
+  @[open] import std::embedded
+
+  /// err = setpoint − sensor; the accumulator reads its own previous value.
+  total fn controller : Unit ! {Embedded}
+    = let a = perform equation({ var := "err", clock := "base", reads := Cons (Now "setpoint") (Cons (Now "sensor") Nil) }) in
+      let b = perform equation({ var := "acc", clock := "base", reads := Cons (Pre "acc") (Cons (Now "err") Nil) }) in
+      let c = perform equation({ var := "out", clock := "fast", reads := Cons (Now "acc") (Cons (Now "err") Nil) }) in
+      let d = perform reaction({ name := "sample", priority := 0, wcet := 50, after := Nil }) in
+      let e = perform reaction({ name := "control", priority := 1, wcet := 120, after := Cons "sample" Nil }) in
+      let f = perform reaction({ name := "actuate", priority := 2, wcet := 30, after := Cons "control" Nil }) in
+      perform reaction({ name := "log", priority := 5, wcet := 40, after := Cons "sample" Nil })
+
+  /// Read, filter, update and send, on a 100 µJ capacitor.
+  total fn sensing : Unit ! {Embedded}
+    = let a = perform harvest({ capacitor := 100, checkpoint := 10 }) in
+      let b = perform task({ name := "read", energy := 30, reads := Cons "adc" Nil, writes := Cons "buf" Nil }) in
+      let c = perform task({ name := "filter", energy := 40, reads := Cons "buf" Nil, writes := Cons "flt" Nil }) in
+      let d = perform task({ name := "update", energy := 25, reads := Cons "state" (Cons "flt" Nil), writes := Cons "state" Nil }) in
+      perform task({ name := "send", energy := 50, reads := Cons "state" Nil, writes := Cons "radio" Nil })
+
+  /// The filter polynomial a·b + c.
+  total fn poly (a : Float) (b : Float) (c : Float) : Float = a * b + c
+
+  total fn polySpec : FpSpec (Float -> Float -> Float -> Float)
+    = { function := poly,
+        ranges := Cons { lo := -1000, hi := 1000 } (Cons { lo := 0, hi := 2000 } (Cons { lo := -500, hi := 500 } Nil)),
+        tolerance := 1000000 }
+
+  fn main : Int = 0

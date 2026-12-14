@@ -1,0 +1,22 @@
+module example::boot_unsealed where
+  data Driver where
+    VirtioBlk : Driver
+
+  data Artifact where
+    Hex0 : Artifact
+    Cc0 : Artifact
+
+  data Rung where
+    Stage0 : Rung
+
+  data Trust where
+    Verified : Trust
+
+  effect Boot { provider : String -> Driver -> Int; driver : Driver -> Int -> Int; rung : Rung -> Artifact -> Artifact -> Int -> Trust -> Int; seed : Artifact -> String -> Int; artifact : Artifact -> Rung -> String -> Int }
+
+  total fn main (n : Int) : Int = let u = println n in n
+
+  // No driver provides stdout, and cc0's recorded hash is not the one
+  // its rung computes from the seed.
+  total fn image : Int
+    = let a = perform provider("Io.read", VirtioBlk) in let b = perform driver(VirtioBlk, 1024) in let c = perform seed(Hex0, "5eed") in let d = perform rung(Stage0, Hex0, Cc0, 5, Verified) in perform artifact(Cc0, Stage0, "0000000000000000000000000000000000000000000000000000000000000000")

@@ -1,0 +1,15 @@
+/// A law swapping the arguments: no path order orients plus Z x → plus
+/// x Z, so rewriting with it may not terminate. rewrite-termination-check
+/// rejects the law.
+module example::trs_commute where
+  data N where
+    Z : N
+    S : N -> N
+
+  @[rewrite]
+  total fn plus (x : N) (y : N) : N
+    = match x with
+      | Z => y
+      | S p => S (plus p y)
+
+  @[law] theorem plus_swap (x : N) : plus Z x = plus x Z := by { induction x }

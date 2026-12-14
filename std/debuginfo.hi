@@ -1,0 +1,30 @@
+/// Debugging optimized code (§26.4): the optimization record of a
+/// function's instructions, as data. The debuginfo passes propagate source
+/// locations through the record, verify the final line table, emit ghost
+/// state for debuggers and measure stepping quality.
+module std::debuginfo where
+  @[open] import std::list
+
+  /// A source line.
+  structure SourceLoc where
+    file : String
+    line : Nat
+
+  /// `loc i l`: instruction i comes from l; `merge pass is j`: the
+  /// instructions is combined into j; `move pass i` and `erase pass i`;
+  /// `optout x is`: variable x, optimized away, is recovered from the
+  /// instructions is; `final i`: i is in the binary; `ghost name f`: the
+  /// proof or grade function f is shown as a read-only variable; `step i`
+  /// and `expect l`: a debugger's steps and the source steps it should
+  /// show.
+  effect Debug {
+    loc : String -> SourceLoc -> Unit;
+    merge : String -> List String -> String -> Unit;
+    move : String -> String -> Unit;
+    erase : String -> String -> Unit;
+    optout : String -> List String -> Unit;
+    final : String -> Unit;
+    ghost : String -> (Int -> Int -> Bool) -> Unit;
+    step : String -> Unit;
+    expect : SourceLoc -> Unit
+  }

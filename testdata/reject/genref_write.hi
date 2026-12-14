@@ -1,0 +1,9 @@
+module reject::genref_write where
+  @[open] import std::genref
+
+  /// Writing a generation table directly could put a slot's generation
+  /// back, so a stale reference would pass its check.
+  total fn reset (gens : Array Int) (s : Int) : Int
+    = let r = genRef gens s in
+      let g = array_set gens s 0 in
+      genGet g g r

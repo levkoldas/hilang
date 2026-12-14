@@ -1,0 +1,82 @@
+/// Federated learning (§32.3): a training round is a protocol the server
+/// runs as the operations of `Federated`, in order — broadcast the model,
+/// let the clients train, clip their updates, add noise, collect the
+/// uploads, aggregate — each naming the round's configuration. Partial
+/// aggregates merge through the class `Mergeable`, a commutative monoid
+/// whose laws every instance proves; privacy spent is accounted against a
+/// `Budget`.
+module std::federated where
+  /// How the server combines the client updates.
+  data Aggregate where
+    SumAgg : Aggregate
+    MeanAgg : Aggregate
+    MedianAgg : Aggregate
+
+  /// A robust filter against Byzantine clients.
+  data Filter where
+    NoFilter : Filter
+    Krum : Filter
+    TrimmedMean : Filter
+    CoordinateMedian : Filter
+
+  /// A round's configuration: the clients taking part, the dropouts and
+  /// Byzantine clients it tolerates, the L2 clipping bound and the
+  /// Gaussian noise multiplier (thousandths; 0 is no noise), the Shamir
+  /// threshold of secure aggregation (0 is none), whether clients publish
+  /// commitments to their updates, the filter and the aggregate.
+  structure Round where
+    clients : Nat
+    dropouts : Nat
+    byzantine : Nat
+    clip : Nat
+    sigma : Nat
+    threshold : Nat
+    committed : Bool
+    filter : Filter
+    aggregate : Aggregate
+
+  /// A differential-privacy budget: ε in thousandths, δ in ppm.
+  structure Budget where
+    epsilon : Nat
+    delta : Nat
+
+  /// The server's protocol operations.
+  effect Federated { broadcast : Round -> (); train : Round -> (); clipUpdates : Round -> (); addNoise : Round -> (); upload : Round -> (); aggregate : Round -> (); account : Budget -> () }
+
+  /// A mergeable aggregation state: partial aggregates combine in any
+  /// grouping and order (a commutative monoid).
+  class Mergeable (s : Type) where
+    mempty : s
+    merge : s -> s -> s
+
+  /// The state of a sum.
+  structure SumState where
+    sumTotal : Int
+
+  /// The state of a mean: the sum and the count.
+  structure MeanState where
+    msum : Int
+    mcount : Int
+
+  instance sumMergeable : Mergeable SumState where
+    mempty = { sumTotal := 0 }
+    merge a b = { sumTotal := a.sumTotal + b.sumTotal }
+
+  instance meanMergeable : Mergeable MeanState where
+    mempty = { msum := 0, mcount := 0 }
+    merge a b = { msum := a.msum + b.msum, mcount := a.mcount + b.mcount }
+
+  /// The class laws, stated for an instance: merging is associative and
+  /// commutative and mempty is its unit.
+  total fn mergeLeft [i : Mergeable s] (a : s) (b : s) (c : s) : s = merge (merge a b) c
+  total fn mergeRight [i : Mergeable s] (a : s) (b : s) (c : s) : s = merge a (merge b c)
+  total fn mergeInOrder [i : Mergeable s] (a : s) (b : s) : s = merge a b
+  total fn mergeSwapped [i : Mergeable s] (a : s) (b : s) : s = merge b a
+  total fn mergeUnit [i : Mergeable s] (a : s) : s = merge mempty a
+
+  theorem sum_assoc (a : SumState) (b : SumState) (c : SumState) : mergeLeft sumMergeable a b c = mergeRight sumMergeable a b c := by { simp }
+  theorem sum_comm (a : SumState) (b : SumState) : mergeInOrder sumMergeable a b = mergeSwapped sumMergeable a b := by { simp }
+  theorem sum_unit (a : SumState) : mergeUnit sumMergeable a = a := by { cases a }
+  theorem mean_assoc (a : MeanState) (b : MeanState) (c : MeanState) : mergeLeft meanMergeable a b c = mergeRight meanMergeable a b c := by { simp }
+  theorem mean_comm (a : MeanState) (b : MeanState) : mergeInOrder meanMergeable a b = mergeSwapped meanMergeable a b := by { simp }
+  theorem mean_unit (a : MeanState) : mergeUnit meanMergeable a = a := by { cases a }

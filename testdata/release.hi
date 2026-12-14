@@ -1,0 +1,7 @@
+module example::release where
+  total fn peek (1 a : Array Int) : Int
+    = array_get a 0
+  total fn loop (i : Int) (acc : Int) : Int
+    = if i ≤ 0 then acc else loop (i - 1) (acc + peek (array_set (array_new 100000 0) 0 i))
+  total fn main : Int
+    = loop 50 0

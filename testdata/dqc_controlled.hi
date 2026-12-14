@@ -1,0 +1,12 @@
+module example::dqc_controlled where
+  @[open] import std::quantum
+
+  // Rejected by dqc-verify: a classically controlled CNOT between units 0
+  // and 1 has no TeleGate lowering.
+  total fn ctl (u : Unit) : Bool ! {Quantum, Net}
+    = match perform entangle(0, 1) with
+      | Both a b =>
+        let m = perform mz(perform h(perform qalloc(()))) in
+        let pair = if m then perform cnot(a, b) else Both a b in
+        match pair with
+        | Both a1 b1 => let x1 = perform mz(a1) in perform mz(b1)

@@ -1,0 +1,26 @@
+module example::mech_nonmonotone where
+  @[open] import std::mech
+
+  total fn highest (bids : List Int) (i : Int) (best : Int) (winner : Int) : Int
+    = match bids with
+      | Nil => winner
+      | Cons b rest => if b > best then highest rest (i + 1) b i else highest rest (i + 1) best winner
+
+  total fn mark (bids : List Int) (i : Int) (winner : Int) : List Bool
+    = match bids with
+      | Nil => Nil
+      | Cons b rest => Cons (i = winner) (mark rest (i + 1) winner)
+
+  /// The lowest bid from bidder i on (the earliest among equal bids).
+  total fn lowest (bids : List Int) (i : Int) (best : Int) (winner : Int) : Int
+    = match bids with
+      | Nil => winner
+      | Cons b rest => if b < best then lowest rest (i + 1) b i else lowest rest (i + 1) best winner
+
+  // The lowest bid wins: raising a bid can lose the item.
+  total fn lowBid (bids : List Int) : List Bool = mark bids 0 (lowest bids 0 100 0)
+
+  total fn sale : Mechanism
+    = { bidders := 2, items := 1, grid := 4, allocate := lowBid, payment := CriticalValue, ties := LowestIndex }
+
+  total fn auction : Unit ! {Market} = perform auction(sale)

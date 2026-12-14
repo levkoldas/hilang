@@ -1,0 +1,7 @@
+module example::rt_cycle where
+  @[open] import std::rt
+
+  // The feedback loop carries no initial token: nothing ever fires.
+  total fn sensors : Unit ! {RealTime}
+    = let a = perform channel({ source := "ctl", sink := "plant", produced := 1, consumed := 1, initial := 0, capacity := 2, overflow := Block, lossless := false }) in
+      perform channel({ source := "plant", sink := "ctl", produced := 1, consumed := 1, initial := 0, capacity := 2, overflow := Block, lossless := false })

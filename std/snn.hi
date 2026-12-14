@@ -1,0 +1,37 @@
+/// Spiking neural networks (§41): neuron dynamics, topology and inputs as
+/// data, so the compiler checks, maps and lowers the network a program
+/// declares.
+module std::snn where
+  @[open] import std::list
+
+  /// A leaky integrate-and-fire neuron: each time step its potential v
+  /// becomes `dynamics v` plus the step's input current; when it reaches
+  /// `threshold` the neuron fires and its potential resets to 0. The
+  /// dynamics is a total function on the 16-bit potential (a difference
+  /// equation), which the compiler checks on every potential.
+  structure Neuron where
+    threshold : Int
+    dynamics : Int -> Int
+
+  /// A synapse: a spike of neuron `pre` reaches neuron `post` `delay` steps
+  /// later as current `weight`.
+  structure Synapse where
+    pre : Nat
+    post : Nat
+    weight : Int
+    delay : Nat
+
+  /// An external input: `current` into `neuron` at time step `step`.
+  structure Stimulus where
+    neuron : Nat
+    current : Int
+    step : Nat
+
+  /// A network: its neurons (numbered from 0 in order), synapses and inputs.
+  structure SNN where
+    neurons : List Neuron
+    synapses : List Synapse
+    inputs : List Stimulus
+
+  /// `spiking net` declares the network the program runs (`snn<N, S, C>`).
+  effect Neural { spiking : SNN -> Unit }

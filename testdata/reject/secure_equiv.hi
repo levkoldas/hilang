@@ -1,0 +1,17 @@
+/// Rejected by contextual-eq-check: `doubled` asks once and `summed` asks
+/// twice, so a context sees a different interaction.
+module example::secure_equiv where
+  @[open] import std::secure
+
+  @[component]
+  @[equivalent(doubled)]
+  total fn summed : Int ! {Oracle}
+    = let x = perform ask(1) in
+      let y = perform ask(x) in
+      x + y
+
+  @[component]
+  total fn doubled : Int ! {Oracle}
+    = let x = perform ask(1) in x + x
+
+  fn main : Int = 0

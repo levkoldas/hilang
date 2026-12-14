@@ -1,0 +1,19 @@
+module example::bitcount where
+
+  // Bit counting and and-not: each is one instruction on a CPU with the
+  // matching extension (popcnt, lzcnt, bmi1; cssc; zbb) and a shift-and-mask
+  // sequence otherwise.
+  total fn bits (x : Int) : Int
+    = popcount x + 3 * clz x + 5 * ctz x
+
+  total fn andnot (a : Int) (b : Int) : Int
+    = a & (b ^ (0 - 1))
+
+  // Shifts by a computed count: shlx/sarx with BMI2, the count in CL
+  // otherwise.
+  total fn shifts (a : Int) (b : Int) : Int
+    = (a << b) + ((0 - a) >> (b + 1))
+
+  // k is the first command-line argument (0 when absent).
+  total fn main (k : Int) : Int
+    = bits 0 + bits (k + 255) + bits (0 - 1 - k) + bits ((k + 1) << 40) + andnot (k ^ 12345) (k + 77) + shifts (k + 3) (k & 7)

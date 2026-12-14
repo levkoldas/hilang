@@ -1,0 +1,11 @@
+module example::matrix_kernels where
+  total fn sum2 (a : Matrix, b : Matrix) : Matrix
+    = matrix_add a b
+
+  total fn prod2 (a : Matrix, b : Matrix) : Matrix
+    = matrix_mul a b
+
+  total fn main (n : Int) : Int
+    = let a = matrix_set (matrix_new 64 64) 1 2 n in
+      let b = matrix_set (matrix_new 64 64) 2 1 3 in
+      matrix_get (sum2 a b) 1 2 + matrix_get (prod2 a b) 1 1

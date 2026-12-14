@@ -1,0 +1,9 @@
+module example::consensus_small where
+  @[open] import std::consensus
+
+  effect Replicated (M : Type) { cluster : Consensus M Agreement -> Int }
+
+  // Two replicas cannot tolerate a crash: no majority survives it.
+  total fn pair : Consensus Crash Agreement = Cluster 2 1
+
+  total fn replicated : Int = perform cluster(pair)

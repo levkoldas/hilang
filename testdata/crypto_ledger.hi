@@ -1,0 +1,72 @@
+module example::crypto_ledger where
+  @[open] import std::consensus
+  @[open] import std::ledger
+  @[open] import std::stm
+
+  // ledger<State> (§17.4): accounts are constructors, every path keeps
+  // the balances non-negative and the supply conserved.
+  data Account where
+    Alice : Account
+    Bob : Account
+
+  effect Ledger { open : Account -> Int -> Int; transfer : Account -> Account -> Int -> Int; mint : Account -> Int -> Int; burn : Account -> Int -> Int }
+
+  total fn bank (big : Bool) : Int
+    = let a = perform open(Alice, 100) in let b = perform open(Bob, 20) in let c = (if big then perform transfer(Alice, Bob, 90) else perform transfer(Bob, Alice, 20)) in let d = perform mint(Bob, 5) in perform burn(Bob, 5)
+
+  // Assets are linear: handing one over consumes it.
+  total fn handOver (1 a : Asset) (to : Int) : Int = owner (give a to)
+
+  // A multiparty protocol and the messages one run records.
+  data Role where
+    Client : Role
+    Server : Role
+    Db : Role
+
+  data Label where
+    Req : Label
+    Query : Label
+    Rows : Label
+    Resp : Label
+
+  data Global where
+    Msg : Role -> Role -> Label -> Global -> Global
+    End : Global
+
+  effect Session { global : Global -> Int; sent : Role -> Role -> Label -> Int }
+
+  total fn rpc : Int
+    = let p = perform global(Msg Client Server Req (Msg Server Db Query (Msg Db Server Rows (Msg Server Client Resp End)))) in let a = perform sent(Client, Server, Req) in let b = perform sent(Server, Db, Query) in let c = perform sent(Db, Server, Rows) in perform sent(Server, Client, Resp)
+
+  // A replicated ledger: three replicas tolerate one crash.
+  effect Replicated (M : Type) { cluster : Consensus M Agreement -> Int }
+
+  total fn cluster3 : Consensus Crash Agreement = Cluster 3 1
+
+  total fn replicated : Int = perform cluster(cluster3)
+
+  // Deterministic parallelism: the two tasks share word 0 only through
+  // atomic_add, and each writes its own word.
+  total fn tally (s : Shared) (slot : Int) (n : Int) : Int
+    = if n ≤ 0 then 0 else let a = atomic_add s 0 1 in tally s slot (n - 1)
+
+  total fn left (s : Shared) (n : Int) : Int = let u = atomic_set s 1 n in tally s 1 n
+
+  total fn right (s : Shared) (n : Int) : Int = let u = atomic_set s 2 n in tally s 2 n
+
+  @[deterministic]
+  total fn count (n : Int) : Int
+    = let s = shared_new 3 in let a = spawn (fn (k : Int) => left s k) n in let b = spawn (fn (k : Int) => right s k) n in let x = join a in let y = join b in atomic_get s 0 + atomic_get s 1 + atomic_get s 2
+
+  // Transactions over TVars (std::stm): transfers between TVars 0 and 1
+  // run under one lock word; reading TVar 2 alone needs none.
+  total fn move (amt : Int) : Int ! {Stm}
+    = let a = perform load(0) in let b = perform load(1) in let u = perform store(0, a - amt) in let v = perform store(1, b + amt) in a
+
+  total fn audit (u : Int) : Int ! {Stm} = perform load(2)
+
+  partial fn worker (s : Shared) (n : Int) : Int
+    = if n ≤ 0 then 0 else let r = handle memory s with move 1 in let q = handle memory s with audit 0 in worker s (n - 1)
+
+  partial fn main (n : Int) : Int
+    = let s = tvars 3 in let w = handle memory s with perform store(0, 1000) in let t1 = spawn (fn (k : Int) => worker s k) (100 * n) in let t2 = spawn (fn (k : Int) => worker s k) (100 * n) in let r1 = join t1 in let r2 = join t2 in peek s 0 + peek s 1 + peek s 1 / 100 + count n

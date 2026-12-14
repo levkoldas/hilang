@@ -1,0 +1,52 @@
+/// A programmable switch and an auction (§28.4): an IPv4 parser with its
+/// specification, an ACL table whose tunnel entry recirculates the
+/// decapsulated packet and whose allowed traffic is rate-limited by a
+/// register, and a sealed-bid auction with a reserve price whose
+/// allocation rule is HILANG code.
+module example::switch where
+  @[open] import std::p4
+  @[open] import std::mech
+
+  total fn ipv4Impl : Parser
+    = { name := "impl",
+        states := Cons { name := "start", extract := "eth", select := Cons { value := 2048, next := Goto "ip" } Nil, otherwise := Reject }
+          (Cons { name := "ip", extract := "proto", select := Cons { value := 6, next := Accept } (Cons { value := 17, next := Accept } Nil), otherwise := Reject } Nil) }
+
+  total fn ipv4Spec : Parser
+    = { name := "spec",
+        states := Cons { name := "start", extract := "eth", select := Cons { value := 2048, next := Goto "l3" } Nil, otherwise := Reject }
+          (Cons { name := "l3", extract := "proto", select := Cons { value := 6, next := Accept } (Cons { value := 17, next := Accept } Nil), otherwise := Reject } Nil) }
+
+  total fn router : Pipeline
+    = { parsers := Cons ipv4Impl (Cons ipv4Spec Nil),
+        tables := Cons { name := "acl", field := "dst", entries := Cons { key := 666, action := "deny" } (Cons { key := 7, action := "decap" } Nil), otherwise := "allow" } Nil,
+        actions := Cons { name := "deny", body := Cons Drop Nil }
+          (Cons { name := "allow", body := Cons (Count "rate") (Cons (Forward 1) Nil) }
+          (Cons { name := "decap", body := Cons (SetField "dst" 10) (Cons Recirculate Nil) } Nil)),
+        registers := Cons { name := "rate", limit := 3 } Nil,
+        policies := Cons { field := "dst", value := 666, decision := Dropped } Nil,
+        recirculations := 1 }
+
+  total fn dataplane : Unit ! {P4} = perform install(router)
+
+  /// The index of the highest bid from bidder i on (the earliest among
+  /// equal bids), given the best so far.
+  total fn highest (bids : List Int) (i : Int) (best : Int) (winner : Int) : Int
+    = match bids with
+      | Nil => winner
+      | Cons b rest => if b > best then highest rest (i + 1) b i else highest rest (i + 1) best winner
+
+  /// The winner wins if its bid meets the reserve of 2.
+  total fn mark (bids : List Int) (i : Int) (winner : Int) : List Bool
+    = match bids with
+      | Nil => Nil
+      | Cons b rest => Cons (i = winner && b ≥ 2) (mark rest (i + 1) winner)
+
+  /// One item to the highest bid at or above the reserve 2, ties to the
+  /// lowest index.
+  total fn reserveAuction (bids : List Int) : List Bool = mark bids 0 (highest bids 0 (0 - 1) 0)
+
+  total fn sale : Mechanism
+    = { bidders := 3, items := 1, grid := 6, allocate := reserveAuction, payment := CriticalValue, ties := LowestIndex }
+
+  total fn auction : Unit ! {Market} = perform auction(sale)

@@ -1,0 +1,9 @@
+module example::edge_replica where
+  @[open] import std::edge
+  @[open] import std::option
+
+  // detect commits write 2 before its shadow has received it.
+  total fn camera : Unit ! {Edge}
+    = let a = perform replicate(Sync "detect" 1) in
+      let b = perform replicate(Commit "detect" 1) in
+      perform replicate(Commit "detect" 2)

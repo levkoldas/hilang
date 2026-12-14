@@ -1,0 +1,13 @@
+module example::norms_inconsistent where
+  @[open] import std::norms
+
+  // The doctor may and must not read records.
+  total fn rules : Institution
+    = { roles := Cons "doctor" Nil,
+        agents := Cons { agent := "ann", role := "doctor" } Nil,
+        missions := Cons { name := "treat", role := "doctor" } Nil,
+        norms := Cons { role := "doctor", action := "read-record", modality := May } (Cons { role := "doctor", action := "read-record", modality := MustNot } Nil),
+        precedence := Nil,
+        sanctions := Nil }
+
+  total fn hospital : Unit ! {Institutional} = perform establish(rules)

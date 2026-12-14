@@ -1,0 +1,133 @@
+/// Bitemporal histories (§30.4): `Bitemporal T V Tx` records, per key,
+/// when a value of T held in the world (valid time V) and when the
+/// database recorded it (transaction time Tx). The history is append-only,
+/// newest record first. Queries fixing one axis return distinct types —
+/// `asOf` (transaction time fixed) a `Valid T` history, `validAt` (valid
+/// time fixed) a `Tx T` history, `bitemporalAt` (both fixed) a T — so truth
+/// and belief cannot be mixed, and each bitemporal query is proved equal
+/// to a composition of one-axis queries (its erasure to plain selections).
+module std::bitemporal where
+  @[open] import std::option
+  @[open] import std::list
+
+  /// The valid-time and transaction-time axes.
+  data ValidTime where
+    ValidClock : ValidTime
+  data TxTime where
+    TxClock : TxTime
+
+  /// A recorded fact: key held value during [validFrom, validTo), as the
+  /// database recorded at recordedAt.
+  structure Fact (T : Type) where
+    key : Int
+    value : T
+    validFrom : Int
+    validTo : Int
+    recordedAt : Int
+
+  /// The facts, newest record first.
+  data Bitemporal (T : Type) (V : Type) (Tx : Type) where
+    History : List (Fact T) -> Bitemporal T V Tx
+
+  /// A value over a valid-time period [periodFrom, periodTo).
+  structure Period (T : Type) where
+    held : T
+    periodFrom : Int
+    periodTo : Int
+
+  /// A valid-time history: what was believed, at one transaction time, to
+  /// hold when (newest belief first).
+  data Valid (T : Type) where
+    ValidHistory : List (Period T) -> Valid T
+
+  /// A value as recorded at a transaction time.
+  structure Recording (T : Type) where
+    recorded : T
+    recordedOn : Int
+
+  /// A transaction-time history: what was recorded, over time, to hold at
+  /// one valid time (newest record first).
+  data Tx (T : Type) where
+    TxHistory : List (Recording T) -> Tx T
+
+  /// The empty history.
+  total fn emptyHistory : Bitemporal t v tx = History Nil
+
+  /// The history with f recorded (appended; nothing is overwritten).
+  total fn record (f : Fact t) (b : Bitemporal t v tx) : Bitemporal t v tx
+    = match b with
+      | History fs => History (Cons f fs)
+
+  /// Whether time x lies in [from, to).
+  total fn within (x : Int) (from : Int) (to : Int) : Bool
+    = if from ≤ x then x < to else false
+
+  /// The periods of key's facts recorded by tx.
+  total fn periodsAsOf (k : Int) (tx : Int) (fs : List (Fact t)) : List (Period t)
+    = match fs with
+      | Nil => Nil
+      | Cons f rest =>
+          if f.key = k then (if f.recordedAt ≤ tx then Cons { held := f.value, periodFrom := f.validFrom, periodTo := f.validTo } (periodsAsOf k tx rest) else periodsAsOf k tx rest)
+          else periodsAsOf k tx rest
+
+  /// The recordings of key's facts valid at vt.
+  total fn recordingsAt (k : Int) (vt : Int) (fs : List (Fact t)) : List (Recording t)
+    = match fs with
+      | Nil => Nil
+      | Cons f rest =>
+          if f.key = k then (if within vt f.validFrom f.validTo then Cons { recorded := f.value, recordedOn := f.recordedAt } (recordingsAt k vt rest) else recordingsAt k vt rest)
+          else recordingsAt k vt rest
+
+  /// The newest value of key valid at vt among the facts recorded by tx.
+  total fn factAt (k : Int) (vt : Int) (tx : Int) (fs : List (Fact t)) : Option t
+    = match fs with
+      | Nil => None
+      | Cons f rest =>
+          if f.key = k then (if f.recordedAt ≤ tx then (if within vt f.validFrom f.validTo then Some f.value else factAt k vt tx rest) else factAt k vt tx rest)
+          else factAt k vt tx rest
+
+  /// The first period containing vt.
+  total fn periodAt (vt : Int) (ps : List (Period t)) : Option t
+    = match ps with
+      | Nil => None
+      | Cons p rest => if within vt p.periodFrom p.periodTo then Some p.held else periodAt vt rest
+
+  /// The newest recording made by tx.
+  total fn recordedBy (tx : Int) (rs : List (Recording t)) : Option t
+    = match rs with
+      | Nil => None
+      | Cons r rest => if r.recordedOn ≤ tx then Some r.recorded else recordedBy tx rest
+
+  /// What the database believed at transaction time tx about key: a
+  /// valid-time history.
+  total fn asOf (k : Int) (tx : Int) (b : Bitemporal t v x) : Valid t
+    = match b with
+      | History fs => ValidHistory (periodsAsOf k tx fs)
+
+  /// What was recorded over time to hold for key at valid time vt: a
+  /// transaction-time history.
+  total fn validAt (k : Int) (vt : Int) (b : Bitemporal t v x) : Tx t
+    = match b with
+      | History fs => TxHistory (recordingsAt k vt fs)
+
+  /// What, as recorded by tx, held for key at vt.
+  total fn bitemporalAt (k : Int) (vt : Int) (tx : Int) (b : Bitemporal t v x) : Option t
+    = match b with
+      | History fs => factAt k vt tx fs
+
+  /// The value a valid-time history gives at vt.
+  total fn holdsAt (vt : Int) (h : Valid t) : Option t
+    = match h with
+      | ValidHistory ps => periodAt vt ps
+
+  /// The value a transaction-time history gives as recorded by tx.
+  total fn believedBy (tx : Int) (h : Tx t) : Option t
+    = match h with
+      | TxHistory rs => recordedBy tx rs
+
+  // Erasure: a bitemporal query is either one-axis query composed with
+  // the other axis's selection.
+  theorem fact_periods (k : Int) (vt : Int) (tx : Int) (fs : List (Fact Int)) : factAt k vt tx fs = periodAt vt (periodsAsOf k tx fs) := by { induction fs }
+  theorem fact_recordings (k : Int) (vt : Int) (tx : Int) (fs : List (Fact Int)) : factAt k vt tx fs = recordedBy tx (recordingsAt k vt fs) := by { induction fs }
+  theorem bitemporal_asOf (k : Int) (vt : Int) (tx : Int) (b : Bitemporal Int ValidTime TxTime) : bitemporalAt k vt tx b = holdsAt vt (asOf k tx b) := by { cases b; simp fact_periods }
+  theorem bitemporal_validAt (k : Int) (vt : Int) (tx : Int) (b : Bitemporal Int ValidTime TxTime) : bitemporalAt k vt tx b = believedBy tx (validAt k vt b) := by { cases b; simp fact_recordings }

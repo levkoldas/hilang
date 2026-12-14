@@ -1,0 +1,95 @@
+/// Typed tables and dataframe queries (§21.5, §17.9): a `Table Row` is a
+/// sequence of rows of a structure type, so a column is a field and a
+/// query naming a missing or ill-typed column is a type error. Queries are
+/// ordinary total functions and compile to loops; the compiler's
+/// dataframe-fuse pass replaces a selection followed by a projection or an
+/// aggregation by the one-pass loop proved equal to it here.
+module std::table where
+  @[open] import std::list
+
+  /// The rows of a table.
+  data Table (Row : Type) where
+    Rows : List Row -> Table Row
+
+  /// One group of an aggregation: its key and the sum of its values.
+  structure Group where
+    groupKey : Int
+    groupSum : Int
+
+  /// A row of a join: the matching rows of both sides.
+  structure Joined (a : Type) (b : Type) where
+    leftRow : a
+    rightRow : b
+
+  /// The table of the rows xs.
+  total fn fromRows (xs : List r) : Table r = Rows xs
+
+  /// The rows of a table.
+  total fn rowsOf (t : Table r) : List r
+    = match t with
+      | Rows xs => xs
+
+  /// The number of rows.
+  total fn rowCount (t : Table r) : Nat = length (rowsOf t)
+
+  /// The rows satisfying p (σ).
+  total fn select (p : r -> Bool) (t : Table r) : Table r = Rows (filter p (rowsOf t))
+
+  /// Every row mapped by f (π).
+  total fn project (f : r -> s) (t : Table r) : Table s = Rows (map f (rowsOf t))
+
+  /// v added to the group of key k.
+  total fn addToGroup (k : Int) (v : Int) (gs : List Group) : List Group
+    = match gs with
+      | Nil => Cons { groupKey := k, groupSum := v } Nil
+      | Cons g more => if g.groupKey = k then Cons { groupKey := k, groupSum := g.groupSum + v } more
+                       else Cons g (addToGroup k v more)
+
+  /// The groups of xs by key, summing val.
+  total fn groupRows (key : r -> Int) (val : r -> Int) (xs : List r) : List Group
+    = match xs with
+      | Nil => Nil
+      | Cons x more => addToGroup (key x) (val x) (groupRows key val more)
+
+  /// Group by key and sum val (γ).
+  total fn sumBy (key : r -> Int) (val : r -> Int) (t : Table r) : List Group = groupRows key val (rowsOf t)
+
+  /// The rows of u whose key matches k, joined to x.
+  total fn matches (x : a) (k : Int) (rk : b -> Int) (ys : List b) : List (Joined a b)
+    = match ys with
+      | Nil => Nil
+      | Cons y more => if rk y = k then Cons { leftRow := x, rightRow := y } (matches x k rk more) else matches x k rk more
+
+  /// The rows of xs joined to their matches in ys.
+  total fn joinRows (lk : a -> Int) (rk : b -> Int) (xs : List a) (ys : List b) : List (Joined a b)
+    = match xs with
+      | Nil => Nil
+      | Cons x more => append (matches x (lk x) rk ys) (joinRows lk rk more ys)
+
+  /// The equi-join of t and u on lk = rk (⋈).
+  total fn joinOn (lk : a -> Int) (rk : b -> Int) (t : Table a) (u : Table b) : Table (Joined a b)
+    = Rows (joinRows lk rk (rowsOf t) (rowsOf u))
+
+  /// The rows of xs satisfying p, grouped by key summing val, in one pass.
+  total fn groupWhere (p : r -> Bool) (key : r -> Int) (val : r -> Int) (xs : List r) : List Group
+    = match xs with
+      | Nil => Nil
+      | Cons x more => if p x then addToGroup (key x) (val x) (groupWhere p key val more) else groupWhere p key val more
+
+  /// σ then γ fused into one loop.
+  total fn selectSumBy (p : r -> Bool) (key : r -> Int) (val : r -> Int) (t : Table r) : List Group = groupWhere p key val (rowsOf t)
+
+  /// The rows of xs satisfying p, mapped by f, in one pass.
+  total fn mapWhere (p : r -> Bool) (f : r -> s) (xs : List r) : List s
+    = match xs with
+      | Nil => Nil
+      | Cons x more => if p x then Cons (f x) (mapWhere p f more) else mapWhere p f more
+
+  /// σ then π fused into one loop.
+  total fn selectProject (p : r -> Bool) (f : r -> s) (t : Table r) : Table s = Rows (mapWhere p f (rowsOf t))
+
+  // The fused loops compute what the pipelines they replace compute.
+  theorem group_where (p : Int -> Bool) (key : Int -> Int) (val : Int -> Int) (xs : List Int) : groupRows key val (filter p xs) = groupWhere p key val xs := by { induction xs }
+  theorem map_where (p : Int -> Bool) (f : Int -> Int) (xs : List Int) : map f (filter p xs) = mapWhere p f xs := by { induction xs }
+  theorem select_sum_by (p : Int -> Bool) (key : Int -> Int) (val : Int -> Int) (t : Table Int) : sumBy key val (select p t) = selectSumBy p key val t := by { cases t; simp group_where }
+  theorem select_project (p : Int -> Bool) (f : Int -> Int) (t : Table Int) : project f (select p t) = selectProject p f t := by { cases t; simp map_where }

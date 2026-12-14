@@ -1,0 +1,27 @@
+/// Ledgers (`ledger<State>`, §17.9): balances held by accounts and unique
+/// assets.
+///
+/// An `Asset` is linear: every binder, field and operation parameter of
+/// type Asset has multiplicity 1 (the `asset-linear-check` pass enforces
+/// it), so the QTT kernel rejects a program that spends an asset twice or
+/// drops it. Moving an asset consumes it and gives back the asset in its
+/// new owner's hands.
+module std::ledger where
+  /// A unique asset: its serial number and its owner.
+  data Asset where
+    Held : Int -> Int -> Asset
+
+  /// The asset's serial number and owner, consuming it.
+  total fn serial (1 a : Asset) : Int
+    = match a with
+      | Held s o => s
+
+  /// The asset handed from its owner to `to`.
+  total fn give (1 a : Asset) (to : Int) : Asset
+    = match a with
+      | Held s o => Held s to
+
+  /// The owner of an asset, and the asset back.
+  total fn owner (1 a : Asset) : Int
+    = match a with
+      | Held s o => o

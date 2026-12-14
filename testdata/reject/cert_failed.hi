@@ -1,0 +1,5 @@
+module reject::cert_failed where
+  effect Qual { component : String -> Int -> Int -> Int; relation : String -> String -> Int; result : String -> Int -> Int -> Int }
+
+  total fn toolchain : Int
+    = let a = perform component("folder", 2, 2) in let b = perform relation("folder", "commute") in perform result("folder", 120, 3)

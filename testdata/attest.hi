@@ -1,0 +1,51 @@
+module example::attest where
+  /// Supply chain, replay, cryptography and privacy (§20.1, §20.4–§20.6):
+  /// the module's provenance pins the library module it was reviewed
+  /// with; a recorded failing run is minimized to a reproducer; an
+  /// @[crypto] function is constant time in its secret and proved equal to
+  /// its reference implementation; and two private releases stay within
+  /// their privacy budget.
+  @[open] import std::list
+  @[open] import std::int
+  @[open] import std::replay
+  @[open] import std::privacy
+
+  @[provenance]
+  @[material("std::int", "44f1acfb21baf4ccf05390db04e9535d567da4cab60345572157399fb28c5d97")]
+  total fn bounded (x : Int) : Int = clamp 0 10 x
+
+  // The run failed when its inputs added up to more than 100.
+  total fn sumOf (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => y + sumOf ys
+
+  total fn overflowed (xs : List Int) : Bool = sumOf xs > 100
+
+  total fn crash : Recording = { inputs := Cons 3 (Cons 15 (Cons (-2) (Cons 8 (Cons 40 (Cons 90 (Cons 1 Nil)))))), fails := overflowed }
+
+  // A masking step: the key decides no branch, index or division, and
+  // the code is proved to compute its reference.
+  total fn padRef (k : Int) (m : Int) : Int = m + 2 * k
+
+  @[crypto(padRef)]
+  @[secret(k)]
+  total fn pad (k : Int) (m : Int) : Int = let t = m + k in t + k
+
+  theorem pad_correct (k : Int) (m : Int) : pad(k, m) = padRef(k, m) := by { unfold pad; unfold padRef }
+
+  // A count changes by at most 1 and a sum of values clamped to [0, 10]
+  // by at most 10 when one record is removed.
+  total fn count (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + count ys
+
+  total fn clampedSum (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => bounded y + clampedSum ys
+
+  total fn survey : Budget = { records := Cons 3 (Cons 15 (Cons (-2) (Cons 8 (Cons 4 Nil)))), releases := Cons { label := "count", query := count, sensitivity := 1, epsilon := 500 } (Cons { label := "sum", query := clampedSum, sensitivity := 10, epsilon := 400 } Nil), epsilon := 1000 }
+
+  total fn main (n : Int) : Int = pad n 7 + bounded n + sumOf (Cons n Nil)

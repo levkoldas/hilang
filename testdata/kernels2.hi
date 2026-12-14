@@ -1,0 +1,77 @@
+module example::kernels2 where
+  @[open] import std::list
+  @[open] import std::vector
+  @[open] import std::ad
+
+  // Stream fusion (§15.2): one loop over xs, no intermediate list.
+  total fn upto (n : Int) : List Int = if n ≤ 0 then Nil else Cons n (upto (n - 1))
+
+  total fn pipeline (xs : List Int) : Int
+    = foldl (fn (acc : Int) (y : Int) => acc + y) 0 (map (fn (x : Int) => x * 3 + 1) (filter (fn (x : Int) => x % 2 = 0) xs))
+
+  // Vector fusion: a dot product is one counted loop over both arrays.
+  total fn ramp (a : Array Int) (n : Int) (i : Int) : Array Int
+    decreases n - i
+    = if i ≥ n then a else ramp (array_set a i (i * 7 + 1)) n (i + 1)
+
+  total fn dot (a : Array Int) (b : Array Int) : Int = vecSum (vecZip (fn (x : Int) (y : Int) => x *% y) a b)
+
+  // Self-adjusting computation (§15.3): each call named by its argument.
+  @[incr]
+  total fn fib (n : Int) : Int
+    decreases n
+    = if n < 2 then n else fib (n - 1) + fib (n - 2)
+
+  // Automatic differentiation (§15.4): f(x, y) = x²y + √x / y.
+  @[grad]
+  total fn f (x : Float) (y : Float) : Float = let s = x * x in s * y + float_sqrt x / y
+
+  // ∂f/∂x at (4, 2) = 16.125, ∂f/∂y = 15.5.
+  total fn slope (n : Int) : Float = perform jvp2(f, 4.0, 2.0, 1.0, 0.0) + perform jvp2(f, 4.0, 2.0, 0.0, 1.0)
+
+  // Software fault isolation (§15.6): untrusted code indexes through guards.
+  @[sfi]
+  total fn plugin (a : Array Int) (k : Int) : Int = array_get a k + array_get a (k * 3)
+
+  // Tensor lowering (§15.7): one element of A·B, by a loop over k.
+  total fn square (m : Matrix) (n : Int) (k : Int) : Matrix
+    decreases n * n - k
+    = if n * n ≤ k then m else square (matrix_set m (k / n) (k % n) (k + 1)) n (k + 1)
+
+  total fn corner (a : Matrix) (b : Matrix) (i : Int) : Int = matrix_get (matrix_mul a (matrix_transpose b)) i i
+
+  // Convergent replicated data (§15.7): library CRDTs and a merge written in HILANG.
+  data CrdtKind where
+    GCounter : CrdtKind
+    PNCounter : CrdtKind
+    ORSet : CrdtKind
+    LWW : CrdtKind
+
+  effect Crdt { crdt : CrdtKind -> Int; merge : (Int -> Int -> Int) -> List Int -> Int }
+
+  total fn maxMerge (a : Int) (b : Int) : Int = if a ≥ b then a else b
+
+  total fn replicas : Int
+    = let a = perform crdt(PNCounter) in let b = perform crdt(ORSet) in let c = perform crdt(LWW) in perform merge(maxMerge, Cons 0 (Cons 3 (Cons 7 Nil)))
+
+  // Message passing (§15.5): the reader cannot see the flag without the data.
+  total fn writer (s : Shared) (k : Int) : Int = let d = atomic_set s 0 1 in let g = atomic_set s 1 1 in 0
+
+  total fn reader (s : Shared) (k : Int) : Int = let g = atomic_get s 1 in let d = atomic_get s 0 in g * 2 + d
+
+  @[litmus]
+  @[forbid(1, 0)]
+  partial fn mp (n : Int) : Int
+    = let s = shared_new 2 in let a = spawn (fn (k : Int) => writer s k) n in let b = spawn (fn (k : Int) => reader s k) n in join a + join b
+
+  // Contracts (§15.1): the caller answers for requires, the callee for ensures.
+  total fn half (a : Int) : Int
+    requires a ≥ 0
+    ensures result ≥ 0
+    = a / 2
+
+  // n = 5: evens 2, 4 → 7 + 13 = 20; Σ (7i + 1)² over 0..4 = 1615;
+  // fib 25 = 75025; the plugin reads 8 + 22; the corner of A·Aᵀ for the
+  // 5×5 ramp is 1 + 4 + 9 + 16 + 25 = 55; the slope 31.625; half 5 = 2.
+  total fn main (n : Int) : Int
+    = let a = ramp (array_new n 0) n 0 in let m = square (matrix_new n n) n 0 in let u = println (pipeline (upto n)) in let v = println (dot a a) in let w = println (fib (n + 20)) in let x = println (plugin a 1) in let y = println (corner m m 0) in let z = println (slope n) in half n

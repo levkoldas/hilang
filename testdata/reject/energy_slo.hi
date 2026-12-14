@@ -1,0 +1,15 @@
+module example::energy_slo where
+  @[open] import std::energy
+
+  total fn soc : Platform
+    = { cores := Cons { name := "little", mhz := 800, milliwatts := 200 } Nil, samples := Nil }
+
+  @[phase(1200)]
+  total fn decode (x : Int) : Int = x * 2
+
+  @[phase(1200)]
+  total fn encode (x : Int) : Int = x + 1
+
+  // 2400 kilocycles at 800 MHz take 3000 µs: no schedule meets 2000 µs.
+  @[slo(2000)]
+  total fn pipeline (n : Int) : Int = encode (decode n)

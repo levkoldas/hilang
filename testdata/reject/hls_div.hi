@@ -1,0 +1,4 @@
+module example::hls_div where
+  // Division has no fixed-latency unit (and may trap).
+  @[hls]
+  total fn ratio (x : Int) (y : Int) : Int = x * 3 + x / y

@@ -1,0 +1,9 @@
+module example::exit_code where
+  @[open] import std::io
+
+  // Exits with the length of the first argument, or reports a usage
+  // error on standard error and exits 1 when there is none.
+  fn main (args : List String) : Result String Int
+    = match args with
+      | Nil => Err "usage: exit_code WORD"
+      | Cons s rest => Ok (string_len s)

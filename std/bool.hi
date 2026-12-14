@@ -1,0 +1,19 @@
+/// Booleans: the connectives as functions, and their laws.
+module std::bool where
+  /// Negation.
+  total fn notb (b : Bool) : Bool = if b then false else true
+
+  /// Conjunction (both operands are evaluated).
+  total fn andb (a : Bool) (b : Bool) : Bool = if a then b else false
+
+  /// Disjunction (both operands are evaluated).
+  total fn orb (a : Bool) (b : Bool) : Bool = if a then true else b
+
+  /// Exclusive or.
+  total fn xorb (a : Bool) (b : Bool) : Bool = if a then notb b else b
+
+  /// Implication.
+  total fn implies (a : Bool) (b : Bool) : Bool = if a then b else true
+
+  /// 1 for true, 0 for false.
+  total fn toNat (b : Bool) : {v : Nat | v ≤ 1} = if b then 1 else 0

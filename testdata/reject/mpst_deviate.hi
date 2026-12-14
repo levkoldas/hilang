@@ -1,0 +1,18 @@
+module example::mpst_deviate where
+  data Role where
+    Client : Role
+    Server : Role
+
+  data Label where
+    Req : Label
+    Resp : Label
+
+  data Global where
+    Msg : Role -> Role -> Label -> Global -> Global
+    End : Global
+
+  effect Session { global : Global -> Int; sent : Role -> Role -> Label -> Int }
+
+  // The server answers before it is asked.
+  total fn rpc : Int
+    = let p = perform global(Msg Client Server Req (Msg Server Client Resp End)) in let a = perform sent(Server, Client, Resp) in perform sent(Client, Server, Req)

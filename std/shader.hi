@@ -1,0 +1,50 @@
+/// GPU shaders (§35.2). Coordinate frames are types: a `Point f` or
+/// `Dir f` lives in frame f (fixed-point coordinates), and only `offset`,
+/// `between` and `transform` move between points, directions and frames.
+/// `@[shader]` marks a compute kernel — a total function over Int, one
+/// invocation per element — which the compiler checks and lowers to
+/// SPIR-V; `@[differentiable]` marks a function whose derivative the
+/// shader AD types.
+module std::shader where
+  data Point (f : Type) where
+    Pt : Int -> Int -> Int -> Point f
+
+  data Dir (f : Type) where
+    Dv : Int -> Int -> Int -> Dir f
+
+  /// An affine map from frame a to frame b: a 3×3 matrix by rows, then
+  /// the translation.
+  data Xform (a : Type) (b : Type) where
+    Affine : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Xform a b
+
+  /// The point p moved by d.
+  total fn offset (p : Point f) (d : Dir f) : Point f
+    = match p with
+      | Pt x y z => (match d with
+        | Dv a b c => Pt (x + a) (y + b) (z + c))
+
+  /// The direction from p to q.
+  total fn between (p : Point f) (q : Point f) : Dir f
+    = match p with
+      | Pt x y z => (match q with
+        | Pt a b c => Dv (a - x) (b - y) (c - z))
+
+  /// p in frame b.
+  total fn transform (m : Xform a b) (p : Point a) : Point b
+    = match m with
+      | Affine m00 m01 m02 m10 m11 m12 m20 m21 m22 t0 t1 t2 => (match p with
+        | Pt x y z => Pt (m00 * x + m01 * y + m02 * z + t0) (m10 * x + m11 * y + m12 * z + t1) (m20 * x + m21 * y + m22 * z + t2))
+
+  /// The execution model of a compute shader: the invocation's index
+  /// (different per invocation), a uniform input (the same for all), the
+  /// workgroup barrier, and workgroup shared memory.
+  effect Gpu {
+    invocation : Unit -> Int;
+    uniform : Int -> Int;
+    barrier : Unit -> Unit;
+    store : Int -> Int -> Unit;
+    load : Int -> Int
+  }
+
+  /// `fuse k1 k2` asks for k2 ∘ k1 as one kernel.
+  effect Shader { fuse : (Int -> Int) -> (Int -> Int) -> Unit }

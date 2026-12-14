@@ -1,0 +1,13 @@
+module example::synth_example where
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::synth
+
+  /// Written by hand, and wrong on the second example.
+  total fn adder (x0 : Int) (x1 : Int) : Int = x0 * x1 + 1
+
+  total fn task : Problem
+    = Problem.mk "adder" 2 (Cons PAdd Nil)
+        (Cons (Example.mk (Cons 1 (Cons 2 Nil)) 3) (Cons (Example.mk (Cons 5 (Cons 0 Nil)) 5) Nil)) Nil None Nil
+
+  fn main : Int = 0

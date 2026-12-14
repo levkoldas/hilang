@@ -1,0 +1,12 @@
+/// Rejected by dp-sensitivity-check: two releases spend ε = 1.2, over the
+/// budget of 1.
+module example::dp_budget where
+  @[open] import std::list
+  @[open] import std::privacy
+
+  total fn count (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + count ys
+
+  total fn survey : Budget = { records := Cons 3 (Cons 4 Nil), releases := Cons { label := "a", query := count, sensitivity := 1, epsilon := 600 } (Cons { label := "b", query := count, sensitivity := 1, epsilon := 600 } Nil), epsilon := 1000 }

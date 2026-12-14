@@ -1,0 +1,16 @@
+module example::tla_invariant where
+  data Counter where
+    C : Int -> Counter
+
+  effect TLA { model : Counter -> (Counter -> Nat -> Counter) -> Nat -> (Counter -> Bool) -> Int }
+
+  total fn step (s : Counter) (a : Nat) : Counter
+    = match s with
+      | C x => if x < 5 then C (x + 1 + a) else s
+
+  // Violated once x passes 3: the shortest trace is two steps of action 1.
+  total fn small (s : Counter) : Bool
+    = match s with
+      | C x => x ≤ 3
+
+  total fn spec : Int = perform model(C 0, step, 2, small)

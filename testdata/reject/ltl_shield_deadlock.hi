@@ -1,0 +1,11 @@
+module example::ltl_shield_deadlock where
+  @[open] import std::temporal
+
+  data Event where
+    Open : Event
+    Close : Event
+
+  // After the first event the property needs Open and not Open at once:
+  // every event violates it, so no shield can keep the run going.
+  total fn spec : Unit ! {Temporal<Event>}
+    = perform property("stuck", Always (And (Not (Atom Open)) (Next (Atom Open))))

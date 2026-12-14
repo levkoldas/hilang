@@ -1,0 +1,15 @@
+/// A true law the definition cannot join: plus (S x) y rewrites to
+/// S (plus x y) by the definition and to plus x (S y) by the law, two
+/// normal forms. rewrite-confluence-check rejects the law.
+module example::trs_diverge where
+  data N where
+    Z : N
+    S : N -> N
+
+  @[rewrite]
+  total fn plus (x : N) (y : N) : N
+    = match x with
+      | Z => y
+      | S p => S (plus p y)
+
+  @[law] theorem plus_shift (x : N) (y : N) : plus (S x) y = plus x (S y) := by { induction x }

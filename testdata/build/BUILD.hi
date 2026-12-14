@@ -1,0 +1,15 @@
+load("@std//rules:hi.bzl", "hi_binary", "hi_library")
+
+hi_library(
+    name = "search",
+    srcs = ["search.hi"],
+    solver = "both",
+    budgets = {"cost": "declared", "stack": "declared", "size": "64KiB"},
+)
+
+hi_binary(
+    name = "tool",
+    deps = [":search"],
+    target = "x86_64-unknown-linux-gnu",
+    opt = 4,
+)

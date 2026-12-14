@@ -1,0 +1,10 @@
+/// A stripe committed before its parity is written: stripe-typestate-check
+/// rejects the commit.
+module example::storage_stripe where
+  @[open] import std::storage
+
+  total fn blobs : Unit ! {Storage}
+    = let a = perform code(ReedSolomon 9 6) in
+      let b = perform payload(Cons 3 (Cons 1 (Cons 4 (Cons 1 (Cons 5 (Cons 9 Nil)))))) in
+      let c = perform stripe("s0", WriteData) in
+      perform stripe("s0", CommitStripe)

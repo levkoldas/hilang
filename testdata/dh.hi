@@ -1,0 +1,22 @@
+module example::dh where
+  @[open] import std::protocol
+
+  /// Diffie–Hellman with key confirmation: A sends g^x, B answers g^y, A
+  /// confirms with h(g^xy); B's end of the run agrees with A's begin.
+  /// Either branch of A's choice sends an opaque hash.
+  total fn handshake : SecurityProtocol
+    = { fresh := Cons "x" (Cons "y" Nil), longterm := Nil, known := Nil,
+        secrets := Cons (Exp (Exp (Name "g") (Name "x")) (Name "y")) Nil,
+        roles := Cons { name := "A", steps := Send (Exp (Name "g") (Name "x")) (Begin "run" (Name "x") (Recv (Exp (Name "g") (Name "y")) (Send (Hash (Exp (Exp (Name "g") (Name "y")) (Name "x"))) (Branch (Send (Hash (Name "x")) Stop) (Send (Hash (Name "y")) Stop) Stop)))) }
+                 (Cons { name := "B", steps := Recv (Exp (Name "g") (Name "x")) (Send (Exp (Name "g") (Name "y")) (End "run" (Name "x") Stop)) } Nil) }
+
+  total fn model (u : Unit) : Unit ! {CryptoProtocol}
+    = perform verify(handshake)
+
+  /// A's implementation: the confirmation hashes the received share
+  /// raised to x.
+  total fn initiator (u : Unit) : Unit ! {CryptoProtocol}
+    = let r = perform implement("A") in
+      let s = perform transmit(Exp (Name "g") (Name "x")) in
+      let gy = perform receive(()) in
+      perform transmit(Hash (Exp gy (Name "x")))

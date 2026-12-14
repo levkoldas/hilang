@@ -1,0 +1,9 @@
+module example::hi0 where
+  // IMPLEMENTABLE-SPEC.md §10.1: the HI0 acceptance program. Every call
+  // ends in fact 0, which throws; the exception escapes main, so the
+  // program reports "zero" and fails.
+  total fn fact (n : Nat) : {v : Nat | v ≥ 1} ! {exn<String>} =
+    if n = 0 then throw "zero" else n * fact (n - 1)
+
+  // n is the first command-line argument.
+  total fn main (n : Nat) : Nat ! {exn<String>} = fact n

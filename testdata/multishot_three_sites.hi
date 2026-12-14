@@ -1,0 +1,8 @@
+module example::multishot_three_sites where
+  effect Counter { get : Int -> Int }
+
+  handler multishot twice : Counter where
+    op get x => (resume k x) + (resume k (x + 1))
+
+  total fn run (n : Int) : Int
+    = handle twice with (perform get(1)) + (perform get(2)) + (perform get(3))

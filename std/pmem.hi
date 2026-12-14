@@ -1,0 +1,17 @@
+/// Persistent memory and crash consistency (§16.7). `Pmem` writes word
+/// cells of a persistent region: `store c v` writes cell c in the cache,
+/// `flush c` writes the line back, `fence` waits for every flush. A store
+/// reaches persistent memory once flushed and fenced, and may reach it
+/// earlier (any cache line can be evicted). A function marked
+/// `@[pmem(recovery)]` is checked against the `Recovery` constant: at a
+/// crash between any two operations, every persistent state the cache can
+/// leave, after `recover`, must satisfy `invariant`.
+module std::pmem where
+  @[open] import std::list
+
+  effect Pmem { store : Nat -> Int -> (); flush : Nat -> (); fence : () -> () }
+
+  structure Recovery where
+    initial : List Int
+    recover : List Int -> List Int
+    invariant : List Int -> Bool

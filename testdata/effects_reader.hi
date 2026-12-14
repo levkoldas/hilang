@@ -1,0 +1,19 @@
+module example::effects_reader where
+  // One effect at two instances: Reader Int and Reader Bool are handled
+  // independently; the expected type picks the instance.
+  effect Reader (R : Type) { ask : R }
+
+  handler number (v : Int) : Reader Int where
+    op ask => resume k v
+
+  handler flag : Reader Bool where
+    op ask => resume k true
+
+  total fn plus (x : Int) (n : Int) : Int
+    = x + n
+
+  total fn pick (n : Int) : Int
+    = if perform ask then plus (perform ask) n else 0
+
+  total fn main (n : Int) : Int
+    = handle number 40 with handle flag with pick n

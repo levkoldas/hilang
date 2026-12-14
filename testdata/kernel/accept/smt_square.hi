@@ -1,0 +1,2 @@
+module kernel::smt_square where
+  theorem sq (x : Int) : x * x ≥ 0 := by { smt }

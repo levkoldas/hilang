@@ -1,0 +1,20 @@
+module example::qualified where
+  @[open] import std::debuginfo
+
+  effect Tier { tier : String -> Int -> Int -> Int -> Int; object : String -> Int -> Int; access : String -> String -> Int -> Int; borrowed : String -> String -> Int; budget : Int -> Int -> Int }
+  effect Qual { component : String -> Int -> Int -> Int; relation : String -> String -> Int; result : String -> Int -> Int -> Int; seed : Int -> Int }
+
+  total fn analytics : Int
+    = let a = perform tier("dram", 100, 64, 10) in let b = perform tier("cxl", 300, 256, 20) in let c = perform tier("nvm", 1000, 1024, 50) in let d = perform object("index", 32) in let e = perform object("log", 200) in let f = perform object("cache", 48) in let g = perform access("load", "log", 50000) in let h = perform access("load", "index", 1000) in let i = perform access("query", "index", 90000) in let j = perform access("query", "cache", 60000) in let k = perform borrowed("log", "query") in perform budget(100000, 10000)
+
+  total fn toolchain : Int
+    = let a = perform component("folder", 2, 2) in let b = perform component("printer", 1, 3) in let c = perform relation("folder", "add-zero") in let d = perform relation("folder", "commute") in let e = perform relation("folder", "double-neg") in let f = perform result("folder", 120, 0) in perform seed(7)
+
+  /// Line n of the loop's source file.
+  total fn line (n : Nat) : SourceLoc = { file := "a.hi", line := n }
+
+  /// The loop invariant shown as a ghost variable.
+  total fn triangular (i : Int) (sum : Int) : Bool = sum = i * (i - 1) / 2
+
+  total fn loop : Unit
+    = let a = perform loc("i1", line 3) in let b = perform loc("i2", line 4) in let c = perform loc("i3", line 4) in let d = perform loc("i4", line 5) in let e = perform merge("gvn", Cons "i2" (Cons "i3" Nil), "i23") in let f = perform erase("dce", "i1") in let g = perform move("licm", "i4") in let h = perform optout("x", Cons "i23" Nil) in let i = perform final("i23") in let j = perform final("i4") in let k = perform ghost("inv", triangular) in let l = perform step("i23") in let m = perform step("i4") in let n = perform expect(line 3) in let o = perform expect(line 4) in perform expect(line 5)

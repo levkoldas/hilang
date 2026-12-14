@@ -1,0 +1,91 @@
+/// Algebra, order and number theory, with kernel-checked laws.
+///
+/// The algebraic classes carry operations; their laws are stated as
+/// theorems about each instance (proved by the kernel's arithmetic
+/// procedures), so `simp` and the backend e-graph can use them.
+module std::math where
+  @[open] import std::ord
+
+  /// An associative operation.
+  class Semigroup (a : Type) where
+    combine : a -> a -> a
+
+  /// A semigroup with a neutral element.
+  class Monoid (a : Type) extends Semigroup a where
+    neutral : a
+
+  /// A monoid with inverses.
+  class Group (a : Type) extends Monoid a where
+    inverse : a -> a
+
+  /// A commutative ring.
+  class Ring (a : Type) where
+    radd : a -> a -> a
+    rmul : a -> a -> a
+    rzero : a
+    rone : a
+    rneg : a -> a
+
+  instance semigroupIntAdd : Semigroup Int where
+    combine x y = x + y
+  instance monoidIntAdd : Monoid Int where
+    neutral = 0
+  instance groupIntAdd : Group Int where
+    inverse x = 0 - x
+  instance ringInt : Ring Int where
+    radd x y = x + y
+    rmul x y = x * y
+    rzero = 0
+    rone = 1
+    rneg x = 0 - x
+
+  /// combine folded over n copies of x (x⁰ is the neutral element).
+  total fn mpower [m : Monoid a] (x : a) (n : Nat) : a
+    decreases n
+    = if n = 0 then neutral else combine x (mpower x (n - 1))
+
+  // The laws of the Int instances.
+  theorem int_combine_assoc (x : Int) (y : Int) (z : Int) : x + y + z = x + (y + z) := by { omega }
+  theorem int_neutral_left (x : Int) : 0 + x = x := by { omega }
+  theorem int_neutral_right (x : Int) : x + 0 = x := by { omega }
+  theorem int_inverse_left (x : Int) : (0 - x) + x = 0 := by { omega }
+  theorem int_add_comm (x : Int) (y : Int) : x + y = y + x := by { omega }
+  theorem int_mul_comm (x : Int) (y : Int) : x * y = y * x := by { omega }
+  theorem int_mul_assoc (x : Int) (y : Int) (z : Int) : x * y * z = x * (y * z) := by { omega }
+  theorem int_distrib (x : Int) (y : Int) (z : Int) : x * (y + z) = x * y + x * z := by { omega }
+  theorem int_mul_one (x : Int) : x * 1 = x := by { omega }
+
+  /// b to the power e.
+  total fn power (b : Int) (e : Nat) : Int
+    decreases e
+    = if e = 0 then 1 else b * power b (e - 1)
+
+  theorem power_zero (b : Int) : power b 0 = 1 := by { simp }
+  theorem power_one (b : Int) : power b 1 = b := by { simp }
+  theorem power_two (b : Int) : power b 2 = b * b := by { simp }
+
+  /// The greatest common divisor (subtractive Euclid).
+  total fn gcd (a : Nat) (b : Nat) : Nat
+    decreases a + b
+    = if a = 0 then b
+      else if b = 0 then a
+      else if a ≥ b then gcd (a - b) b
+      else gcd a (b - a)
+
+  /// The integer square root: the largest r with r · r ≤ n, searching
+  /// upwards from r.
+  total fn isqrtFrom (n : Nat) (r : Nat) : Nat
+    requires r * r ≤ n
+    ensures result * result ≤ n
+    decreases n - r
+    = if (r + 1) * (r + 1) > n then r else isqrtFrom n (r + 1)
+
+  /// The integer square root of n.
+  total fn isqrt (n : Nat) : {r : Nat | r * r ≤ n} = isqrtFrom n 0
+
+  // Order laws.
+  theorem le_refl (x : Int) : x ≤ x := by { omega }
+  theorem le_total (x : Int) (y : Int) : x ≤ y ∨ y ≤ x := by { omega }
+  theorem lt_irrefl (x : Int) : ¬ (x < x) := by { omega }
+  theorem gcd_zero_left (b : Nat) : gcd 0 b = b := by { simp }
+  theorem gcd_zero_right (a : Nat) : gcd a 0 = a := by { simp }

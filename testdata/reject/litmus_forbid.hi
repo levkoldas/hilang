@@ -1,0 +1,10 @@
+module example::litmus_forbid where
+  total fn left (s : Shared) (k : Int) : Int = let u = atomic_set s 0 1 in atomic_get s 1
+
+  total fn right (s : Shared) (k : Int) : Int = let u = atomic_set s 1 1 in atomic_get s 0
+
+  // Both threads may read the other's flag set: 1, 1 is reachable.
+  @[litmus]
+  @[forbid(1, 1)]
+  partial fn sb (n : Int) : Int
+    = let s = shared_new 2 in let a = spawn (fn (k : Int) => left s k) n in let b = spawn (fn (k : Int) => right s k) n in join a + join b

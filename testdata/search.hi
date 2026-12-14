@@ -1,0 +1,21 @@
+module example::search where
+
+effect Counter { get : Nat; inc : () -> () }
+effect NotFound { miss : () -> a }
+
+data Vect (n : Nat) (a : Type) where
+  Nil : Vect 0 a
+  Cons : a -> 1 Vect n a -> Vect (n+1) a
+
+total fn find (xs : 1 Vect n Int) (key : ω Int)
+    : (Nat + Nat) ! {state<Counter>, exn<Nat>}
+  decreases n
+  = match xs with
+    | Nil => throw 0
+    | Cons y ys =>
+        let c ← get
+        inc ()
+        if y ≡ key then pure (inl 0)
+        else match find ys key with
+          | inl i => pure (inl (i + 1))
+          | inr e => throw (e + 1)

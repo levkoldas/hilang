@@ -1,0 +1,10 @@
+module example::dqc_unlinked where
+  @[open] import std::quantum
+
+  total fn topology (u : Unit) : Unit ! {Net}
+    = perform Net.link(0, 1)
+
+  // Rejected by bell-protocol-check: no path of links joins units 0 and 2.
+  total fn far (u : Unit) : Bool ! {Quantum, Net}
+    = match perform entangle(0, 2) with
+      | Both a b => let m = perform mz(a) in let n = perform mz(b) in m && n

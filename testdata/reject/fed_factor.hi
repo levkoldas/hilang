@@ -1,0 +1,13 @@
+module example::fed_factor where
+  @[open] import std::federated
+
+  total fn r : Round = Round.mk 10 0 0 1000 0 0 false NoFilter SumAgg
+
+  fn training : () ! {Federated}
+    = let p0 = perform broadcast(r) in
+      let p1 = perform train(r) in
+      let p2 = perform upload(r) in
+      let p3 = perform broadcast(r) in
+      ()
+
+  fn main : Int = 0

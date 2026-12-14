@@ -1,0 +1,7 @@
+module example::call_capture where
+
+  total fn f (a : Int, b : Int, c : Int) : Int
+    = (a + b) * c
+
+  total fn run (n : Int) : Int
+    = let x = (n - n) in f x (n + 7) (6 * n)

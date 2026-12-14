@@ -1,0 +1,29 @@
+/// A proof-aware repository (§28.4): list functions over the standard
+/// library, the lemmas proved about them and the goals an agent works on.
+/// The passes index the lemmas by the declarations their statements
+/// mention, retrieve the relevant ones for each goal, and drive an
+/// edit–check–repair session on each goal with the kernel's diagnostics.
+module example::switch_repo where
+  @[open] import std::list
+
+  total fn len (xs : List Int) : Nat
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + len ys
+
+  total fn sumOf (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => y + sumOf ys
+
+  total fn double (n : Int) : Int = n + n
+
+  theorem len_nonneg (xs : List Int) : len xs ≥ 0 := by { induction xs; simp }
+
+  theorem double_twice (n : Int) : double n = 2 * n := by { simp }
+
+  theorem double_mono (a : Int) (b : Int) (h : {p : Prop | a ≤ b}) : double a ≤ double b := by { simp }
+
+  theorem len_cons (y : Int) (ys : List Int) : len (Cons y ys) = 1 + len ys := by { simp }
+
+  total fn main (n : Int) : Int = double n

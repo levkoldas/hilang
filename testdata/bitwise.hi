@@ -1,0 +1,4 @@
+module example::bitwise where
+
+  total fn run (n : Int) : Int
+    = (((n << 1) | 1) ^ (n & 3)) + (n >> 1)

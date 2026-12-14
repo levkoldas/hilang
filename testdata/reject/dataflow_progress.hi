@@ -1,0 +1,10 @@
+module reject::dataflow_progress where
+  @[open] import std::dataflow
+
+  total fn early : Dataflow
+    = { operators := Cons { name := "input", inputs := Nil, feedback := false }
+                       (Cons { name := "join", inputs := Cons "input" Nil, feedback := false }
+                       (Cons { name := "out", inputs := Cons "join" Nil, feedback := false } Nil)),
+        steps := Cons (Message "input" "join" 0) (Cons (Notify "out" 0) (Cons (Deliver "join" 0) Nil)) }
+
+  fn execute : Unit = perform run(early)

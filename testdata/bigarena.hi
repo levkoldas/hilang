@@ -1,0 +1,7 @@
+module example::bigarena where
+
+  // 3 million words (24 MB) outlive any region, more than the initial
+  // 4 MiB: the arena must grow (mmap reservation natively, memory.grow on
+  // Wasm). n is the first command-line argument (0 when absent).
+  total fn main (n : Int) : Int
+    = let a = array_new (3000000 + n) 0 in let b = array_set a 2999999 77 in array_get b 2999999 + array_len b - 3000000 - n

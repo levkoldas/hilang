@@ -1,0 +1,36 @@
+module example::sprinkler where
+  @[open] import std::dist
+
+  /// P(wet = 1 | rain, sprinkler) in thousandths.
+  total fn wetness (rain : Nat) (sprinkler : Nat) : Nat
+    = if rain = 1 then (if sprinkler = 1 then 990 else 900) else (if sprinkler = 1 then 800 else 0)
+
+  /// The wet-grass network: did it rain, given that the grass is wet?
+  /// The coin is drawn apart from the weather.
+  @[posterior(1, 412, 414)]
+  @[independent(rain, coin)]
+  total fn wetgrass : Nat ! {Prob}
+    = let rain = sample (Bernoulli 200) in
+      let sprinkler = sample (if rain = 1 then Bernoulli 10 else Bernoulli 400) in
+      let coin = sample (Uniform 2) in
+      let u = observe (Bernoulli (wetness rain sprinkler)) 1 in
+      rain
+
+  /// A coin of bias θ (thousandths) flipped twice, at least one head
+  /// seen: was the first a head?
+  total fn coins (theta : Nat) : Nat ! {Prob}
+    = let a = sampleParam theta in
+      let b = sampleParam theta in
+      let u = condition (a + b ≥ 1) in
+      a
+
+  fn main (theta : Nat) : Int
+    = let num = handle enumerate with indicator 1 wetgrass in
+      let den = handle enumerate with always wetgrass in
+      let evidence = handle enumerate with always (coins theta) in
+      let g = handle derivative with dual (real (coins 300)) in
+      let s = handle importance 88172645463325252 with indicator 1 wetgrass in
+      let u = println (int_of_float (num / den * 1000.0)) in
+      let w = println (int_of_float (evidence * 1000.0)) in
+      let x = println (int_of_float (g.slope * 1000000.0)) in
+      int_of_float (s * 0.0)

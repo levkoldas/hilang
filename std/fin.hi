@@ -1,0 +1,11 @@
+/// Bounded naturals: `Fin n` has exactly the values 0 … n − 1.
+module std::fin where
+  data Fin (n : Nat) where
+    FZ : Fin (n + 1)
+    FS : Fin n -> Fin (n + 1)
+
+  /// The natural a bounded natural denotes.
+  total fn finToNat (i : Fin n) : Nat
+    = match i with
+      | FZ => 0
+      | FS j => 1 + finToNat j

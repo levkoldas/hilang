@@ -1,0 +1,11 @@
+/// A snapshot taken inside a transient batch would share nodes the batch
+/// still mutates: transient-batch-verify rejects it.
+module example::persist_snapshot where
+  @[open] import std::persistent
+
+  total fn batch : Unit ! {Persist}
+    = let a = perform beginBatch(()) in
+      let b = perform push(1) in
+      let c = perform snapshot("mid") in
+      let d = perform push(2) in
+      perform endBatch(())

@@ -1,0 +1,57 @@
+module example::services where
+  @[open] import std::task
+  @[open] import std::list
+
+  // A server's task tree (§21.1): two connections and a logger under one
+  // scope that tolerates one failure; the logger's own scope carries its
+  // task-local log level. A connection that loops polls its token.
+  total fn serve (tok : Shared) (n : Int) : Int
+    = if n ≤ 0 then 0 else if cancelled tok then 0 else 1 + serve tok (n - 1)
+
+  total fn log (tok : Shared) (n : Int) : Int = n * taskLocal tok
+
+  total fn refuse (tok : Shared) (n : Int) : Int ! {shared} = 0 - n
+
+  partial fn server (n : Int) : Int
+    = run (Scope 5 1 0 (Par (Work 7 serve n) (Par (Work 3 refuse 1) (Scope 1 0 2 (Work 1 log 10)))))
+
+  // A TLA-style specification (§21.2): x counts to 3, then y flips once.
+  data Counter where
+    C : Int -> Int -> Counter
+
+  data Code where
+    Pc : Int -> Int -> Int -> Code
+
+  effect TLA { model : Counter -> (Counter -> Nat -> Counter) -> Nat -> (Counter -> Bool) -> Int; refines : (Code -> Counter) -> List Code -> Int; observed : List Counter -> Int }
+
+  total fn start : Counter = C 0 0
+
+  total fn step (s : Counter) (a : Nat) : Counter
+    = match s with
+      | C x y => if a = 0 then (if x < 3 then C (x + 1) y else s) else (if x = 3 then C x 1 else s)
+
+  total fn safe (s : Counter) : Bool
+    = match s with
+      | C x y => x ≤ 3 ∧ (y = 0 ∨ x = 3)
+
+  // The implementation's states (counter, done flag, program counter)
+  // and its refinement mapping.
+  total fn abstract (c : Code) : Counter
+    = match c with
+      | Pc cx done pc => C cx done
+
+  total fn counter : Int
+    = let a = perform model(start, step, 2, safe) in let b = perform refines(abstract, Cons (Pc 0 0 0) (Cons (Pc 1 0 1) (Cons (Pc 1 0 2) (Cons (Pc 2 0 1) Nil)))) in perform observed(Cons (C 0 0) (Cons (C 1 0) Nil))
+
+  // Closure dispatch with exact CFI target sets (§21.3): area's closure
+  // is circle or square, twice's only the increment.
+  total fn circle (r : Int) : Int = 3 * r * r
+
+  total fn square (s : Int) : Int = s * s
+
+  total fn twice (f : Int -> Int) (x : Int) : Int = f (f x)
+
+  total fn area (f : Int -> Int) (x : Int) : Int = f x
+
+  @[cfi]
+  partial fn main (n : Int) : Int = area circle n + area square n + twice (fn (y : Int) => y + n) 1 + server n

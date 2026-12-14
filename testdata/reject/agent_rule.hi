@@ -1,0 +1,7 @@
+module example::agent_rule where
+  /// Observed a thousand times, but proved only from contradictory
+  /// hypotheses.
+  @[learned(1000)]
+  theorem refund_free (x : Int) (h1 : {p : Prop | x > 10}) (h2 : {p : Prop | x < 5}) : x = 0 := by { omega }
+
+  fn main : Int = 0

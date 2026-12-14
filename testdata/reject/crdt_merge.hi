@@ -1,0 +1,10 @@
+module example::crdt_merge where
+  @[open] import std::list
+
+  effect Crdt { merge : (Int -> Int -> Int) -> List Int -> Int }
+
+  // Keeping the incoming state is not commutative: replicas that merge
+  // in different orders diverge.
+  total fn lastWriter (a : Int) (b : Int) : Int = b
+
+  total fn replicas : Int = perform merge(lastWriter, Cons 1 (Cons 2 Nil))

@@ -1,0 +1,5 @@
+module reject::footprint_budget where
+  @[footprint(64)]
+  fn table (n : Nat) : Int =
+    let a = array_new 16 0 in
+    array_len a

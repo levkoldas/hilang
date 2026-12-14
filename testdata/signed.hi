@@ -1,0 +1,6 @@
+module example::signed where
+
+  total fn run (n : Int) : Int
+    = let a = if (0 - 3) ≤ (0 - 2) then 1 else 0 in
+      let b = if (0 - 7) / 2 ≡ (0 - 3) then 1 else 0 in
+      a + b

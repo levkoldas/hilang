@@ -1,0 +1,6 @@
+module example::zkfn where
+  // y = x³ + x + 5 as an ordinary function: `@[zk]` compiles it to an
+  // arithmetic circuit with the private input x and the public output.
+  @[zk]
+  total fn cube (x : Int) : Int
+    = x * x * x + x + 5

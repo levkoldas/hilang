@@ -1,0 +1,6 @@
+module reject::platform_escape where
+  effect Console { log : String -> Int }
+  effect Clock { now : Unit -> Int }
+
+  @[platform(Console)]
+  fn sandboxed : Int = perform log("hi") + perform now(())

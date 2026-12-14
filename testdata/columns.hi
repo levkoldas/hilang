@@ -1,0 +1,117 @@
+/// Compressed columns and persistent structures (§34.3): two constant
+/// columns stored under the codec the compiler selects, queried through
+/// the operations it pushes onto the encoding; a codec of the module's
+/// own with its proved round trip; and the update history of a persistent
+/// vector, finger tree, shared cell and persistent-memory log.
+module example::columns where
+  @[open] import std::codec
+  @[open] import std::persistent
+
+  /// Prices change rarely: long runs.
+  total fn prices : Column = store (Cons 100 (Cons 100 (Cons 100 (Cons 105 (Cons 105 (Cons 110 (Cons 110 (Cons 110 (Cons 110 (Cons 120 Nil))))))))))
+
+  /// Timestamps grow slowly: small differences.
+  total fn stamps : Column = store (Cons 1000 (Cons 1001 (Cons 1003 (Cons 1006 (Cons 1010 (Cons 1015 Nil))))))
+
+  /// Values stored negated (a codec of this module).
+  structure Negated where
+    negated : List Int
+
+  total fn negateAll (xs : List Int) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => Cons (0 - y) (negateAll ys)
+
+  instance negatedCodec : Codec Negated where
+    encode xs = { negated := negateAll xs }
+    decode n = negateAll n.negated
+
+  theorem negate_twice (xs : List Int) : negateAll (negateAll xs) = xs := by { induction xs }
+  theorem negated_roundtrip (xs : List Int) : decompress negatedCodec (compress negatedCodec xs) = xs := by { simp negate_twice }
+
+  /// Prices below 110 (5), plus the timestamps' sum (6035) less 6000.
+  total fn main : Int = countBelow 110 (values prices) + (sum (values stamps) - 6000)
+
+  /// A persistent vector of 40 elements with a snapshot, a transient
+  /// batch and later updates, a finger tree, a shared cell and a
+  /// persistent-memory log.
+  total fn history : Unit ! {Persist}
+    = let s0 = perform push(0) in
+      let s1 = perform push(1) in
+      let s2 = perform push(2) in
+      let s3 = perform push(3) in
+      let s4 = perform push(4) in
+      let s5 = perform push(5) in
+      let s6 = perform push(6) in
+      let s7 = perform push(7) in
+      let s8 = perform push(8) in
+      let s9 = perform push(9) in
+      let s10 = perform push(10) in
+      let s11 = perform push(11) in
+      let s12 = perform push(12) in
+      let s13 = perform push(13) in
+      let s14 = perform push(14) in
+      let s15 = perform push(15) in
+      let s16 = perform push(16) in
+      let s17 = perform push(17) in
+      let s18 = perform push(18) in
+      let s19 = perform push(19) in
+      let s20 = perform push(20) in
+      let s21 = perform push(21) in
+      let s22 = perform push(22) in
+      let s23 = perform push(23) in
+      let s24 = perform push(24) in
+      let s25 = perform push(25) in
+      let s26 = perform push(26) in
+      let s27 = perform push(27) in
+      let s28 = perform push(28) in
+      let s29 = perform push(29) in
+      let s30 = perform push(30) in
+      let s31 = perform push(31) in
+      let s32 = perform push(32) in
+      let s33 = perform push(33) in
+      let s34 = perform push(34) in
+      let s35 = perform push(35) in
+      let s36 = perform push(36) in
+      let s37 = perform push(37) in
+      let s38 = perform push(38) in
+      let s39 = perform push(39) in
+      let s40 = perform snapshot("v40") in
+      let s41 = perform beginBatch(()) in
+      let s42 = perform push(40) in
+      let s43 = perform push(41) in
+      let s44 = perform push(42) in
+      let s45 = perform push(43) in
+      let s46 = perform push(44) in
+      let s47 = perform push(45) in
+      let s48 = perform push(46) in
+      let s49 = perform push(47) in
+      let s50 = perform push(48) in
+      let s51 = perform push(49) in
+      let s52 = perform endBatch(()) in
+      let s53 = perform assoc(3, 999) in
+      let s54 = perform snapshot("v50") in
+      let s55 = perform assoc(45, 7) in
+      let s56 = perform cons(0) in
+      let s57 = perform snoc(1) in
+      let s58 = perform cons(2) in
+      let s59 = perform snoc(3) in
+      let s60 = perform cons(4) in
+      let s61 = perform snoc(5) in
+      let s62 = perform cons(6) in
+      let s63 = perform snoc(7) in
+      let s64 = perform cons(8) in
+      let s65 = perform snoc(9) in
+      let s66 = perform cons(10) in
+      let s67 = perform snoc(11) in
+      let s68 = perform cell("counter", "t1") in
+      let s69 = perform mutate("counter", "t1") in
+      let s70 = perform pwrite(1) in
+      let s71 = perform pflush(1) in
+      let s72 = perform pfence(()) in
+      let s73 = perform complete(1) in
+      let s74 = perform crash(()) in
+      let s75 = perform pwrite(2) in
+      let s76 = perform pflush(2) in
+      let s77 = perform pfence(()) in
+      perform complete(2)

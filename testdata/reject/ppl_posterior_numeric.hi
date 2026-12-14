@@ -1,0 +1,10 @@
+module example::ppl_posterior_numeric where
+  @[open] import std::dist
+
+  /// The claim bounds P(result = 1), but the model returns a Bool.
+  @[posterior(1, 200, 400)]
+  total fn rainy : Bool ! {Prob}
+    = let rain = sample (Bernoulli 300) in
+      rain = 1
+
+  fn main : Int = 0

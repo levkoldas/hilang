@@ -1,0 +1,14 @@
+module example::norms_conflict where
+  @[open] import std::norms
+
+  // ann is a doctor, who may read records, and an auditor, who must
+  // not; no precedence orders the two roles.
+  total fn rules : Institution
+    = { roles := Cons "doctor" (Cons "auditor" Nil),
+        agents := Cons { agent := "ann", role := "doctor" } (Cons { agent := "ann", role := "auditor" } Nil),
+        missions := Cons { name := "treat", role := "doctor" } Nil,
+        norms := Cons { role := "doctor", action := "read-record", modality := May } (Cons { role := "auditor", action := "read-record", modality := MustNot } Nil),
+        precedence := Nil,
+        sanctions := Nil }
+
+  total fn hospital : Unit ! {Institutional} = perform establish(rules)

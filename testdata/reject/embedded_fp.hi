@@ -1,0 +1,14 @@
+/// Rejected by fp-check: over these ranges the rounding error of a·b + c in
+/// binary64 can reach about 4.4·10⁻¹⁰, above the 10⁻¹² tolerated.
+module example::embedded_fp where
+  @[open] import std::list
+  @[open] import std::embedded
+
+  total fn poly (a : Float) (b : Float) (c : Float) : Float = a * b + c
+
+  total fn polySpec : FpSpec (Float -> Float -> Float -> Float)
+    = { function := poly,
+        ranges := Cons { lo := -1000000, hi := 1000000 } (Cons { lo := 0, hi := 2000000 } (Cons { lo := -500, hi := 500 } Nil)),
+        tolerance := 1 }
+
+  fn main : Int = 0

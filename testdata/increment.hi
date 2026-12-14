@@ -1,0 +1,3 @@
+module example::increment where
+  total fn inc (n : Int) : Int
+    = n + 1

@@ -1,0 +1,81 @@
+/// Structured concurrency (`structured<Scope>`, §21.1): a task tree runs
+/// with join points and graded cancellation.
+///
+/// A tree is a `Work priority work argument` (work runs with its scope's
+/// token and the argument; a negative result is a failure), `Par a b`
+/// (a runs on a thread of its own while b runs, then a is joined) or
+/// `Scope priority budget local t`: every task of t is joined before the
+/// scope returns, and once more than `budget` of its tasks fail the scope
+/// and every scope nested in it are cancelled. `local` is the scope's
+/// task-local value. A scope's result is the sum of its tasks'
+/// non-negative results, or −1 when it was cancelled, which counts as a
+/// failure of the enclosing scope.
+///
+/// `run tree` is the meaning of a tree. Every scope owns a token of three
+/// Shared words: the cancellation flag, the failure count and the
+/// task-local value; the tokens of a tree are numbered in pre-order, so
+/// a scope's nested scopes follow it. A task that loops polls `cancelled`
+/// on its token. The `structured-lower` pass compiles `run` of a constant
+/// tree to straight-line spawn/join code with the same meaning: static
+/// join points, no tree, no token list.
+module std::task where
+  @[open] import std::list
+
+  data Tree where
+    Work : Nat -> (Shared -> Int -> Int ! {shared}) -> Int -> Tree
+    Par : Tree -> Tree -> Tree
+    Scope : Nat -> Nat -> Int -> Tree -> Tree
+
+  /// Whether the task's scope (or one around it) was cancelled.
+  total fn cancelled (tok : Shared) : Bool = atomic_get tok 0 ≠ 0
+
+  /// The task-local value of the task's scope.
+  total fn taskLocal (tok : Shared) : Int = atomic_get tok 2
+
+  /// The number of scopes of a tree.
+  total fn scopes (t : Tree) : Nat
+    = match t with
+      | Work p f a => 0
+      | Par l r => scopes l + scopes r
+      | Scope p b x body => 1 + scopes body
+
+  /// n fresh tokens.
+  total fn tokens (n : Nat) : List Shared
+    = if n = 0 then Nil else Cons (shared_new 3) (tokens (n - 1))
+
+  /// Token i of ts.
+  total fn token (ts : List Shared) (i : Nat) : Shared
+    = match ts with
+      | Nil => shared_new 3
+      | Cons t rest => if i = 0 then t else token rest (i - 1)
+
+  /// Cancels tokens i to i + n − 1: a scope and the scopes nested in it.
+  total fn cancelRange (ts : List Shared) (i : Nat) (n : Nat) : Int
+    = if n = 0 then 0 else let u = atomic_set (token ts i) 0 1 in cancelRange ts (i + 1) (n - 1)
+
+  /// Counts result r against scope s (its failure budget b, n scopes from
+  /// s on) and gives r back.
+  total fn settle (ts : List Shared) (s : Nat) (b : Nat) (n : Nat) (r : Int) : Int
+    = if r < 0 then (let f = atomic_add (token ts s) 1 1 in let u = (if f + 1 > b then cancelRange ts s n else 0) in r) else r
+
+  total fn nonneg (r : Int) : Int = if r < 0 then 0 else r
+
+  /// Runs t inside scope s (budget b, n scopes from s on); t's first
+  /// scope, if any, is number next.
+  partial fn runNode (ts : List Shared) (s : Nat) (b : Nat) (n : Nat) (next : Nat) (t : Tree) : Int
+    = match t with
+      | Work p f a => settle ts s b n (f (token ts s) a)
+      | Par l r => (let th = spawn (fn (x : Int) => runNode ts s b n next l) 0 in let rr = runNode ts s b n (next + scopes l) r in let rl = join th in nonneg rl + nonneg rr)
+      | Scope p budget x body => settle ts s b n (runScope ts next budget x body)
+
+  /// Runs scope number i (budget b, local x) over body.
+  partial fn runScope (ts : List Shared) (i : Nat) (b : Nat) (x : Int) (body : Tree) : Int
+    = let tok = token ts i in let u = atomic_set tok 2 x in let r = runNode ts i b (1 + scopes body) (i + 1) body in (if cancelled tok then 0 - 1 else nonneg r)
+
+  /// The result of a task tree. A tree that is not a scope runs in a scope
+  /// that tolerates every failure.
+  partial fn run (t : Tree) : Int
+    = match t with
+      | Scope p b x body => runScope (tokens (scopes t)) 0 b x body
+      | Work p f a => runScope (tokens 1) 0 4611686018427387904 0 t
+      | Par l r => runScope (tokens (1 + scopes t)) 0 4611686018427387904 0 t

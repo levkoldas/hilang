@@ -1,0 +1,30 @@
+/// A UART driver (§22.6): the device's registers, its protocol and the
+/// MMIO accesses the driver performs to send one byte.
+module example::driver where
+  @[open] import std::list
+  @[open] import std::driver
+
+  total fn uart : Device
+    = { name := "uart",
+        registers := Cons { name := "CTRL", address := 0x1000 }
+          (Cons { name := "DATA", address := 0x1008 }
+          (Cons { name := "STATUS", address := 0x1010 } Nil)),
+        base := 0x1000, size := 64,
+        transitions := Cons { source := "idle", step := WriteReg "CTRL" (Exactly 1), next := "enabled" }
+            (Cons { source := "enabled", step := WriteReg "DATA" AnyValue, next := "busy" }
+            (Cons { source := "busy", step := ReadReg "STATUS" (Exactly 0), next := "busy" }
+            (Cons { source := "busy", step := ReadReg "STATUS" (Exactly 1), next := "enabled" }
+            (Cons { source := "enabled", step := WriteReg "CTRL" (Exactly 0), next := "idle" } Nil)))),
+        start := "idle", goal := "idle" }
+
+  /// Enables the UART, sends 'A', polls the status until the byte is out
+  /// and disables the device again.
+  total fn send : Unit ! {Driver}
+    = let a = perform device(uart) in
+      let b = perform access(Write 0x1000 1) in
+      let c = perform access(Write 0x1008 65) in
+      let d = perform access(Read 0x1010 0) in
+      let e = perform access(Read 0x1010 1) in
+      perform access(Write 0x1000 0)
+
+  fn main : Int = 0

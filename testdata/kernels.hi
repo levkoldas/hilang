@@ -1,0 +1,53 @@
+module example::kernels where
+  @[open] import std::pim
+  @[open] import std::dataflow
+  @[open] import std::sparse
+
+  /// A scan: the table lives in memory; filtering it there moves only the
+  /// mask.
+  total fn scanProgram : PimProgram
+    = { machine := { hostOps := 10, pimOps := 4, link := 16, movement := 2048 },
+        arrays := Cons { name := "table", bytes := 4096, home := InMemory }
+                    (Cons { name := "mask", bytes := 512, home := Host }
+                    (Cons { name := "out", bytes := 64, home := Host } Nil)),
+        kernels := Cons { name := "filter", reads := Cons "table" (Cons "mask" Nil), writes := Cons "mask" Nil, ops := 8000 }
+                     (Cons { name := "count", reads := Cons "mask" Nil, writes := Cons "out" Nil, ops := 100 }
+                     (Cons { name := "report", reads := Cons "out" Nil, writes := Nil, ops := 10 } Nil)) }
+
+  fn scan : Unit = perform offload(scanProgram)
+
+  /// Reachability: a join inside a loop with one feedback edge.
+  total fn reachFlow : Dataflow
+    = { operators := Cons { name := "input", inputs := Nil, feedback := false }
+                       (Cons { name := "join", inputs := Cons "input" (Cons "loop" Nil), feedback := false }
+                       (Cons { name := "loop", inputs := Cons "join" Nil, feedback := true } Nil)),
+        steps := Cons (Message "input" "join" 0) (Cons (Deliver "join" 0) (Cons (Message "join" "loop" 0)
+                 (Cons (Deliver "loop" 0) (Cons (Notify "join" 0) (Cons (Update "edges" "a" 1 0) (Cons (Take "edges" "a" 0)
+                 (Cons (Iteration 1 (Cons "a" (Cons "b" (Cons "c" Nil))) 10) (Cons (Iteration 2 (Cons "c" Nil) 10) Nil)))))))) }
+
+  fn reach : Unit = perform run(reachFlow)
+
+  /// A 3×4 matrix in compressed rows (fill 0).
+  total fn matrix : SparseTensor Coord Csr Int
+    = Sparse 0 (Cons (MkEntry (Coord.mk 0 1) 5) (Cons (MkEntry (Coord.mk 2 3) 7)
+                (Cons (MkEntry (Coord.mk 1 0) 2) (Cons (MkEntry (Coord.mk 2 0) 1) Nil))))
+
+  /// y = A·x, r times; sparse-lower builds the compressed rows once.
+  total fn repeat (a : SparseTensor Coord Csr Int) (x : Array Int) (r : Nat) (acc : Int) : Int
+    decreases r
+    = if r = 0 then acc
+      else repeat a x (r - 1) (acc +% array_get (spmv 3 a x) 2 +% sget (Coord.mk 0 1) a)
+
+  fn spmvMain (r : Nat) : Int = repeat matrix (array_new 4 1) r 0
+
+  /// Collection functions with their metamorphic relations.
+  @[metamorphic(permute, append_zero)]
+  total fn listSum (xs : List Int) : Int = sum xs
+
+  @[metamorphic(involution)]
+  total fn backwards (xs : List Int) : List Int = reverse xs
+
+  fn main : Int =
+    let u = scan in
+    let w = reach in
+    spmvMain 3

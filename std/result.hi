@@ -1,0 +1,29 @@
+/// Results: a value or an error.
+module std::result where
+  data Result (e : Type) (a : Type) where
+    Err : e -> Result e a
+    Ok : a -> Result e a
+
+  /// Whether the result is a value.
+  total fn isOk (r : Result e a) : Bool
+    = match r with
+      | Err x => false
+      | Ok y => true
+
+  /// The value, or d for an error.
+  total fn okOr (d : a) (r : Result e a) : a
+    = match r with
+      | Err x => d
+      | Ok y => y
+
+  /// Apply f to the value of a result.
+  total fn mapResult (f : a -> b) (r : Result e a) : Result e b
+    = match r with
+      | Err x => Err x
+      | Ok y => Ok (f y)
+
+  /// Sequence a fallible computation.
+  total fn bindResult (r : Result e a) (f : a -> Result e b) : Result e b
+    = match r with
+      | Err x => Err x
+      | Ok y => f y

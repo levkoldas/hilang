@@ -1,0 +1,38 @@
+module example::locality where
+  /// prefetch-place: a gather through an index array misses on every
+  /// element the hardware cannot predict, so the read of a gets a
+  /// prefetch a fixed number of iterations ahead.
+  @[prefetch]
+  total fn gather (a : Array Int) (b : Array Int) (i : Nat) (acc : Int) : Int
+    decreases array_len b - i
+    = if i ≥ array_len b then acc
+      else gather a b (i + 1) (acc +% array_get a (array_get b i % array_len a))
+
+  /// A step of a whole page leaves the hardware prefetchers behind: the
+  /// scan prefetches.
+  @[prefetch]
+  total fn columnSum (m : Array Int) (i : Nat) (acc : Int) : Int
+    decreases array_len m - i
+    = if i ≥ array_len m then acc else columnSum m (i + 512) (acc +% array_get m i)
+
+  /// A unit step the hardware streams already: the cost model places no
+  /// prefetch.
+  @[prefetch]
+  total fn rowSum (m : Array Int) (i : Nat) (acc : Int) : Int
+    decreases array_len m - i
+    = if i ≥ array_len m then acc else rowSum m (i + 1) (acc +% array_get m i)
+
+  /// numa-place: the scratch region's pages are bound to node 0.
+  @[numa(0)]
+  total fn scratch (k : Int) : Int
+    = region r where let a = array_new 64 k in let v = array_get a 3 in let u = drop r in v
+
+  /// poll-vs-intr: the command is read by busy-polling standard input
+  /// instead of sleeping in the kernel until it arrives.
+  @[poll]
+  fn command (u : ()) : String = readStdin 16
+
+  fn main (n : Nat) : Int =
+    let a = array_new (n + 1100) 1 in
+    let b = array_new (n + 10) 2 in
+    (gather a b 0 0 + columnSum a 0 0 + rowSum a 0 0 + scratch 7 + string_len (command ())) % 256

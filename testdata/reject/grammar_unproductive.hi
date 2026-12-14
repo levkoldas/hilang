@@ -1,0 +1,7 @@
+/// L only derives itself: grammar-typecheck rejects the unproductive
+/// nonterminal.
+module example::grammar_unproductive where
+  @[open] import std::grammar
+
+  total fn loops : Grammar
+    = { start := "S", rules := Cons { lhs := "S", rhs := Cons (Tok "x") Nil } (Cons { lhs := "S", rhs := Cons (NonTerm "L") Nil } (Cons { lhs := "L", rhs := Cons (NonTerm "L") Nil } Nil)) }

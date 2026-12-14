@@ -1,0 +1,81 @@
+module example::appliance where
+  // A network appliance sealed into a unikernel (§24.1): the image is
+  // this module's code reachable from main; the drivers, the bootstrap
+  // ladder of the toolchain that builds it and its recorded builds are
+  // typed operations.
+  data Driver where
+    VirtioConsole : Driver
+    VirtioBlk : Driver
+
+  data Artifact where
+    Hex0 : Artifact
+    Cc0 : Artifact
+    Hic : Artifact
+
+  data Rung where
+    Stage0 : Rung
+    Stage1 : Rung
+    Shortcut : Rung
+
+  data Trust where
+    Verified : Trust
+    Unverified : Trust
+
+  effect Boot { provider : String -> Driver -> Int; driver : Driver -> Int -> Int; rung : Rung -> Artifact -> Artifact -> Int -> Trust -> Int; seed : Artifact -> String -> Int; artifact : Artifact -> Rung -> String -> Int }
+
+  total fn serve (n : Int) : Int = if n ≤ 0 then 0 else n + serve (n - 1)
+
+  total fn log (n : Int) : Int = n * 2
+
+  // Never reached from main: its read stub is erased from the image.
+  total fn debugShell (n : Int) : String = readAllStdin
+
+  total fn main (n : Int) : Int = let r = serve n + log n in let u = println r in r
+
+  // The console driver writes stdout; the shortcut rung from the seed
+  // straight to hic is unverified, so the ladder goes through cc0.
+  total fn image : Int
+    = let a = perform provider("Io.write", VirtioConsole) in let a2 = perform provider("Io.writeInt", VirtioConsole) in let b = perform provider("Io.read", VirtioConsole) in let b2 = perform provider("Io.readAll", VirtioConsole) in let c = perform driver(VirtioConsole, 2048) in let d = perform driver(VirtioBlk, 1024) in let e = perform seed(Hex0, "5eed") in let f = perform rung(Stage0, Hex0, Cc0, 5, Verified) in let g = perform rung(Shortcut, Hex0, Hic, 1, Unverified) in let h = perform rung(Stage1, Cc0, Hic, 20, Verified) in let i = perform artifact(Cc0, Stage0, "610a26ab550edfd234918c7df4827815ce6872103cd33798c781c4e751a0a467") in perform artifact(Hic, Stage1, "43fd32b13305243fc86a1a48c7874b89e2aa36be72666cfe33077ff20796d963")
+
+  // A product line (§24.2): the OS is the root, networking and TLS are
+  // optional, a file system or a RAM disk (or both) is required.
+  data Feat where
+    Os : Feat
+    Net : Feat
+    Tls : Feat
+    Fs : Feat
+    Ram : Feat
+
+  data Kind where
+    Mandatory : Kind
+    Optional : Kind
+    Alternative : Kind
+    Or : Kind
+
+  data Cond where
+    Always : Cond
+    Has : Feat -> Cond
+    Not : Cond -> Cond
+    All : Cond -> Cond -> Cond
+    Any : Cond -> Cond -> Cond
+
+  effect Feature { root : Feat -> Int; feat : Feat -> Feat -> Kind -> Int; needs : Feat -> Feat -> Int; excludes : Feat -> Feat -> Int; code : (Int -> Int) -> Cond -> Int; select : List Feat -> Int }
+
+  total fn socket (port : Int) : Int = port + 1
+
+  total fn https (port : Int) : Int = socket port * 2
+
+  total fn product : Int
+    = let a = perform root(Os) in let b = perform feat(Net, Os, Optional) in let c = perform feat(Tls, Net, Optional) in let d = perform feat(Fs, Os, Or) in let e = perform feat(Ram, Os, Or) in let f = perform needs(Tls, Net) in let g = perform code(https, All (Has Net) (Has Tls)) in let h = perform code(socket, Has Net) in perform select(Cons Os (Cons Net (Cons Fs Nil)))
+
+  // Store buffering (§24.3): each thread stores its flag, then loads the
+  // other's. The compiled stores are xchg, a full fence under x86-TSO,
+  // so both threads cannot read 0.
+  total fn left (s : Shared) (k : Int) : Int = let u = atomic_set s 0 1 in atomic_get s 1
+
+  total fn right (s : Shared) (k : Int) : Int = let u = atomic_set s 1 1 in atomic_get s 0
+
+  @[litmus]
+  @[forbid(0, 0)]
+  partial fn sb (n : Int) : Int
+    = let s = shared_new 2 in let a = spawn (fn (k : Int) => left s k) n in let b = spawn (fn (k : Int) => right s k) n in join a + join b

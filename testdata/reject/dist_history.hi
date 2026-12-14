@@ -1,0 +1,20 @@
+module example::dist_history where
+  @[open] import std::consensus
+
+  data Link where
+    FifoLinks : Link
+    AuthLinks : Link
+
+  data Access where
+    Read : Access
+    Write : Access
+
+  effect Distributed { cluster : Consensus Crash Agreement -> Int; assumes : Link -> Int; guarantee : Link -> Int; invoke : Int -> Access -> Int -> Int; respond : Int -> Int -> Int; commit : Int -> Int -> Int }
+
+  total fn three : Consensus Crash Agreement = Cluster 3 1
+
+  // Client 2 reads 0 after client 1's write of 5 completed; the log
+  // commits index 1 twice with different values; authenticated links
+  // are assumed but nothing provides them.
+  total fn register : Int
+    = let a = perform cluster(three) in let b = perform guarantee(FifoLinks) in let c = perform assumes(AuthLinks) in let d = perform invoke(1, Write, 5) in let e = perform respond(1, 0) in let f = perform invoke(2, Read, 0) in let g = perform respond(2, 0) in let h = perform commit(1, 5) in perform commit(1, 6)

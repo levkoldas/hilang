@@ -1,0 +1,17 @@
+/// A transaction-time history turned into a valid-time one: what was
+/// recorded when is passed off as what held when. temporal-query-type
+/// rejects the ValidHistory the program builds itself.
+module example::temporal_forged where
+  @[open] import std::bitemporal
+
+  total fn salaries : Bitemporal Int ValidTime TxTime
+    = History (Cons { key := 1, value := 100, validFrom := 1, validTo := 10, recordedAt := 2 } Nil)
+
+  total fn asPeriods (rs : List (Recording Int)) : List (Period Int)
+    = match rs with
+      | Nil => Nil
+      | Cons r more => Cons { held := r.recorded, periodFrom := r.recordedOn, periodTo := 100 } (asPeriods more)
+
+  total fn forged : Valid Int
+    = match validAt 1 5 salaries with
+      | TxHistory rs => ValidHistory (asPeriods rs)

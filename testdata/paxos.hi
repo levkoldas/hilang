@@ -1,0 +1,22 @@
+module example::paxos where
+  @[open] import std::consensus
+
+  // Interface contracts at the protocol's boundary and the client accesses.
+  data Link where
+    FifoLinks : Link
+    AuthLinks : Link
+
+  data Access where
+    Read : Access
+    Write : Access
+
+  // distributed<Crash, Agreement> (§50.1): the cluster, its contracts, a
+  // client history against the replicated register and the log commits
+  // of the implementation.
+  effect Distributed { cluster : Consensus Crash Agreement -> Int; assumes : Link -> Int; guarantee : Link -> Int; trusted : Link -> Int; invoke : Int -> Access -> Int -> Int; respond : Int -> Int -> Int; commit : Int -> Int -> Int }
+
+  // Three replicas tolerate one crash.
+  total fn three : Consensus Crash Agreement = Cluster 3 1
+
+  total fn register : Int
+    = let a = perform cluster(three) in let b = perform assumes(FifoLinks) in let c = perform trusted(FifoLinks) in let d = perform invoke(1, Write, 7) in let e = perform respond(1, 0) in let f = perform invoke(2, Read, 0) in let g = perform respond(2, 7) in let h = perform commit(1, 7) in perform commit(2, 9)

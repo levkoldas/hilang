@@ -1,0 +1,9 @@
+module example::multi_multishot where
+  effect Counter { get : Int -> Int; inc : Int -> Int }
+
+  handler multishot h : Counter where
+    op get x => (resume k 0) + (resume k 1)
+    op inc x => (resume k x) + (resume k (x + 1))
+
+  total fn run (n : Int) : Int
+    = handle h with if (n ≡ 5) then perform get(8) + 15 else perform inc(8) + 15

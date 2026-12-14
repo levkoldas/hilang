@@ -1,0 +1,5 @@
+module example::hls_budget where
+  // Three products on one two-cycle multiplier need 7 cycles, not 5.
+  @[hls(5)]
+  total fn fir (x0 : Int) (x1 : Int) (x2 : Int) (c0 : Int) (c1 : Int) (c2 : Int) : Int
+    = x0 * c0 + x1 * c1 + x2 * c2

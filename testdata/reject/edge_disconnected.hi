@@ -1,0 +1,12 @@
+module example::edge_disconnected where
+  @[open] import std::edge
+  @[open] import std::option
+
+  // dc has no link to the rest of the topology.
+  total fn site : Topology
+    = { nodes := Cons { name := "cam", tier := Device, capacity := 50, opsPerUs := 1, milliwatts := 50 } (Cons { name := "gw", tier := Fog, capacity := 400, opsPerUs := 4, milliwatts := 800 } (Cons { name := "dc", tier := Cloud, capacity := 5000, opsPerUs := 20, milliwatts := 6000 } Nil)),
+        links := Cons { a := "cam", b := "gw", latencyUs := 200, bytesPerUs := 100 } Nil }
+
+  total fn camera : Unit ! {Edge}
+    = let a = perform deploy(site) in
+      perform service({ name := "capture", ops := 20, after := Nil, outBytes := 100, pin := None, deadlineUs := None, shadow := false })

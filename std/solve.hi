@@ -1,0 +1,45 @@
+/// Finite-domain constraint problems (§22.6 `solve<Constraint>`): a
+/// `Problem` is data — integer variables with interval domains, linear
+/// constraints, all-different constraints and an optional objective — and
+/// `perform solve(p)` asks for the values of its variables. The compiler
+/// solves a constant problem at compile time (solve-lower replaces the
+/// operation by the solution it checked against every constraint) and
+/// reports the search effort (search-grade).
+module std::solve where
+  @[open] import std::list
+
+  /// coeff · var.
+  structure Coef where
+    coeff : Int
+    var : String
+
+  /// How a linear sum relates to its bound.
+  data Relation where
+    Equal : Relation
+    AtMost : Relation
+    Below : Relation
+    Differ : Relation
+
+  /// A constraint over the problem's variables.
+  data Constraint where
+    /// Σ coeff·var  relation  bound.
+    Linear : List Coef -> Relation -> Int -> Constraint
+    /// The variables take pairwise different values.
+    AllDifferent : List String -> Constraint
+
+  /// A variable and its interval [lo, hi].
+  structure Domain where
+    name : String
+    lo : Int
+    hi : Int
+
+  /// A problem: the values of the variables in the order of domains are
+  /// the solution; minimize is the objective (Nil: any solution); budget
+  /// bounds the search nodes.
+  structure Problem where
+    domains : List Domain
+    constraints : List Constraint
+    minimize : List Coef
+    budget : Nat
+
+  effect Solve { solve : Problem -> List Int }

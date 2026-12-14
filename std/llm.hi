@@ -1,0 +1,78 @@
+/// Language-model integration (§27.3): `llm<Schema>`.
+///
+/// A schema types the objects a model generates: bounded integers,
+/// choices, bounded text, and difference constraints between integer
+/// fields. Prompt templates have typed holes; guards bound the actions a
+/// model may propose. The compiler decides each schema satisfiable,
+/// compiles it to a constrained-decoding grammar (`--emit llm-grammar`),
+/// emits its refinement as a HILANG validator, re-checks the model's outputs,
+/// lowers the guards to a HILANG action shield, type-checks every template
+/// fill (escaping text so it cannot open holes or forge role markers),
+/// and grades tokens, cost and KV-cache reuse.
+module std::llm where
+  @[open] import std::list
+
+  data FieldKind where
+    // An integer in [lo, hi].
+    Bounded : Int -> Int -> FieldKind
+    Choice : List String -> FieldKind
+    // Text of at most n bytes (UTF-8).
+    Text : Int -> FieldKind
+    AnyText : FieldKind
+
+  structure SchemaField where
+    name : String
+    kind : FieldKind
+
+  data Relation where
+    Below : Relation
+    AtMost : Relation
+    Equal : Relation
+
+  /// left relation right, between integer fields.
+  structure Constraint where
+    left : String
+    relation : Relation
+    right : String
+
+  structure Schema where
+    name : String
+    fields : List SchemaField
+    constraints : List Constraint
+
+  data Part where
+    Say : String -> Part
+    TextHole : String -> Part
+    IntHole : String -> Part
+
+  structure Template where
+    name : String
+    parts : List Part
+
+  data Arg where
+    TextArg : String -> String -> Arg
+    IntArg : String -> Int -> Arg
+
+  /// The model may propose verb with an amount up to limit.
+  structure Guard where
+    verb : String
+    limit : Int
+
+  structure Proposal where
+    verb : String
+    amount : Int
+
+  effect LLM {
+    schema : Schema -> Unit;
+    // A prompt and the model's completion, by request id.
+    prompt : String -> String -> Unit;
+    completion : String -> String -> Unit;
+    // Micro-dollars per thousand tokens.
+    price : Int -> Unit;
+    // An object the model generated for the named schema.
+    output : String -> String -> Unit;
+    guard : Guard -> Unit;
+    propose : Proposal -> Unit;
+    template : Template -> Unit;
+    fill : String -> List Arg -> Unit
+  }

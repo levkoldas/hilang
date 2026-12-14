@@ -1,0 +1,32 @@
+module bench::matmul where
+
+  total fn fillA (1 a : Array Int) (i : Int) (total_n : Int) (seed : Int) : Array Int
+    ensures len(result) = len(a)
+    = if total_n ≤ i then a else fillA (array_set a i (((i *% 7) +% seed) & 63)) (i + 1) total_n seed
+
+  total fn dot (a : Array Int) (b : Array Int) (row : Int) (col : Int) (k : Int) (n : Int) (acc : Int) : Int
+    requires 0 ≤ row ∧ row < n ∧ 0 ≤ col ∧ col < n ∧ 0 ≤ k ∧ n * n ≤ len(a) ∧ n * n ≤ len(b)
+    = if n ≤ k then acc
+      else dot a b row col (k + 1) n (acc +% (array_get a (row * n + k) *% array_get b (k * n + col)))
+
+  total fn cols (a : Array Int) (b : Array Int) (row : Int) (col : Int) (n : Int) (acc : Int) : Int
+    requires 0 ≤ row ∧ row < n ∧ 0 ≤ col ∧ n * n ≤ len(a) ∧ n * n ≤ len(b)
+    = if n ≤ col then acc
+      else cols a b row (col + 1) n (acc +% dot a b row col 0 n 0)
+
+  total fn rows (a : Array Int) (b : Array Int) (row : Int) (n : Int) (acc : Int) : Int
+    requires 0 ≤ row ∧ n * n ≤ len(a) ∧ n * n ≤ len(b)
+    = if n ≤ row then acc
+      else rows a b (row + 1) n (acc +% cols a b row 0 n 0)
+
+  partial fn repeats (a : Array Int) (b : Array Int) (n : Int) (r : Int) (acc : Int) : Int
+    requires 0 ≤ n ∧ n * n ≤ len(a) ∧ n * n ≤ len(b)
+    = if r ≤ 0 then acc
+      else repeats a b n (r - 1) (acc +% rows a b 0 n 0)
+
+  partial fn main (k : Int) : Int
+    = let n = 64 in
+      let sz = n * n in
+      let a = fillA (array_new sz 0) 0 sz (1 +% k) in
+      let b = fillA (array_new sz 0) 0 sz (5 +% k) in
+      repeats a b n 25 0 & 255

@@ -1,0 +1,29 @@
+/// Energy-aware phase scheduling (§30.4).
+///
+/// A pipeline is a function marked `@[slo(µs)]` whose body calls phase
+/// functions, each marked `@[phase(kilocycles)]`; a phase depends on the
+/// phases whose results its arguments read. The compiler extracts the phase
+/// graph from that data flow, finds the energy-minimal assignment of phases
+/// to the cores of the program's `Platform` whose schedule meets the SLO,
+/// re-checks the schedule independently and grades its energy, from
+/// measured samples where the platform has them and from power × time
+/// otherwise.
+module std::energy where
+  @[open] import std::list
+
+  /// A core: its clock and its power when busy.
+  structure Core where
+    name : String
+    mhz : Nat
+    milliwatts : Nat
+
+  /// The measured energy of a phase on a core.
+  structure Sample where
+    phase : String
+    core : String
+    microjoules : Nat
+
+  /// A heterogeneous platform and its energy measurements.
+  structure Platform where
+    cores : List Core
+    samples : List Sample

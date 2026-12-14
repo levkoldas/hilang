@@ -1,0 +1,40 @@
+module example::shader where
+  @[open] import std::shader
+
+  /// Coordinate frames.
+  data World where
+    WorldFrame : World
+  data Camera where
+    CameraFrame : Camera
+
+  /// Brightens 8-bit pixels, saturating at 255: the GPU kernel of
+  /// --emit spirv.
+  @[shader]
+  total fn brighten (p : {v : Int | 0 ≤ v ∧ v ≤ 255}) : Int
+    = if p > 200 then 255 else p + p / 4
+
+  total fn halve (p : Int) : Int = p / 2
+
+  total fn bias (p : Int) : Int = p + 16
+
+  /// A differentiable energy: polynomial in its inputs.
+  @[differentiable]
+  total fn energy (x : Int) (y : Int) : Int = x * x + 3 * y
+
+  /// Moves a world point and views it from the camera: frames change only
+  /// through transform.
+  total fn view (m : Xform World Camera) (p : Point World) (d : Dir World) : Point Camera
+    = transform m (offset p d)
+
+  /// Each invocation stores its slot, the workgroup synchronizes, then
+  /// reads a uniformly chosen slot.
+  total fn exchange (u : Unit) : Int ! {Gpu}
+    = let i = perform invocation(()) in
+      let s = perform store(i, i * 2) in
+      let b = perform barrier(()) in
+      let n = perform uniform(0) in
+      let x = perform load(n) in
+      if i > 3 then x else 0
+
+  total fn pipeline (u : Unit) : Unit ! {Shader}
+    = perform fuse(halve, bias)

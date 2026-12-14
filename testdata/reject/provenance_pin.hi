@@ -1,0 +1,7 @@
+/// Rejected by provenance-verify: the pinned digest of std::int is not the
+/// library module the toolchain resolves.
+module example::provenance_pin where
+  @[open] import std::int
+
+  @[material("std::int", "0000000000000000000000000000000000000000000000000000000000000000")]
+  total fn bounded (x : Int) : Int = clamp 0 10 x

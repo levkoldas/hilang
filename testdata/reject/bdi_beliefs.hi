@@ -1,0 +1,7 @@
+module example::bdi_beliefs where
+  @[open] import std::bdi
+
+  // The door is open and it is not.
+  total fn courier : Unit ! {BDI}
+    = let a = perform believe(Cons (Is "door_open") Nil) in
+      perform believe(Cons (IsNot "door_open") Nil)

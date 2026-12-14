@@ -1,0 +1,12 @@
+module example::causal_noise where
+  @[open] import std::option
+  @[open] import std::dist
+
+  /// The second noise reads the first: not independent.
+  total fn smoking (doSmoke : Option Int) : Int ! {Prob}
+    = let ug = sample (Bernoulli 300) in
+      let us = sample (if ug = 1 then Bernoulli 900 else Bernoulli 100) in
+      let smoke = mechanism doSmoke us in
+      smoke
+
+  fn main : Int = 0

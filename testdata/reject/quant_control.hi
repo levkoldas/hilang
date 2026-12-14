@@ -1,0 +1,18 @@
+module example::quant_control where
+  @[open] import std::list
+  @[open] import std::nn
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// Two inputs, a hidden ReLU layer of two, two classes.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 (0 - 1000)) (two (0 - 1000) 1000)) (two 0 0)))
+          (Cons Relu
+          (Cons (Affine (Dense.mk (rows2 (two 2000 0) (two 0 1000)) (two 0 0))) Nil)))
+
+  /// x′ = 1.1·x + u with u = q(−0.1)·x: at 4 bits the gain is −0.096 and
+  /// the loop grows.
+  total fn loop : Controller = Controller.mk 1100 1000 (0 - 100) 4 1000
+
+  fn main : Nat = classify classifier (two 1000 0)

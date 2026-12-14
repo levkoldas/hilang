@@ -1,0 +1,12 @@
+module example::ppl_commute where
+  @[open] import std::dist
+
+  /// Printing between draws makes their order observable.
+  fn noisy : Nat ! {Prob, Io}
+    = let x = sample (Bernoulli 300) in
+      let u = println x in
+      let y = sample (Bernoulli 600) in
+      x + y
+
+  fn main : Int
+    = int_of_float (handle enumerate with real noisy)

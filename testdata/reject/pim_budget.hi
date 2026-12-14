@@ -1,0 +1,10 @@
+module reject::pim_budget where
+  @[open] import std::pim
+
+  total fn tight : PimProgram
+    = { machine := { hostOps := 10, pimOps := 4, link := 16, movement := 100 },
+        arrays := Cons { name := "table", bytes := 4096, home := InMemory } (Cons { name := "mask", bytes := 512, home := Host } Nil),
+        kernels := Cons { name := "filter", reads := Cons "table" (Cons "mask" Nil), writes := Cons "mask" Nil, ops := 8000 }
+                     (Cons { name := "count", reads := Cons "mask" Nil, writes := Nil, ops := 100 } Nil) }
+
+  fn scan : Unit = perform offload(tight)

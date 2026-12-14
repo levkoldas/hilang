@@ -1,0 +1,14 @@
+module example::txn_merge where
+  @[open] import std::transaction
+
+  data Key where
+    Acct : Key
+
+  data Conflict where
+    Merge : Conflict
+
+  effect Txn { begin : Int -> Int; write : Int -> Key -> Int -> Int; incr : Int -> Key -> Int -> Int; commit : Int -> Int; isolation : Serializable -> Int; policy : Key -> Conflict -> Int }
+
+  // Merging concurrent updates needs commuting increments; a write does not commute.
+  total fn deposits : Int
+    = let a = perform isolation(SerializableLevel) in let b = perform policy(Acct, Merge) in let c = perform begin(1) in let d = perform incr(1, Acct, 5) in let e = perform write(1, Acct, 7) in perform commit(1)

@@ -1,0 +1,49 @@
+/// Consensus configurations: `Consensus FaultModel Guarantee` is a cluster
+/// of replicas tolerating a number of faults of the fault model (`Crash`:
+/// replicas stop; `Byzantine`: replicas may lie), for the guarantee it
+/// provides (`Agreement`: no two replicas decide differently). A value is
+/// decided by a quorum of votes; the laws prove any two quorums intersect
+/// in a correct replica whenever the cluster is large enough for its fault
+/// model, which is what makes a decision unique (Verdi/IronFleet style).
+module std::consensus where
+  @[open] import std::nat
+
+  /// Fault models.
+  data Crash where
+    CrashFaults : Crash
+  data Byzantine where
+    ByzantineFaults : Byzantine
+
+  /// Guarantees.
+  data Agreement where
+    AgreementGuarantee : Agreement
+
+  data Consensus (FaultModel : Type) (Guarantee : Type) where
+    Cluster : Nat -> Nat -> Consensus FaultModel Guarantee
+
+  /// The number of replicas and of tolerated faults.
+  total fn replicas (c : Consensus m g) : Nat
+    = match c with
+      | Cluster n f => n
+
+  total fn faults (c : Consensus m g) : Nat
+    = match c with
+      | Cluster n f => f
+
+  /// Whether the cluster is large enough for its fault model: a majority
+  /// of correct replicas under crashes (n > 2f), two thirds under
+  /// Byzantine faults (n > 3f).
+  total fn crashSafe (c : Consensus Crash g) : Bool = replicas c > 2 * faults c
+  total fn byzantineSafe (c : Consensus Byzantine g) : Bool = replicas c > 3 * faults c
+
+  /// The votes that decide: every replica but the faulty ones.
+  total fn quorum (c : Consensus m g) : Nat = monus (replicas c) (faults c)
+
+  /// Whether votes for a value decide it.
+  total fn decides (c : Consensus m g) (votes : Nat) : Bool = votes ≥ quorum c
+
+  // Laws: two quorums overlap in more replicas than can fail, so a
+  // correct replica voted in both (and two decided values are equal).
+  theorem crash_quorums_intersect (n : Nat) (f : Nat) : 2 * f ≥ n ∨ 2 * quorum (Cluster n f) - n ≥ 1 := by { simp }
+  theorem byzantine_quorums_intersect (n : Nat) (f : Nat) : 3 * f ≥ n ∨ 2 * quorum (Cluster n f) - n ≥ f + 1 := by { simp }
+  theorem decided_by_all (n : Nat) (f : Nat) : decides (Cluster n f) n = true := by { simp }

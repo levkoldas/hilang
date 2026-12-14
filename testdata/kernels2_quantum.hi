@@ -1,0 +1,9 @@
+module example::kernels2_quantum where
+  @[open] import std::quantum
+
+  /// Two fresh qubits entangled and measured: the bits agree.
+  total fn bell (u : Unit) : Bool ! {Quantum}
+    = let a = perform qalloc(()) in
+      let b = perform qalloc(()) in
+      match perform cnot(perform h(a), b) with
+      | Both p q => let m = perform mz(p) in let n = perform mz(q) in m && n

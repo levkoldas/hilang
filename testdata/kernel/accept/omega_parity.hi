@@ -1,0 +1,2 @@
+module kernel::omega_parity where
+  theorem two (x : Int) : 2 * x ≠ 1 := by { omega }

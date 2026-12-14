@@ -1,0 +1,26 @@
+/// Arrays `Array a`: one machine word per element, every access
+/// bounds-checked unless the index is proved in range (then the check is
+/// removed); an update is in place when the array is not used afterwards.
+module std::array where
+  /// n copies of x.
+  total fn replicate (n : Int) (x : a) : Array a ! {alloc} = array_new n x
+
+  /// A new array of n zeros.
+  total fn zeros (n : Int) : Array Int ! {alloc} = array_new n 0
+
+  /// The number of elements.
+  total fn size (xs : Array a) : Int = array_len xs
+
+  /// Element i.
+  total fn at (xs : Array a) (i : Int) : a = array_get xs i
+
+  /// The array with element i replaced by v.
+  total fn update (xs : Array a) (i : Int) (v : a) : Array a ! {alloc} = array_set xs i v
+
+  /// The sum of the elements from index i on.
+  total fn sumFrom (a : Array Int) (i : Nat) : Int
+    decreases array_len a - i
+    = if i ≥ array_len a then 0 else array_get a i + sumFrom a (i + 1)
+
+  /// The sum of all elements.
+  total fn sumAll (a : Array Int) : Int = sumFrom a 0

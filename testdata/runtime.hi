@@ -1,0 +1,62 @@
+/// Runtime verification, shapes and resilience (§19.7): temporal
+/// properties of a file handle's events with their monitors and shields,
+/// a matrix pipeline whose shapes the compiler infers from the code, a
+/// partitioned region, a supervision tree, a dynamic update and an
+/// approximate pipeline with its QoS monitor.
+module example::runtime where
+  @[open] import std::temporal
+  @[open] import std::shape
+  @[open] import std::resilience
+
+  data Event where
+    Open : Event
+    Close : Event
+    Free : Event
+    Use : Event
+
+  total fn noreuse : Formula Event
+    = Always (Or (Not (Atom Free)) (Next (Always (Not (Atom Use)))))
+
+  total fn properties : Unit ! {Temporal<Event>}
+    = let a = perform property("safe", Always (Or (Not (Atom Open)) (Next (Not (Atom Open))))) in
+      let b = perform property("noreuse", noreuse) in
+      perform observed(Cons Open (Cons Close (Cons Free Nil)))
+
+  /// A dense layer: (n × k) · (k × 4) + bias, summed over the batch.
+  total fn layer (n : Int) (k : Int) : Matrix ! {alloc}
+    = let a = matrix_new n k in
+      let b = matrix_new k 4 in
+      let bias = matrix_new n 4 in
+      let c = matrix_add (matrix_mul a b) bias in
+      reduceAxis 0 c
+
+  total fn cells : Partition
+    = { name := "cells", size := 100, pieces := Cons { lo := 0, hi := 25 } (Cons { lo := 25, hi := 50 } (Cons { lo := 50, hi := 100 } Nil)) }
+
+  total fn numerics : Unit ! {Regions}
+    = let a = perform partition(cells) in
+      let b = perform use({ task := "stencil1", space := "cells", piece := 0, privilege := ReadWrite }) in
+      let c = perform use({ task := "stencil2", space := "cells", piece := 1, privilege := ReadWrite }) in
+      let d = perform use({ task := "reduce", space := "cells", piece := 0, privilege := ReadOnly }) in
+      let e = perform access({ task := "t1", locale := "node0", datum := "grid", count := 900 }) in
+      let f = perform access({ task := "t2", locale := "node1", datum := "grid", count := 100 }) in
+      perform access({ task := "t2", locale := "node1", datum := "halo", count := 50 })
+
+  total fn service : Unit ! {Resilience}
+    = let a = perform supervise({ name := "root", strategy := RestForOne, children := Cons "db" (Cons "cache" (Cons "web" Nil)), maxRestarts := 3, window := 60 }) in
+      let b = perform crash("cache", 10) in
+      let c = perform crash("web", 20) in
+      let d = perform stage({ name := "resize", errorPpm := 2000, reliabilityPpm := 999000 }) in
+      let e = perform stage({ name := "blur", errorPpm := 1000, reliabilityPpm := 999500 }) in
+      let f = perform goal({ maxErrorPpm := 5000, minReliabilityPpm := 995000 }) in
+      let g = perform observe(1200) in
+      perform observe(7000)
+
+  /// Version 1 of the lookup and its replacement by dynamic update.
+  total fn get1 (key : Int) : Int = key + 1
+
+  @[upgrade(get1)]
+  total fn get2 (key : Int) : Int = key + 2
+
+  total fn serve (key : Int) : Int ! {Resilience}
+    = let r = get1 key in let u = perform upgrade(()) in r

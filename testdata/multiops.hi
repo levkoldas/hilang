@@ -1,0 +1,9 @@
+module example::multiops where
+  effect Counter { get : Int -> Int; inc : Int -> Int }
+
+  handler h : Counter where
+    op get x => resume k (x + 1)
+    op inc x => resume k (x - 1)
+
+  total fn run (n : Int) : Int
+    = handle h with if (n ≡ 5) then perform get(10) else perform inc(10)

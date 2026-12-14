@@ -1,0 +1,7 @@
+module example::cost where
+  total fn sum (n : Nat) : Nat
+    = if n = 0 then 0 else n + sum (n - 1)
+
+  /// Summing 1..100 executes at most 2000 IR blocks.
+  total fn main : Int [2000]
+    = sum 100

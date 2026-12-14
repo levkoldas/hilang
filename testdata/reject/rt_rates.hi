@@ -1,0 +1,8 @@
+module example::rt_rates where
+  @[open] import std::rt
+
+  // a→b→c makes c fire 2·3 times per 3 firings of a; a→c says once.
+  total fn sensors : Unit ! {RealTime}
+    = let a = perform channel({ source := "a", sink := "b", produced := 2, consumed := 1, initial := 0, capacity := 4, overflow := Block, lossless := false }) in
+      let b = perform channel({ source := "b", sink := "c", produced := 3, consumed := 1, initial := 0, capacity := 8, overflow := Block, lossless := false }) in
+      perform channel({ source := "a", sink := "c", produced := 1, consumed := 1, initial := 0, capacity := 4, overflow := Block, lossless := false })

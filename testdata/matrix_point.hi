@@ -1,0 +1,5 @@
+module example::matrix_point where
+  total fn main (n : Int) : Int
+    = let a = matrix_set (matrix_new 64 64) 3 5 n in
+      let b = matrix_mul a a in
+      matrix_get (matrix_add b a) 3 5

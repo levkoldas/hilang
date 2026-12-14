@@ -1,0 +1,16 @@
+/// A lossy codec: values above 100 are clamped, so decoding does not give
+/// back what was encoded. roundtrip-verify finds a column it changes.
+module example::codec_lossy where
+  @[open] import std::codec
+
+  structure Clamped where
+    clamped : List Int
+
+  total fn clampAll (xs : List Int) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => Cons (if y > 100 then 100 else y) (clampAll ys)
+
+  instance clampedCodec : Codec Clamped where
+    encode xs = { clamped := clampAll xs }
+    decode c = c.clamped

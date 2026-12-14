@@ -1,0 +1,54 @@
+/// Erasure-coded storage (§33.4): `storage<C, L, S>` programs describe a
+/// code over GF(2⁸), the placement of its shards on racks, the update
+/// protocol of each stripe and the repair plans of lost shards with the
+/// `Storage` operations; the compiler checks the code's parameters, the
+/// stripe typestate, every repair plan (by decoding) and durability under
+/// rack failures, and selects a code where the program leaves it open.
+module std::storage where
+  @[open] import std::list
+
+  /// An erasure code.
+  data Code where
+    /// Systematic Reed–Solomon with n shards of which k are data (MDS).
+    ReedSolomon : Nat -> Nat -> Code
+    /// A locally repairable code: k data shards in groups local groups
+    /// with one local parity each, and globals global parities.
+    LocalRepair : Nat -> Nat -> Nat -> Code
+    /// k data shards tolerating any tolerance lost shards; code-select
+    /// replaces it with the cheapest Reed–Solomon or LRC for the workload.
+    AnyCode : Nat -> Nat -> Code
+
+  /// The steps of a stripe's crash-recoverable update protocol.
+  data StripeStep where
+    WriteData : StripeStep
+    WriteParity : StripeStep
+    CommitStripe : StripeStep
+    CrashStripe : StripeStep
+    RecoverStripe : StripeStep
+
+  /// A shard on a rack.
+  structure Placement where
+    shard : Nat
+    rack : Nat
+
+  /// A plan to rebuild the lost shard from the helper shards.
+  structure RepairPlan where
+    lostShard : Nat
+    helpers : List Int
+
+  /// The workload weights (per mille) code-select minimises over: reads,
+  /// repair traffic and storage overhead.
+  structure Workload where
+    reads : Nat
+    repairs : Nat
+    overhead : Nat
+
+  effect Storage {
+    code : Code -> Unit;
+    payload : List Int -> Unit;
+    stripe : String -> StripeStep -> Unit;
+    place : Placement -> Unit;
+    rackFailures : Nat -> Unit;
+    repair : RepairPlan -> Unit;
+    workload : Workload -> Unit
+  }

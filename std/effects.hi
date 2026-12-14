@@ -1,0 +1,53 @@
+/// The standard effects and their handlers.
+///
+/// An operation is identified by its effect (`State.get`); a bare
+/// operation name resolves to the one effect in scope that declares it,
+/// and `perform State.get(…)` qualifies it where names clash. `throw e`
+/// stays the built-in exception (exn<E>); Exn's operation is `raise`.
+module std::effects where
+  /// Mutable state of type Int: get the current value, put a new one.
+  effect State { get : () -> Int; put : Int -> () }
+
+  /// Recoverable failure carrying an Int code.
+  effect Exn { raise : Int -> Int }
+
+  /// A counter: advance it, read it.
+  effect Counter { step : () -> (); count : () -> Nat }
+
+  /// An append-only trace of events.
+  effect Trace { emit : Int -> () }
+
+  /// Atomic compare-and-set on a location (by index).
+  effect Atom { cas : Int -> Int -> Int -> Bool }
+
+  /// A contract violation with the violated clause's code.
+  effect Contract { violate : Int -> Int }
+
+  /// An authority-checked action of an agent (by action code).
+  effect AgentAction { act : Int -> Int }
+
+  /// Runs State from the initial value s.
+  handler runState (s : Int) : State where
+    op get u => resume k s
+    op put v => resume k () with v
+
+  /// Runs Counter from n.
+  handler runCounter (n : Nat) : Counter where
+    op step u => resume k () with n + 1
+    op count u => resume k n
+
+  /// Turns raise c into the result c.
+  handler catchExn : Exn where
+    op raise c => c
+
+  /// Discards trace events.
+  handler ignoreTrace : Trace where
+    op emit e => resume k ()
+
+  /// Treats a contract violation as the result 0 − code.
+  handler degradeContract : Contract where
+    op violate c => 0 - c
+
+  /// Allows every agent action, answering its code.
+  handler allowActions : AgentAction where
+    op act a => resume k a

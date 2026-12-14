@@ -1,0 +1,16 @@
+module example::snn_crossbar where
+  @[open] import std::snn
+
+  total fn hold (v : Int) : Int = v
+
+  total fn n : Neuron = { threshold := 2, dynamics := hold }
+
+  // Rejected by crossbar-fit: seventeen neurons feed neuron 17, whose
+  // core's crossbar has sixteen axons.
+  total fn network : SNN
+    = { neurons := Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n (Cons n Nil))))))))))))))))),
+        synapses := Cons { pre := 0, post := 17, weight := 1, delay := 1 } (Cons { pre := 1, post := 17, weight := 1, delay := 1 } (Cons { pre := 2, post := 17, weight := 1, delay := 1 } (Cons { pre := 3, post := 17, weight := 1, delay := 1 } (Cons { pre := 4, post := 17, weight := 1, delay := 1 } (Cons { pre := 5, post := 17, weight := 1, delay := 1 } (Cons { pre := 6, post := 17, weight := 1, delay := 1 } (Cons { pre := 7, post := 17, weight := 1, delay := 1 } (Cons { pre := 8, post := 17, weight := 1, delay := 1 } (Cons { pre := 9, post := 17, weight := 1, delay := 1 } (Cons { pre := 10, post := 17, weight := 1, delay := 1 } (Cons { pre := 11, post := 17, weight := 1, delay := 1 } (Cons { pre := 12, post := 17, weight := 1, delay := 1 } (Cons { pre := 13, post := 17, weight := 1, delay := 1 } (Cons { pre := 14, post := 17, weight := 1, delay := 1 } (Cons { pre := 15, post := 17, weight := 1, delay := 1 } (Cons { pre := 16, post := 17, weight := 1, delay := 1 } Nil)))))))))))))))),
+        inputs := Cons { neuron := 0, current := 2, step := 0 } (Cons { neuron := 1, current := 2, step := 0 } (Cons { neuron := 2, current := 2, step := 0 } (Cons { neuron := 3, current := 2, step := 0 } (Cons { neuron := 4, current := 2, step := 0 } (Cons { neuron := 5, current := 2, step := 0 } (Cons { neuron := 6, current := 2, step := 0 } (Cons { neuron := 7, current := 2, step := 0 } (Cons { neuron := 8, current := 2, step := 0 } (Cons { neuron := 9, current := 2, step := 0 } (Cons { neuron := 10, current := 2, step := 0 } (Cons { neuron := 11, current := 2, step := 0 } (Cons { neuron := 12, current := 2, step := 0 } (Cons { neuron := 13, current := 2, step := 0 } (Cons { neuron := 14, current := 2, step := 0 } (Cons { neuron := 15, current := 2, step := 0 } (Cons { neuron := 16, current := 2, step := 0 } Nil)))))))))))))))) }
+
+  total fn run (u : Unit) : Unit ! {Neural}
+    = perform spiking(network)

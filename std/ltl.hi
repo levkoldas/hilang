@@ -1,0 +1,98 @@
+/// Linear temporal logic over finite traces, and a runtime monitor.
+///
+/// A trace is a list of states; a state is the list of the atomic
+/// propositions (by number) true in it. The monitor reads the trace one
+/// state at a time and rewrites the formula to what the rest of the trace
+/// must satisfy (formula progression), so it needs no memory of the past.
+module std::ltl where
+  @[open] import std::list
+
+  data LTL where
+    LTrue : LTL
+    LFalse : LTL
+    Holds : Int -> LTL
+    LNot : LTL -> LTL
+    LAnd : LTL -> LTL -> LTL
+    LOr : LTL -> LTL -> LTL
+    Next : LTL -> LTL
+    Always : LTL -> LTL
+    Eventually : LTL -> LTL
+    Until : LTL -> LTL -> LTL
+
+  /// Conjunction, simplified when an operand is constant.
+  total fn mkAnd (a : LTL) (b : LTL) : LTL
+    = match a with
+      | LFalse => LFalse
+      | LTrue => b
+      | Holds p => (match b with
+        | LFalse => LFalse
+        | LTrue => a
+        | Holds q => LAnd a b
+        | LNot x => LAnd a b
+        | LAnd x y => LAnd a b
+        | LOr x y => LAnd a b
+        | Next x => LAnd a b
+        | Always x => LAnd a b
+        | Eventually x => LAnd a b
+        | Until x y => LAnd a b)
+      | LNot x => LAnd a b
+      | LAnd x y => LAnd a b
+      | LOr x y => LAnd a b
+      | Next x => LAnd a b
+      | Always x => LAnd a b
+      | Eventually x => LAnd a b
+      | Until x y => LAnd a b
+
+  /// What the rest of the trace must satisfy for f to hold now, given the
+  /// current state s.
+  total fn progress (f : LTL) (s : List Int) : LTL
+    = match f with
+      | LTrue => LTrue
+      | LFalse => LFalse
+      | Holds p => if elem p s then LTrue else LFalse
+      | LNot g => LNot (progress g s)
+      | LAnd g h => mkAnd (progress g s) (progress h s)
+      | LOr g h => LOr (progress g s) (progress h s)
+      | Next g => g
+      | Always g => mkAnd (progress g s) (Always g)
+      | Eventually g => LOr (progress g s) (Eventually g)
+      | Until g h => LOr (progress h s) (mkAnd (progress g s) (Until g h))
+
+  /// Whether f holds at the end of the trace (no state remains).
+  total fn atEnd (f : LTL) : Bool
+    = match f with
+      | LTrue => true
+      | LFalse => false
+      | Holds p => false
+      | LNot g => if atEnd g then false else true
+      | LAnd g h => if atEnd g then atEnd h else false
+      | LOr g h => if atEnd g then true else atEnd h
+      | Next g => false
+      | Always g => true
+      | Eventually g => false
+      | Until g h => false
+
+  /// Runs the monitor for f over the trace: whether the trace satisfies f.
+  total fn monitor (f : LTL) (states : List (List Int)) : Bool
+    = match states with
+      | Nil => atEnd f
+      | Cons s rest => monitor (progress f s) rest
+
+  /// Reference semantics of the fragment proved below: p holds in the
+  /// first state (holdsNow), in every state (holdsAlways).
+  total fn holdsNow (p : Int) (states : List (List Int)) : Bool
+    = match states with
+      | Nil => false
+      | Cons s rest => elem p s
+
+  total fn holdsAlways (p : Int) (states : List (List Int)) : Bool
+    = match states with
+      | Nil => true
+      | Cons s rest => if elem p s then holdsAlways p rest else false
+
+  // Monitor soundness for the fragment LTrue, LFalse, Holds p and
+  // Always (Holds p): the monitor's verdict is the reference semantics.
+  theorem monitor_true (t : List (List Int)) : monitor LTrue t = true := by { induction t }
+  theorem monitor_false (t : List (List Int)) : monitor LFalse t = false := by { induction t }
+  theorem monitor_holds (p : Int) (t : List (List Int)) : monitor (Holds p) t = holdsNow p t := by { induction t; simp monitor_true monitor_false }
+  theorem monitor_always (p : Int) (t : List (List Int)) : monitor (Always (Holds p)) t = holdsAlways p t := by { induction t; simp monitor_false }

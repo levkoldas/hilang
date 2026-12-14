@@ -1,0 +1,63 @@
+/// Quantum programs over linear qubits (§15.8, §32.2, §43).
+///
+/// A Qubit has no constructor: qubits come from `Quantum.qalloc` or from a
+/// function's parameters and are used at multiplicity 1, so the
+/// quantitative type system rejects cloning one. A gate consumes its
+/// qubits and returns them; a measurement consumes its qubit and returns
+/// the classical bit. The qubit dataflow of a function performing these
+/// operations is its circuit (`--emit qasm` writes it as OpenQASM 3): a
+/// gate under `if b then … else q`, with b a measured bit, is classically
+/// controlled.
+module std::quantum where
+  @[open] import std::list
+
+  /// A qubit.
+  data Qubit where {}
+
+  /// The two qubits a two-qubit gate returns, in operand order.
+  data Qubits where
+    Both : (1 a : Qubit) -> (1 b : Qubit) -> Qubits
+
+  effect Quantum {
+    qalloc : Unit -> Qubit;
+    h : 1 Qubit -> Qubit; x : 1 Qubit -> Qubit; y : 1 Qubit -> Qubit; z : 1 Qubit -> Qubit;
+    s : 1 Qubit -> Qubit; sdg : 1 Qubit -> Qubit; t : 1 Qubit -> Qubit; tdg : 1 Qubit -> Qubit;
+    cnot : 1 Qubit -> 1 Qubit -> Qubits; cz : 1 Qubit -> 1 Qubit -> Qubits; swap : 1 Qubit -> 1 Qubit -> Qubits;
+    mz : 1 Qubit -> Bool
+  }
+
+  /// A Pauli string, one factor per qubit from qubit 0: `X (Z (I Done))`
+  /// is X⊗Z⊗I.
+  data PauliString where
+    Done : PauliString
+    I : PauliString -> PauliString
+    X : PauliString -> PauliString
+    Y : PauliString -> PauliString
+    Z : PauliString -> PauliString
+
+  /// A stabilizer code [[n, k, d]] (§32.2): its stabilizer generators and
+  /// logical operators over n qubits, and the distance it claims.
+  structure QCode where
+    stabilizers : List PauliString
+    logicalX : List PauliString
+    logicalZ : List PauliString
+    distance : Nat
+
+  /// Fault-tolerant execution under a code: `code c` declares the code of
+  /// the program; `decode` turns the syndrome bits (one measured bit per
+  /// stabilizer generator) into a correction, which `correct` records in
+  /// the Pauli frame.
+  effect QEC {
+    code : QCode -> Unit;
+    decode : List Bool -> PauliString;
+    correct : PauliString -> Unit
+  }
+
+  /// A network of quantum processing units (§43): `link a b` declares an
+  /// entanglement link between units a and b; `entangle a b` creates a
+  /// Bell pair over a path of links and returns its half at a and its
+  /// half at b.
+  effect Net {
+    link : Nat -> Nat -> Unit;
+    entangle : Nat -> Nat -> Qubits
+  }

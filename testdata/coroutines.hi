@@ -1,0 +1,36 @@
+module example::coroutines where
+  // Four handlers, one per representation evidence passing gives a
+  // clause (§37.1): a reader resumes in tail position and runs in place
+  // at its perform; a generator does work after resuming, so its
+  // continuation is a value; an abort never resumes; amb resumes twice.
+  effect Ask { ask : Int -> Int }
+  effect Yield { yield : Int -> Int }
+  effect Fail { fail : Int -> Int }
+  effect Flip { flip : Int -> Int }
+
+  handler reader (base : Int) : Ask where
+    op ask x => resume k (base + x)
+
+  handler gen : Yield where
+    op yield x => x + resume k (x + 1)
+
+  handler stop : Fail where
+    op fail x => 0 - x
+
+  handler multishot amb : Flip where
+    op flip x => resume k 0 + resume k x
+
+  // Yields the values read from the reader, twice.
+  total fn produce (n : Int) : Int
+    = let a = perform ask(n) in let b = perform yield(a) in let c = perform yield(b) in c
+
+  total fn guarded (n : Int) : Int
+    = if n > 100 then perform fail(n) else n
+
+  total fn choose (n : Int) : Int
+    = let a = perform flip(n) in a + 1
+
+  // n = 5: reader gives 5, yield 5 → 6, yield 6 → 7: 5 + 6 + 7 = 18;
+  // guarded 5 = 5; choose: (0 + 1) + (5 + 1) = 7.
+  total fn main (n : Int) : Int
+    = (handle reader 0 with handle gen with produce n) + (handle stop with guarded n) + (handle amb with choose n)

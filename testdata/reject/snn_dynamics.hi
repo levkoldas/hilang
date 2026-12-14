@@ -1,0 +1,16 @@
+module example::snn_dynamics where
+  @[open] import std::snn
+
+  /// Gains one unit of potential per step: not a decay toward rest.
+  total fn charge (v : Int) : Int = v + 1
+
+  total fn hold (v : Int) : Int = v
+
+  // Rejected by neuron-dynamics-typecheck at the second neuron.
+  total fn network : SNN
+    = { neurons := Cons { threshold := 2, dynamics := hold } (Cons { threshold := 4, dynamics := charge } Nil),
+        synapses := Cons { pre := 0, post := 1, weight := 1, delay := 1 } Nil,
+        inputs := Cons { neuron := 0, current := 2, step := 0 } Nil }
+
+  total fn run (u : Unit) : Unit ! {Neural}
+    = perform spiking(network)

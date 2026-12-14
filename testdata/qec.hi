@@ -1,0 +1,27 @@
+module example::qec where
+  @[open] import std::quantum
+
+  /// The [[5,1,3]] perfect code.
+  total fn five : QCode
+    = { stabilizers := Cons (X (Z (Z (X (I Done))))) (Cons (I (X (Z (Z (X Done))))) (Cons (X (I (X (Z (Z Done))))) (Cons (Z (X (I (X (Z Done))))) Nil))),
+        logicalX := Cons (X (X (X (X (X Done))))) Nil,
+        logicalZ := Cons (Z (Z (Z (Z (Z Done))))) Nil,
+        distance := 3 }
+
+  /// A Clifford+T kernel under the code: four syndrome bits feed the
+  /// decoder, whose correction goes to the Pauli frame; the X before the
+  /// last measurement becomes a flipped bit.
+  total fn kernel (1 a : Qubit) (1 b : Qubit) : Bool ! {Quantum, QEC}
+    = let u = perform QEC.code(five) in
+      let a1 = perform t(perform h(a)) in
+      match perform cnot(a1, b) with
+      | Both c d =>
+        let s0 = perform mz(perform h(perform qalloc(()))) in
+        let s1 = perform mz(perform h(perform qalloc(()))) in
+        let s2 = perform mz(perform h(perform qalloc(()))) in
+        let s3 = perform mz(perform h(perform qalloc(()))) in
+        let fix = perform QEC.decode(Cons s0 (Cons s1 (Cons s2 (Cons s3 Nil)))) in
+        let v = perform QEC.correct(fix) in
+        let m = perform mz(perform t(d)) in
+        let n = perform mz(perform x(c)) in
+        m && n

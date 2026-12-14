@@ -1,0 +1,35 @@
+# Extensionless Go tools built at the root or inside cmd/<tool>.
+# Keep source files and directories with the same prefix visible.
+/hi*
+!/hi*.*
+!/hi*/
+/cmd/hi*/hi*
+!/cmd/hi*/hi*.*
+!/cmd/hi*/hi*/
+*.exe
+
+# Go build and test outputs
+*.test
+*.out
+/coverage.html
+
+# Compiled HILANG artifacts
+*.elf
+*.o
+*.obj
+*.wasm
+*.bin
+*.hex
+*.img
+*.hilib
+*.testlog
+*.manifest.json
+
+# Tool caches, logs, and scratch output
+.hicache/
+.hiserve/
+qemu_*.core
+*.log
+/build/
+/dist/
+/tmp_smoke/

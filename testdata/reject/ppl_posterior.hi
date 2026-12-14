@@ -1,0 +1,12 @@
+module example::ppl_posterior where
+  @[open] import std::dist
+
+  /// The posterior of rain given wet grass is about 0.79, not above 0.9.
+  @[posterior(1, 900, 1000)]
+  total fn weather : Nat ! {Prob}
+    = let rain = sample (Bernoulli 300) in
+      let u = observe (if rain = 1 then Bernoulli 900 else Bernoulli 100) 1 in
+      rain
+
+  fn main : Int
+    = int_of_float (handle enumerate with indicator 1 weather)

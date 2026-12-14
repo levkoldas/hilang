@@ -1,0 +1,33 @@
+module example::dqc where
+  @[open] import std::quantum
+
+  /// A line of three processing units.
+  total fn topology (u : Unit) : Unit ! {Net}
+    = let a = perform Net.link(0, 1) in perform Net.link(1, 2)
+
+  /// Teleports qubit q from unit 0 to unit 2 over a Bell pair: the
+  /// measured bits drive the corrections on the far half.
+  total fn teleport (1 q : Qubit) : Qubit ! {Quantum, Net}
+    = match perform entangle(0, 2) with
+      | Both e f =>
+        match perform cnot(q, e) with
+        | Both q1 e1 =>
+          let mq = perform mz(perform h(q1)) in
+          let me = perform mz(e1) in
+          let f1 = if me then perform x(f) else f in
+          if mq then perform z(f1) else f1
+
+  /// A CNOT between the halves of two Bell pairs held by units 0 and 2:
+  /// telegate-lower replaces it by the TeleGate protocol.
+  total fn remote (u : Unit) : Bool ! {Quantum, Net}
+    = match perform entangle(0, 1) with
+      | Both a b =>
+        match perform entangle(1, 2) with
+        | Both c d =>
+          match perform cnot(a, d) with
+          | Both a1 d1 =>
+            let m1 = perform mz(a1) in
+            let m2 = perform mz(b) in
+            let m3 = perform mz(c) in
+            let m4 = perform mz(d1) in
+            (m1 && m2) || (m3 && m4)

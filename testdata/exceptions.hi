@@ -1,0 +1,5 @@
+module example::exceptions where
+  total fn check (n : Int) : Int
+    = let a = (if n ≤ 3 then throw 42 else 0) in n + a
+  total fn main : Int
+    = check 2 * 2

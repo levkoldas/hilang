@@ -1,0 +1,35 @@
+module example::shader_reject where
+  @[open] import std::shader
+
+  data World where
+    WorldFrame : World
+  data Camera where
+    CameraFrame : Camera
+
+  // Rejected by shader-numeric-check and shader-backend-fuzz: the divisor
+  // can be zero.
+  @[shader]
+  total fn ratio (p : {v : Int | 0 ≤ v ∧ v ≤ 255}) : Int
+    = 1000 / p
+
+  // Rejected by shader-ad-type-check: the remainder has no derivative.
+  @[differentiable]
+  total fn wrap (x : Int) : Int = x % 7 + x
+
+  // Rejected by geometry-type-check: world coordinates relabelled as a
+  // camera point.
+  total fn launder (p : Point World) : Point Camera
+    = match p with
+      | Pt x y z => Pt x y z
+
+  // Rejected by uniformity-check: the barrier depends on the invocation.
+  total fn diverge (u : Unit) : Int ! {Gpu}
+    = let i = perform invocation(()) in
+      if i > 3 then (let b = perform barrier(()) in 1) else 0
+
+  // Rejected by barrier-sync-verify: the load reads a slot another
+  // invocation may still be storing.
+  total fn race (u : Unit) : Int ! {Gpu}
+    = let i = perform invocation(()) in
+      let s = perform store(i, 1) in
+      perform load(i + 1)

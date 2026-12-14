@@ -1,0 +1,164 @@
+/// Grammars and binary formats as data (§22.2, §51): a `Format` describes
+/// a binary layout field by field and a `Grammar` a context-free language
+/// over named tokens. The library interprets both (`parseFormat`,
+/// `printFormat`, `recognize`); the compiler's parser-gen and
+/// derivative-parser-lower passes replace an interpretation of a constant
+/// description by code generated for it, with a kernel-proved round trip
+/// (parse ∘ print = id) for every generated format parser.
+module std::grammar where
+  @[open] import std::list
+  @[open] import std::string
+
+  /// One field of a binary layout.
+  data Field where
+    /// A fixed byte (a magic number or version tag).
+    Magic : Int -> Field
+    /// A named byte.
+    U8 : String -> Field
+    /// A named big-endian 16-bit word, as its two bytes.
+    U16 : String -> Field
+    /// The remaining bytes, unparsed and uncopied (the last field only).
+    Rest : String -> Field
+
+  /// A binary layout: its fields in order.
+  structure Format where
+    formatName : String
+    fields : List Field
+
+  /// The value of a parsed field.
+  data FValue where
+    VByte : Int -> FValue
+    VWord : Int -> Int -> FValue
+    VBytes : List Int -> FValue
+
+  /// The outcome of parsing a prefix: the value and the unread input.
+  data Parsed (a : Type) where
+    Fail : Parsed a
+    Done : a -> List Int -> Parsed a
+
+  /// A byte sequence a format must accept: the compiler parses, prints and
+  /// re-parses it (parser-inverse-verify).
+  structure Example where
+    layout : Format
+    bytes : List Int
+
+  /// The values of the fields fs, read from the front of bs.
+  total fn parseFields (fs : List Field) (bs : List Int) : Parsed (List FValue)
+    = match fs with
+      | Nil => Done Nil bs
+      | Cons f rest => (match f with
+        | Magic m => (match bs with
+          | Nil => Fail
+          | Cons b more => if b = m then parseFields rest more else Fail)
+        | U8 n => (match bs with
+          | Nil => Fail
+          | Cons b more => (match parseFields rest more with
+            | Fail => Fail
+            | Done vs left => Done (Cons (VByte b) vs) left))
+        | U16 n => (match bs with
+          | Nil => Fail
+          | Cons h more => (match more with
+            | Nil => Fail
+            | Cons l more2 => (match parseFields rest more2 with
+              | Fail => Fail
+              | Done vs left => Done (Cons (VWord h l) vs) left)))
+        | Rest n => Done (Cons (VBytes bs) Nil) Nil)
+
+  /// The bytes of the values vs under the fields fs (values of the wrong
+  /// kind print nothing).
+  total fn printFields (fs : List Field) (vs : List FValue) : List Int
+    = match fs with
+      | Nil => Nil
+      | Cons f rest => (match f with
+        | Magic m => Cons m (printFields rest vs)
+        | U8 n => (match vs with
+          | Nil => Nil
+          | Cons v more => (match v with
+            | VByte b => Cons b (printFields rest more)
+            | VWord h l => Nil
+            | VBytes xs => Nil))
+        | U16 n => (match vs with
+          | Nil => Nil
+          | Cons v more => (match v with
+            | VByte b => Nil
+            | VWord h l => Cons h (Cons l (printFields rest more))
+            | VBytes xs => Nil))
+        | Rest n => (match vs with
+          | Nil => Nil
+          | Cons v more => (match v with
+            | VByte b => Nil
+            | VWord h l => Nil
+            | VBytes xs => xs)))
+
+  /// Parses bs with the format f.
+  total fn parseFormat (f : Format) (bs : List Int) : Parsed (List FValue) = parseFields f.fields bs
+
+  /// Prints the field values vs with the format f.
+  total fn printFormat (f : Format) (vs : List FValue) : List Int = printFields f.fields vs
+
+  /// A grammar symbol: a token or a nonterminal.
+  data Sym where
+    Tok : String -> Sym
+    NonTerm : String -> Sym
+
+  /// One alternative of a nonterminal.
+  structure Rule where
+    lhs : String
+    rhs : List Sym
+
+  /// A context-free grammar: its start symbol and rules.
+  structure Grammar where
+    start : String
+    rules : List Rule
+
+  /// A token sequence a grammar must accept (the compiler's soundness,
+  /// completeness and round-trip checks parse it).
+  structure Sentence where
+    language : Grammar
+    tokens : List String
+
+  /// A claim that two grammars define the same language
+  /// (grammar-equiv-check decides it for regular grammars and bounds it
+  /// otherwise).
+  structure Equivalence where
+    left : Grammar
+    right : Grammar
+
+  /// The number of symbols of the rules, each rule counting one more.
+  total fn grammarSize (rs : List Rule) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r more => 1 + length r.rhs + grammarSize more
+
+  mutual
+  /// Whether some rule of n among todo accepts ts.
+  total fn anyRule (fuel : Nat) (grammar : List Rule) (todo : List Rule) (n : String) (ts : List String) : Bool
+    decreases fuel
+    = if fuel = 0 then false
+      else (match todo with
+        | Nil => false
+        | Cons r more =>
+            if equals r.lhs n then (if alternative (fuel - 1) grammar r.rhs ts then true else anyRule (fuel - 1) grammar more n ts)
+            else anyRule (fuel - 1) grammar more n ts)
+
+  /// Whether the right-linear alternative rhs accepts ts.
+  total fn alternative (fuel : Nat) (grammar : List Rule) (rhs : List Sym) (ts : List String) : Bool
+    decreases fuel
+    = if fuel = 0 then false
+      else (match rhs with
+        | Nil => (match ts with
+          | Nil => true
+          | Cons t more => false)
+        | Cons s rest => (match s with
+          | NonTerm m => anyRule (fuel - 1) grammar grammar m ts
+          | Tok a => (match ts with
+            | Nil => false
+            | Cons t more => if equals a t then alternative (fuel - 1) grammar rest more else false)))
+  end
+
+  /// Whether the right-linear grammar g accepts the tokens ts (every
+  /// alternative is tokens followed by at most one nonterminal). Between
+  /// two tokens the search visits every rule at most once along a path, so
+  /// its fuel, the grammar's size per token, bounds it.
+  total fn recognize (g : Grammar) (ts : List String) : Bool
+    = anyRule ((length ts + 1) * (grammarSize g.rules + 2)) g.rules g.rules g.start ts

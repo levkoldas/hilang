@@ -1,0 +1,5 @@
+module reject::tagged_unbounded where
+  @[layout(tagged)]
+  data Wide where
+    Nothing : Wide
+    Any : Int -> Wide

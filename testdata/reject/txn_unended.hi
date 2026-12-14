@@ -1,0 +1,11 @@
+module example::txn_unended where
+  @[open] import std::transaction
+
+  data Key where
+    Acct : Key
+
+  effect Txn { begin : Int -> Int; read : Int -> Key -> Int -> Int; write : Int -> Key -> Int -> Int; commit : Int -> Int; isolation : Serializable -> Int }
+
+  // Transaction 2 neither commits nor aborts.
+  total fn dangling : Int
+    = let a = perform isolation(SerializableLevel) in let b = perform begin(1) in let c = perform write(1, Acct, 5) in let d = perform commit(1) in let e = perform begin(2) in perform read(2, Acct, 5)

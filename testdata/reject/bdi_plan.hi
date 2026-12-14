@@ -1,0 +1,7 @@
+module example::bdi_plan where
+  @[open] import std::bdi
+
+  // The only plan for the goal needs a key the courier lacks.
+  total fn courier : Unit ! {BDI}
+    = let a = perform believe(Cons (IsNot "key") Nil) in
+      perform plan({ name := "walk", goal := "at_door", context := Cons (Is "key") Nil, actions := Cons "move" Nil, effects := Cons (Is "at_door") Nil })

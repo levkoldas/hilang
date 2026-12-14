@@ -1,0 +1,18 @@
+module example::genref where
+  @[open] import std::genref
+
+  /// A reference read back from the table value it was taken from: no
+  /// free can lie between, so generational-ref removes the check.
+  total fn fresh (gens : Array Int) (vals : Array Int) (s : Int) : Int
+    = let r = genRef gens s in genGet gens vals r
+
+  /// A reference read after a free of its slot: the check stays.
+  total fn afterFree (gens : Array Int) (vals : Array Int) (s : Int) (t : Int) : Int
+    = let r = genRef gens s in
+      let g = genFree gens t in
+      genGet g vals r
+
+  fn main (n : Nat) : Int =
+    let gens = generations 4 in
+    let vals = array_new 4 (n + 1) in
+    fresh gens vals 1 + afterFree gens vals 1 2

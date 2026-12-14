@@ -1,0 +1,189 @@
+/// Discrete probability (§39.3): distributions over Nat, the `Prob` effect
+/// a model performs, and inference as handlers.
+///
+/// A model is an ordinary HILANG function with `Prob` in its row: it draws
+/// with `sample d`, conditions with `observe d x`, `condition b` and
+/// `score w t`, and returns a first-order value (a number, a Boolean, a
+/// string or a constructor applied to them, such as std::fair's Decision);
+/// the result functions below read a Nat. Every draw is a chain of `flip`s (one
+/// choice between an outcome and the rest of the mass), so a handler that
+/// resumes each flip twice enumerates the model exactly:
+///
+///   handle enumerate with indicator 1 model   -- unnormalised P(model = 1, evidence)
+///   handle enumerate with always model        -- P(evidence)
+///
+/// `importance seed` runs the model once, drawing from a xorshift
+/// generator and weighting the result by its factors (likelihood
+/// weighting); `derivative` carries the derivative of the expectation with
+/// respect to the parameter of the `sampleParam` draws (dual numbers).
+/// Probabilities are rational: Bernoulli p in thousandths, Categorical
+/// weights over their sum, Uniform n over n; handlers compute in binary64.
+module std::dist where
+  @[open] import std::list
+  @[open] import std::nat
+  @[open] import std::option
+
+  /// A finite distribution over 0 … support − 1.
+  data Dist where
+    /// 1 with probability p/1000, else 0.
+    Bernoulli : Nat -> Dist
+    /// i with probability wᵢ / Σ w (weights are non-negative).
+    Categorical : List Int -> Dist
+    /// each of 0 … n − 1 with probability 1/n.
+    Uniform : Nat -> Dist
+
+  /// The probabilistic operations: `flip w t` is true with probability
+  /// w/t, `flipParam θ` is true with probability θ/1000 for the model's
+  /// parameter θ, `factor w t` multiplies the run's weight by w/t, and
+  /// `reject` gives the run weight zero.
+  effect Prob { reject : () -> (); flip : Int -> Int -> Bool; flipParam : Int -> Bool; factor : Int -> Int -> () }
+
+  /// The number of outcomes of d.
+  total fn support (d : Dist) : Nat
+    = match d with
+      | Bernoulli p => 2
+      | Categorical ws => length ws
+      | Uniform n => n
+
+  /// The denominator of d's probabilities.
+  total fn mass (d : Dist) : Int
+    = match d with
+      | Bernoulli p => 1000
+      | Categorical ws => sumWeights ws
+      | Uniform n => n
+
+  /// The numerator of P(x) under d.
+  total fn weight (d : Dist) (x : Nat) : Int
+    = match d with
+      | Bernoulli p => if x = 1 then p else if x = 0 then 1000 - p else 0
+      | Categorical ws => nthWeight ws x
+      | Uniform n => if x < n then 1 else 0
+
+  /// The sum of the weights.
+  total fn sumWeights (ws : List Int) : Int
+    = match ws with
+      | Nil => 0
+      | Cons w more => w + sumWeights more
+
+  /// The weight at index x (0 past the end).
+  total fn nthWeight (ws : List Int) (x : Nat) : Int
+    = match ws with
+      | Nil => 0
+      | Cons w more => if x = 0 then w else nthWeight more (pred x)
+
+  /// Draws index i or a later one of ws, rest being the weight of ws: the
+  /// last outcome takes what the flips before it left.
+  total fn drawFrom (ws : List Int) (rest : Int) (i : Nat) : Nat ! {Prob}
+    = match ws with
+      | Nil => i
+      | Cons w more =>
+        match more with
+        | Nil => i
+        | Cons v others => if perform flip(w, rest) then i else drawFrom more (rest - w) (i + 1)
+
+  /// Draws one of i … n − 1 uniformly.
+  total fn drawUniform (n : Nat) (i : Nat) : Nat ! {Prob}
+    decreases n - i
+    = if i + 1 ≥ n then i else if perform flip(1, n - i) then i else drawUniform n (i + 1)
+
+  /// A draw from d; a distribution without mass rejects the run.
+  total fn sample (d : Dist) : Nat ! {Prob}
+    = if mass d ≤ 0 then (let u = perform reject(()) in 0)
+      else match d with
+        | Bernoulli p => if perform flip(p, 1000) then 1 else 0
+        | Categorical ws => drawFrom ws (sumWeights ws) 0
+        | Uniform n => drawUniform n 0
+
+  /// A Bernoulli draw with the model's parameter θ (in thousandths): the
+  /// draws the `derivative` handler differentiates through.
+  total fn sampleParam (theta : Nat) : Nat ! {Prob}
+    = if perform flipParam(theta) then 1 else 0
+
+  /// Conditions the run on d having produced x: its weight is multiplied
+  /// by P(x).
+  total fn observe (d : Dist) (x : Nat) : () ! {Prob}
+    = if mass d ≤ 0 then perform reject(()) else perform factor(weight d x, mass d)
+
+  /// Conditions the run on b.
+  total fn condition (b : Bool) : () ! {Prob}
+    = if b then () else perform reject(())
+
+  /// Multiplies the run's weight by w/t.
+  total fn score (w : Int) (t : Int) : () ! {Prob}
+    = perform factor(w, t)
+
+  /// An endogenous variable of a structural causal model (§23.5): the
+  /// forced value under an intervention do(x = v), given as Some v, else
+  /// its natural value.
+  total fn mechanism (forced : Option Int) (natural : Int) : Int
+    = match forced with
+      | Some v => v
+      | None => natural
+
+  /// Result functions for the handlers: the indicator of v, the constant
+  /// 1 (the evidence) and the value itself.
+  total fn indicator (v : Nat) (x : Nat) : Float = if x = v then 1.0 else 0.0
+  total fn always (x : Nat) : Float = 1.0
+  total fn real (x : Nat) : Float = float_of_int x
+
+  /// The expectation of a choice: a with probability w/t, b otherwise.
+  total fn mix (w : Int) (t : Int) (a : Float) (b : Float) : Float
+    = (float_of_int w * a + float_of_int (t - w) * b) / float_of_int t
+
+  /// a weighted by w/t.
+  total fn scaled (w : Int) (t : Int) (a : Float) : Float
+    = float_of_int w * a / float_of_int t
+
+  /// Exact inference: Σ over the runs of the handled computation of the
+  /// run's probability times its weight times its result.
+  handler multishot enumerate : Prob where
+    op reject u => 0.0
+    op flip w t => mix w t (resume k true) (resume k false)
+    op flipParam p => mix p 1000 (resume k true) (resume k false)
+    op factor w t => scaled w t (resume k ())
+
+  /// The next state of the xorshift64 generator.
+  total fn xorshift (s : Int) : Int
+    = let a = s ^ (s << 13) in
+      let b = a ^ (a >> 7) in
+      b ^ (b << 17)
+
+  /// A draw below t (t > 0) from generator state s.
+  total fn below (s : Int) (t : Int) : Int
+    = if t ≤ 0 then 0 else (s & 0x7FFFFFFFFFFFFFFF) % t
+
+  /// Importance sampling (likelihood weighting): one run of the handled
+  /// computation, its flips drawn from the generator state, its result
+  /// times its weight. Averaging over seeds estimates `enumerate`.
+  handler importance (seed : Int) : Prob where
+    op reject u => 0.0
+    op flip w t => resume k (below seed t < w) with xorshift seed
+    op flipParam p => resume k (below seed 1000 < p) with xorshift seed
+    op factor w t => scaled w t (resume k ())
+
+  /// A value and its derivative with respect to the parameter θ.
+  structure Dual where
+    value : Float
+    slope : Float
+
+  /// x as a constant: its derivative is zero.
+  total fn dual (x : Float) : Dual = Dual.mk x 0.0
+
+  /// The expectation of a choice and its derivative; the choice depends
+  /// on θ when tangent.
+  total fn dmix (tangent : Bool) (w : Int) (t : Int) (a : Dual) (b : Dual) : Dual
+    = Dual.mk (mix w t a.value b.value)
+        (mix w t a.slope b.slope + (if tangent then (a.value - b.value) / float_of_int t else 0.0))
+
+  /// a weighted by w/t, with its derivative.
+  total fn dscaled (w : Int) (t : Int) (a : Dual) : Dual
+    = Dual.mk (scaled w t a.value) (scaled w t a.slope)
+
+  /// Exact inference with forward-mode differentiation: the expectation
+  /// of the handled computation and its derivative with respect to the
+  /// parameter (in thousandths) of its `sampleParam` draws.
+  handler multishot derivative : Prob where
+    op reject u => Dual.mk 0.0 0.0
+    op flip w t => dmix false w t (resume k true) (resume k false)
+    op flipParam p => dmix true p 1000 (resume k true) (resume k false)
+    op factor w t => dscaled w t (resume k ())

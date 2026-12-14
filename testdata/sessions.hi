@@ -1,0 +1,12 @@
+module example::sessions where
+  effect Chan { send : Int -> Int; recv : Int -> Int }
+  protocol P { client : !Int.!Int.end; server : ?Int.?Int.end }
+
+  total fn produce (c : sess client) (n : Int) : Int
+    = let a = perform send(c, n) in perform send(c, n + 1)
+
+  total fn takeall (c : sess server) : Int
+    = let a = perform recv(c) in let b = perform recv(c) in a * b
+
+  total fn main : Int
+    = let c = (channel_new 4 as sess client) in let x = produce c 5 in takeall (channel_peer c)

@@ -1,0 +1,7 @@
+module example::match where
+
+  total fn classify (n : Int) : Int
+    = match n with
+      | 0 => 10
+      | 1 => 20
+      | x => x + 30

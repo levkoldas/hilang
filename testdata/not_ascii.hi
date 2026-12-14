@@ -1,0 +1,4 @@
+module example::not_ascii where
+
+  total fn run (n : Int) : Int
+    = if !(n ≡ 5) then n else 7

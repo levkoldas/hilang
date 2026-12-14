@@ -1,0 +1,21 @@
+module example::tla_refine where
+  @[open] import std::list
+
+  data Counter where
+    C : Int -> Counter
+
+  effect TLA { model : Counter -> (Counter -> Nat -> Counter) -> Nat -> (Counter -> Bool) -> Int; refines : (Int -> Counter) -> List Int -> Int; observed : List Counter -> Int }
+
+  total fn step (s : Counter) (a : Nat) : Counter
+    = match s with
+      | C x => if x < 3 then C (x + 1) else s
+
+  total fn any (s : Counter) : Bool = true
+
+  total fn abstract (pc : Int) : Counter = C pc
+
+  // The implementation jumps from 1 to 3, which no action does.
+  total fn spec : Int = let a = perform model(C 0, step, 1, any) in perform refines(abstract, Cons 0 (Cons 1 (Cons 3 Nil)))
+
+  // A recorded run that starts in the wrong state.
+  total fn runs : Int = let a = perform model(C 0, step, 1, any) in perform observed(Cons (C 1) (Cons (C 2) Nil))

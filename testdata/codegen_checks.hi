@@ -1,0 +1,41 @@
+/// Compiler-structure checks (§18.9): guarded corecursive streams,
+/// polymorphic functions the bidirectional elaborator re-checks, a table
+/// lookup proved free of bounds-check-bypass leaks in the machine IR, a
+/// learned cost model choosing the optimization level, and contracts the
+/// kernel proves statically or the program boundary monitors.
+module example::codegen_checks where
+  @[open] import std::codegen
+
+  /// A stream: its head and a thunk of its tail.
+  data Seq where
+    SCons : Int -> (Unit -> Seq) -> Seq
+
+  /// 1, 1, 1, …: the recursive reference is a constructor's argument.
+  @[corecursive]
+  partial fn ones (u : Unit) : Seq = SCons 1 ones
+
+  /// n, n + 1, …: a partial application under the constructor.
+  @[corecursive]
+  partial fn nats (n : Int) (u : Unit) : Seq = SCons n (nats (n +% 1))
+
+  /// The identity, at every type.
+  total fn ident (x : a) : a = x
+
+  /// f applied twice, at every type.
+  total fn twice (f : a -> a) (x : a) : a = f (f x)
+
+  total fn bump (n : Int) : Int = twice ident n +% 1
+
+  /// One bounds-checked load indexed by the argument: nothing it loads
+  /// addresses memory again.
+  @[spec_ct]
+  total fn lookup (t : Array Int) (i : Int) : Int
+    = if 0 ≤ i && i < array_len t then array_get t i else 0
+
+  total fn model : CostModel = { perInstruction := 1, perBlock := 2, perCall := 5, perLoad := 3 }
+
+  total fn half (n : {v : Int | v ≥ 0}) : Int
+    ensures result ≥ 0
+    = n / 2
+
+  fn main (n : Nat) : Int = half n + lookup (array_new 4 0) 1 + bump n

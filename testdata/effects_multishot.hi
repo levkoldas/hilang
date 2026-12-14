@@ -1,0 +1,13 @@
+module example::effects_multishot where
+  effect Choose { flip : Int -> Int }
+
+  // Every flip continues twice: the continuation is a value.
+  handler multishot every : Choose where
+    op flip x => (resume k 0) + (resume k 1)
+
+  total fn pick (n : Int) : Int
+    = let a = perform flip(0) in let b = perform flip(1) in a * n + b
+
+  // Σ a·n + b over a, b ∈ {0, 1}: 2n + 2.
+  total fn main (n : Int) : Int
+    = handle every with pick n

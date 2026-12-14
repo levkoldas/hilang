@@ -1,0 +1,24 @@
+/// Streams as generators: a state and a step function, unfolded on demand.
+module std::stream where
+  @[open] import std::list
+
+  /// An infinite stream: the current state and how to advance it.
+  structure Gen (s : Type) where
+    current : s
+    next : s -> s
+
+  /// The stream advanced by one.
+  total fn advance (g : Gen s) : Gen s = { current := g.next g.current, next := g.next }
+
+  /// The first n states.
+  total fn takeGen (n : Nat) (g : Gen s) : List s
+    decreases n
+    = if n = 0 then Nil else Cons g.current (takeGen (n - 1) (advance g))
+
+  /// The state after n steps.
+  total fn nth (n : Nat) (g : Gen s) : s
+    decreases n
+    = if n = 0 then g.current else nth (n - 1) (advance g)
+
+  /// The naturals from n.
+  total fn from (n : Int) : Gen Int = { current := n, next := fn (x : Int) => x + 1 }

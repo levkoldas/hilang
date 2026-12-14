@@ -1,0 +1,17 @@
+module example::pipeline where
+  /// Typed lowering (§20.8): the passes certify the compiler's own lowering
+  /// of this module. `compose` and `adder` return closures, which closure
+  /// conversion and defunctionalization turn into constructors and one
+  /// first-order apply function; the entry is run through the whole
+  /// lowering chain against its CORE. `mix` asks for two diverse variants.
+  total fn compose (f : Int -> Int) (g : Int -> Int) : Int -> Int = fn (x : Int) => f (g x)
+
+  total fn adder (k : Int) : Int -> Int = fn (x : Int) => x + k
+
+  total fn twice (x : Int) : Int = x * 2
+
+  @[diverse(2)]
+  total fn mix (a : Int) (b : Int) : Int = a * 3 + b * 5 + a * b
+
+  // (n·2 + 7) + mix n 1
+  total fn main (n : Int) : Int = (compose (adder 7) twice) n + mix n 1

@@ -1,0 +1,38 @@
+/// Avionics (§38.3): a mixed-criticality flight-control task set under
+/// fixed priorities with its modes, arrivals and enforcer budgets, the
+/// altitude crossing it must react to, and a sensor stream with its rates,
+/// buffers, overflow strategies and clocks.
+module example::avionics where
+  @[open] import std::rt
+
+  total fn ctl : RtTask
+    = { name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4,
+        paths := Cons (Cons 1 (Cons 1 (Cons 1 Nil))) (Cons (Cons 2 (Cons 2 Nil)) Nil), budget := 4 }
+
+  total fn nav : RtTask
+    = { name := "nav", level := Hi, period := 20, deadline := 20, wcetLo := 3, wcetHi := 5, paths := Nil, budget := 0 }
+
+  total fn logger : RtTask
+    = { name := "log", level := Lo, period := 40, deadline := 40, wcetLo := 6, wcetHi := 6, paths := Nil, budget := 6 }
+
+  total fn flight : Unit ! {RealTime}
+    = let a = perform scheduler(FixedPriority) in
+      let b = perform task(ctl) in
+      let c = perform task(nav) in
+      let d = perform task(logger) in
+      let e = perform arrival("ctl", 12) in
+      let f = perform arrival("nav", 20) in
+      let g = perform arrival("log", 40) in
+      let h = perform mode({ name := "nominal", tasks := Cons "ctl" (Cons "nav" (Cons "log" Nil)) }) in
+      let i = perform mode({ name := "degraded", tasks := Cons "ctl" (Cons "nav" Nil) }) in
+      let j = perform transition("nominal", "degraded") in
+      perform crossing({ signal := "alt", init := 0, rate := 500, threshold := 1000, bound := 3000 })
+
+  total fn sensors : Unit ! {RealTime}
+    = let a = perform channel({ source := "adc", sink := "filt", produced := 2, consumed := 3, initial := 0, capacity := 4, overflow := Block, lossless := true }) in
+      let b = perform channel({ source := "filt", sink := "out", produced := 1, consumed := 2, initial := 0, capacity := 1, overflow := DropOldest, lossless := false }) in
+      let c = perform clock({ signal := "fast", base := "base", every := 2 }) in
+      let d = perform clock({ signal := "slow", base := "fast", every := 3 }) in
+      let e = perform clock({ signal := "other", base := "base", every := 6 }) in
+      let f = perform sync("slow", "other") in
+      perform memory(16)

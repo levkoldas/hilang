@@ -1,0 +1,6 @@
+module example::rt_lossless where
+  @[open] import std::rt
+
+  // A lossless channel must not drop its oldest token.
+  total fn sensors : Unit ! {RealTime}
+    = perform channel({ source := "adc", sink := "filt", produced := 1, consumed := 1, initial := 0, capacity := 2, overflow := DropOldest, lossless := true })

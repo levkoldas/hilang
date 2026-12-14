@@ -1,0 +1,15 @@
+module example::fair_audit where
+  @[open] import std::list
+  @[open] import std::dist
+  @[open] import std::fair
+
+  total fn w3 (a : Int) (b : Int) (c : Int) : List Int = Cons a (Cons b (Cons c Nil))
+
+  /// The classifier: approve a score of at least 2.
+  total fn approve (score : Nat) : Nat = if score ≥ 2 then 1 else 0
+
+  total fn audit : Audit
+    = Audit.mk (append (replicate 10 (Decision.mk 0 1 1)) (append (replicate 10 (Decision.mk 0 0 0))
+        (append (replicate 12 (Decision.mk 1 1 1)) (replicate 8 (Decision.mk 1 0 0))))) 300 50000
+
+  fn main : Int = 0

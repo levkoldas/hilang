@@ -1,0 +1,15 @@
+module example::fed_dropout where
+  @[open] import std::federated
+
+  total fn r : Round = Round.mk 10 3 0 1000 1100 4 false NoFilter SumAgg
+
+  fn training : () ! {Federated}
+    = let p0 = perform broadcast(r) in
+      let p1 = perform train(r) in
+      let p2 = perform clipUpdates(r) in
+      let p3 = perform addNoise(r) in
+      let p4 = perform upload(r) in
+      let p5 = perform aggregate(r) in
+      perform account(Budget.mk 8000 10)
+
+  fn main : Int = 0

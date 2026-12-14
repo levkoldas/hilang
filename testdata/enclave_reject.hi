@@ -1,0 +1,33 @@
+module example::enclave_reject where
+  @[open] import std::tee
+
+  // Rejected by attestation-proof-check (the evidence's code digest
+  // differs) and by nested-enclave-check (the vm is unmeasured).
+  total fn broken : Attestation
+    = { platform := SGX,
+        measured := Cons { component := "code", digest := 1 } (Cons { component := "toolchain", digest := 2 } (Cons { component := "version", digest := 3 } Nil)),
+        evidence := Cons { component := "code", digest := 9 } (Cons { component := "toolchain", digest := 2 } (Cons { component := "version", digest := 3 } Nil)),
+        chain := Cons { parent := "hw", child := "vm" } Nil }
+
+  // Rejected by enclave-partition-check: enclave code reads a host file.
+  total fn ambient (x : Int) : Int ! {Enclave, Host}
+    = let a = perform attest(broken) in
+      perform file(x)
+
+  // Rejected by ifc-boundary-check: the classified key leaves unreleased.
+  total fn leak (key : Int) : Unit ! {Enclave}
+    = let k = perform classified(key) in
+      perform export(k + 1)
+
+  // Rejected by declassification-verify: the attacker chooses what is
+  // released.
+  total fn steer (key : Int) (req : Int) : Unit ! {Enclave}
+    = let k = perform classified(key) in
+      let r = perform untrusted(req) in
+      let out = perform declassify(k + r) in
+      perform export(out)
+
+  // Rejected by side-channel-tee-check: control flow depends on the key.
+  total fn timing (key : Int) : Int ! {Enclave}
+    = let k = perform classified(key) in
+      if k > 0 then 1 else 2

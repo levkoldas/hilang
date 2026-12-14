@@ -1,0 +1,13 @@
+module example::effects_nontail where
+  effect Count { bump : Int -> Int }
+
+  // The clause continues after the resumed computation returns.
+  handler counting : Count where
+    op bump x => (resume k x) + 1
+
+  total fn bumps (i : Int) (n : Int) : Int
+    = if n ≤ i then 0 else perform bump(i) + bumps (i + 1) n
+
+  // Σ i for i < n, plus one per bump.
+  total fn main (n : Int) : Int
+    = handle counting with bumps 0 n

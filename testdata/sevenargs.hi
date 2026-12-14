@@ -1,0 +1,11 @@
+module example::sevenargs where
+
+  // Seven value parameters plus a recursion depth k: the non-tail recursion
+  // keeps f out of line, so main performs real calls; on x86-64 the last two
+  // arguments travel on the stack.
+  total fn f (k : Int) (a : Int) (b : Int) (c : Int) (d : Int) (e : Int) (g : Int) (h : Int) : Int
+    = if k ≤ 0 then a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * g + 7 * h else f (k - 1) a b c d e g h * 2 - f (k - 1) a b c d e g h
+
+  // n is the first command-line argument (0 when absent), so nothing folds.
+  total fn main (n : Int) : Int
+    = f (n + 2) (n + 1) (n + 2) (n + 3) (n + 4) (n + 5) (n + 6) (n + 7)

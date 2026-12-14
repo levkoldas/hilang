@@ -1,0 +1,7 @@
+module example::bdi_session where
+  @[open] import std::bdi
+
+  // The hub expects pickup first, the courier sends ok.
+  total fn courier : Unit ! {BDI}
+    = let a = perform dialog({ sender := "courier", receiver := "hub", steps := Cons (Cons "pickup" Nil) (Cons (Cons "ok" Nil) Nil) }) in
+      perform send({ sender := "courier", receiver := "hub", label := "ok" })

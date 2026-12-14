@@ -1,0 +1,10 @@
+/// A repair plan with too few helpers: two surviving shards cannot rebuild
+/// a shard of a code with six data shards, so repair-plan-verify rejects
+/// the plan.
+module example::storage_repair where
+  @[open] import std::storage
+
+  total fn blobs : Unit ! {Storage}
+    = let a = perform code(ReedSolomon 9 6) in
+      let b = perform payload(Cons 3 (Cons 1 (Cons 4 (Cons 1 (Cons 5 (Cons 9 Nil)))))) in
+      perform repair({ lostShard := 0, helpers := Cons 1 (Cons 2 Nil) })

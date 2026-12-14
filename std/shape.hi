@@ -1,0 +1,88 @@
+/// Shape-dependent arrays and logical regions (§19.7): `Array<Shape, T>`.
+///
+/// Matrices are the builtin `Matrix` (`matrix_new rows cols`,
+/// `matrix_mul`, `matrix_add`, `matrix_transpose`, …). The compiler infers
+/// the shape of every matrix a program builds from its code — dimensions
+/// are literals or the program's own Int parameters — and rejects a
+/// product or sum whose dimensions cannot agree (size-type-infer). The
+/// rank-polymorphic reduction `reduceAxis` is specialized to the loop nest
+/// of its axis where the axis is known (rank-infer).
+///
+/// Regions are partitioned into pieces that tasks use with privileges;
+/// the compiler proves every partition a disjoint, complete tiling and
+/// serializes tasks whose uses conflict (logical-region-split), and places
+/// each datum on the locale that accesses it most (locality-infer).
+module std::shape where
+  @[open] import std::list
+
+  /// acc[0][j] + m[i][j] for every column j from j below cols.
+  total fn addRowFrom (m : Matrix) (i : Int) (acc : Matrix) (j : Int) (cols : Int) : Matrix ! {alloc}
+    decreases cols - j
+    = if j ≥ cols then acc else addRowFrom m i (matrix_set acc 0 j (matrix_get acc 0 j + matrix_get m i j)) (j + 1) cols
+
+  /// The column sums of the rows from i below rows, added to acc.
+  total fn sumColsFrom (m : Matrix) (acc : Matrix) (i : Int) (rows : Int) : Matrix ! {alloc}
+    decreases rows - i
+    = if i ≥ rows then acc else sumColsFrom m (addRowFrom m i acc 0 (matrix_cols m)) (i + 1) rows
+
+  /// Reduction along axis 0: the 1 × cols matrix of column sums.
+  total fn sumCols (m : Matrix) : Matrix ! {alloc} = sumColsFrom m (matrix_new 1 (matrix_cols m)) 0 (matrix_rows m)
+
+  /// The sum of row i of m from column j below cols.
+  total fn rowSumFrom (m : Matrix) (i : Int) (j : Int) (cols : Int) : Int
+    decreases cols - j
+    = if j ≥ cols then 0 else matrix_get m i j + rowSumFrom m i (j + 1) cols
+
+  /// The row sums of the rows from i below rows, stored in acc.
+  total fn sumRowsFrom (m : Matrix) (acc : Matrix) (i : Int) (rows : Int) : Matrix ! {alloc}
+    decreases rows - i
+    = if i ≥ rows then acc else sumRowsFrom m (matrix_set acc i 0 (rowSumFrom m i 0 (matrix_cols m))) (i + 1) rows
+
+  /// Reduction along axis 1: the rows × 1 matrix of row sums.
+  total fn sumRows (m : Matrix) : Matrix ! {alloc} = sumRowsFrom m (matrix_new (matrix_rows m) 1) 0 (matrix_rows m)
+
+  /// Reduction along a runtime axis: 0 sums the columns, any other axis
+  /// the rows. rank-infer replaces a call with a known axis by the loop
+  /// nest of that axis.
+  total fn reduceAxis (axis : Int) (m : Matrix) : Matrix ! {alloc}
+    = if axis = 0 then sumCols m else sumRows m
+
+  /// A half-open range [lo, hi) of a region's index space.
+  structure Piece where
+    lo : Nat
+    hi : Nat
+
+  /// A region of size elements split into pieces.
+  structure Partition where
+    name : String
+    size : Nat
+    pieces : List Piece
+
+  /// How a task uses a piece.
+  data Privilege where
+    ReadOnly : Privilege
+    ReadWrite : Privilege
+    Reduces : Privilege
+
+  /// Task task uses piece number piece of the partition named space
+  /// with a privilege.
+  structure RegionUse where
+    task : String
+    space : String
+    piece : Nat
+    privilege : Privilege
+
+  /// Task task, running on locale, accesses datum count times.
+  structure Access where
+    task : String
+    locale : String
+    datum : String
+    count : Nat
+
+  /// `partition p` declares a partition, `use u` a task's use of a piece,
+  /// `access a` an access a profile recorded.
+  effect Regions {
+    partition : Partition -> Unit;
+    use : RegionUse -> Unit;
+    access : Access -> Unit
+  }

@@ -1,0 +1,9 @@
+/// Lenses (§16.9): first-class views of a part a of a whole s, with a
+/// getter and a setter. A lens is lawful when putting back what was got
+/// changes nothing (GetPut), getting what was put returns it (PutGet) and
+/// a second put overrides the first (PutPut); the compiler checks the
+/// laws of every Lens constant.
+module std::lens where
+  structure Lens (s : Type) (a : Type) where
+    get : s -> a
+    put : s -> a -> s

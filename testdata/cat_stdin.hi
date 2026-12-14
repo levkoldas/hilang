@@ -1,0 +1,10 @@
+module example::cat_stdin where
+  @[open] import std::io
+
+  // Copies standard input to standard output in chunks until end of
+  // input; the entry returns Unit, so the program exits 0.
+  partial fn copy (u : ()) : ()
+    = let chunk = readStdin 65536 in
+      if string_len chunk = 0 then () else let w = print chunk in copy ()
+
+  fn main : () = copy ()

@@ -1,0 +1,5 @@
+module example::matrix_shape where
+  // (2 × 3) · (2 × 3) inside the entry: size-type-infer proves the inner
+  // dimensions 3 and 2 differ, so the program is rejected before it runs.
+  total fn main (n : Int) : Int
+    = matrix_get (matrix_mul (matrix_new 2 3) (matrix_new 2 3)) 0 0

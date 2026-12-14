@@ -1,0 +1,16 @@
+/// Decidable equality.
+module std::eq where
+  /// Types with a decidable equality. `ne` defaults to the negation of `eq`.
+  class Eq (a : Type) where
+    eq : a -> a -> Bool
+    ne : a -> a -> Bool
+    ne x y = if eq x y then false else true
+
+  instance eqInt : Eq Int where
+    eq x y = x = y
+
+  instance eqNat : Eq Nat where
+    eq x y = x = y
+
+  instance eqBool : Eq Bool where
+    eq x y = if x then y else (if y then false else true)

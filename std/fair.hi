@@ -1,0 +1,35 @@
+/// Algorithmic fairness (§45.3). A population model is a std::dist model
+/// returning a `Decision`: it draws an applicant — the protected group
+/// (0 or 1), the true outcome and the features — and applies the
+/// classifier, an ordinary HILANG function, to the features. Its contracts
+/// are attributes: `@[parity(ε)]` bounds the demographic-parity gap
+/// |P(ŷ = 1 | group 0) − P(ŷ = 1 | group 1)|, `@[opportunity(ε)]` the
+/// same over the applicants whose outcome is 1, both in thousandths;
+/// `@[admissible(x)]` names a draw the prediction may depend on even
+/// where the group influences it (a resolving variable). The compiler
+/// certifies the contracts exactly from the model's code.
+module std::fair where
+  @[open] import std::list
+
+  /// One decision of the classifier.
+  structure Decision where
+    group : Nat
+    outcome : Nat
+    predicted : Nat
+
+  /// Decisions observed from a deployed classifier, with the parity gap
+  /// they must certify (thousandths) at confidence 1 − delta (ppm).
+  structure Audit where
+    decisions : List Decision
+    epsilon : Nat
+    delta : Nat
+
+  /// A stage of a decision pipeline and the parity gap it can add.
+  structure Stage where
+    stageName : String
+    disparity : Nat
+
+  /// A pipeline of stages whose composed gap must stay within epsilon.
+  structure Pipeline where
+    stages : List Stage
+    epsilon : Nat

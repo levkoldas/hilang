@@ -1,0 +1,2 @@
+module kernel::omega_false where
+  theorem bogus (x : Int) : x ≤ 0 := by { omega }

@@ -1,0 +1,7 @@
+module example::matrix_shape where
+  // (2 × (n + 3)) · (2 × 3): the inner dimensions agree only for n = -1,
+  // which no compile-time fact decides, so the product's shape check runs
+  // and traps (exit 70) for every other argument, the missing one (0)
+  // included.
+  total fn main (n : Int) : Int
+    = matrix_get (matrix_mul (matrix_new 2 (n + 3)) (matrix_new 2 3)) 0 0

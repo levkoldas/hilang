@@ -1,0 +1,5 @@
+module example::asset_double_spend where
+  @[open] import std::ledger
+
+  // Spending one asset twice is a type error: Asset binders are linear.
+  total fn spendTwice (1 a : Asset) : Int = owner a + owner a

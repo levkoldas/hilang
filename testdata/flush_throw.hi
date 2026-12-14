@@ -1,0 +1,7 @@
+module example::flush_throw where
+  @[open] import std::io
+
+  // An uncaught throw writes the pending standard output, then its
+  // message to standard error, and exits 1.
+  fn main : Int ! {Io, exn<String>}
+    = let u = println "before" in throw "boom"

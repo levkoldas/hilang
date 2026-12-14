@@ -1,0 +1,9 @@
+module example::regions where
+  total fn scratch (n : Int) (k : Int) : Int
+    = region r where let a = array_new n 0 in let v = array_get (array_set a 0 k) 0 in let u = drop r in v
+
+  total fn loop (i : Int) (acc : Int) : Int
+    = if i ≤ 0 then acc else loop (i - 1) (acc + scratch 100000 i)
+
+  total fn main : Int
+    = loop 50 0

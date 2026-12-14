@@ -1,0 +1,8 @@
+module example::multishot_dispatch where
+  effect Counter { get : Int -> Int }
+
+  handler multishot twice : Counter where
+    op get x => (resume k x) + (resume k (x + 1))
+
+  total fn run (n : Int) : Int
+    = handle twice with if n ≡ 0 then perform get(1) else perform get(n)

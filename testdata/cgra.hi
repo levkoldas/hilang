@@ -1,0 +1,23 @@
+module example::cgra where
+  @[open] import std::hw
+
+  // A 4 × 4 array, two registers per PE, memory on the first column.
+  total fn fabric : CgraTarget = CgraTarget.mk 4 4 2 1
+
+  // One iteration of a clipped dot product. The arms of the conditional
+  // are predicated: their multiplications are mutually exclusive and
+  // share a multiplier (the branch dimension).
+  @[cgra(fabric)]
+  total fn tap (a : Array Int) (b : Array Int) (i : Int) (acc : Int) : Int
+    = let x = array_get a i in
+      let y = array_get b i in
+      if x < y then acc + x * 3 else acc + y * 5
+
+  total fn fill (1 a : Array Int) (i : Int) (n : Int) : Array Int
+    = if n ≤ i then a else fill (array_set a i (i * 7 % 5)) (i + 1) n
+
+  total fn dot (a : Array Int) (b : Array Int) (i : Int) (n : Int) (acc : Int) : Int
+    = if n ≤ i then acc else dot a b (i + 1) n (tap a b i acc)
+
+  total fn main (k : Int) : Int
+    = let a = fill (array_new 8 0) 0 8 in let b = fill (array_new 8 0) k 8 in dot a b 0 8 0

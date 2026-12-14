@@ -1,0 +1,8 @@
+module example::runtime_handler where
+  effect Counter { get : Int -> Int }
+
+  handler incH : Counter where
+    op get x => resume k (x + 1)
+
+  total fn run (n : Int) : Int
+    = handle incH with perform get(n) + 10

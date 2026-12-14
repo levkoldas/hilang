@@ -1,0 +1,7 @@
+module example::closures where
+
+  total fn twice (f : Int -> Int) (x : Int) : Int
+    = f (f x)
+
+  total fn main : Int
+    = let k = 5 in twice (fn (y : Int) => y + k) 1

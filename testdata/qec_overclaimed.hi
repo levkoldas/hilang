@@ -1,0 +1,14 @@
+module example::qec_overclaimed where
+  @[open] import std::quantum
+
+  // The [[4,2,2]] code detects one error but corrects none: rejected by
+  // distance-proof-check (it proves distance 2) and by
+  // syndrome-extract-verify (distinct single-qubit errors share a syndrome).
+  total fn detect : QCode
+    = { stabilizers := Cons (X (X (X (X Done)))) (Cons (Z (Z (Z (Z Done)))) Nil),
+        logicalX := Cons (X (X (I (I Done)))) (Cons (X (I (X (I Done)))) Nil),
+        logicalZ := Cons (Z (I (Z (I Done)))) (Cons (Z (Z (I (I Done)))) Nil),
+        distance := 3 }
+
+  total fn run (u : Unit) : Unit ! {QEC}
+    = perform QEC.code(detect)

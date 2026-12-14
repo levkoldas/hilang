@@ -1,0 +1,7 @@
+module example::protocol where
+  effect Chan { send : Int -> Int; recv : Int -> Int }
+  protocol P { client : !Int.end; server : ?Int.end }
+
+  // send and recv on session endpoints are operations on the channel.
+  total fn roundtrip : Int
+    = let c = (channel_new 1 as sess client) in let s = (channel_peer c as sess server) in let a = perform send(c, 5) in let b = perform recv(s) in a + b

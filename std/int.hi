@@ -1,0 +1,27 @@
+/// Integers (64-bit, checked arithmetic, choices.md C1): absolute value,
+/// sign, bounds, and the ring and order laws.
+module std::int where
+  /// The absolute value.
+  total fn abs (x : Int) : {v : Int | v ≥ 0 ∧ (v = x ∨ v = 0 - x)} = if x ≥ 0 then x else 0 - x
+
+  /// The sign: −1, 0 or 1.
+  total fn signum (x : Int) : {v : Int | -1 ≤ v ∧ v ≤ 1} = if x > 0 then 1 else if x < 0 then -1 else 0
+
+  /// The smaller of two integers.
+  total fn minInt (a : Int) (b : Int) : {v : Int | v ≤ a ∧ v ≤ b ∧ (v = a ∨ v = b)} = if a ≤ b then a else b
+
+  /// The larger of two integers.
+  total fn maxInt (a : Int) (b : Int) : {v : Int | v ≥ a ∧ v ≥ b ∧ (v = a ∨ v = b)} = if a ≤ b then b else a
+
+  /// x clamped into [lo, hi].
+  total fn clamp (lo : Int) (hi : {v : Int | v ≥ lo}) (x : Int) : {v : Int | lo ≤ v ∧ v ≤ hi}
+    = if x < lo then lo else if x > hi then hi else x
+
+  theorem int_add_comm (a : Int) (b : Int) : a + b = b + a := by { omega }
+  theorem int_add_assoc (a : Int) (b : Int) (c : Int) : a + b + c = a + (b + c) := by { omega }
+  theorem int_add_zero (a : Int) : a + 0 = a := by { omega }
+  theorem int_add_neg (a : Int) : a + (0 - a) = 0 := by { omega }
+  theorem int_mul_one (a : Int) : a * 1 = a := by { omega }
+  theorem int_mul_zero (a : Int) : a * 0 = 0 := by { omega }
+  theorem int_le_refl (a : Int) : a ≤ a := by { omega }
+  theorem int_two_mul (a : Int) : 2 * a = a + a := by { omega }

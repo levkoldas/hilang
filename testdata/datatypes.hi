@@ -1,0 +1,48 @@
+module example::datatypes where
+  data List where
+    Nil : List
+    Cons : Int -> List -> List
+
+  data Color where
+    Red : Color
+    Green : Color
+    Blue : Color
+
+  data Meters where
+    M : Int -> Meters
+
+  @[repr(sentinel, 0)]
+  data Opt where
+    None : Opt
+    Some : {v : Int | v ≥ 1} -> Opt
+
+  @[repr(packed, 16)]
+  data Pair where
+    P : {a : Int | 0 ≤ a ∧ a < 100} -> {b : Int | 0 ≤ b ∧ b < 100} -> Pair
+
+  total fn sum (xs : List) : Int
+    = match xs with
+      | Nil => 0
+      | Cons h t => h + sum t
+
+  total fn weight (c : Color) : Int
+    = match c with
+      | Red => 1
+      | Green => 2
+      | Blue => 3
+
+  total fn meters (m : Meters) : Int
+    = match m with
+      | M k => k
+
+  total fn get (o : Opt) : Int
+    = match o with
+      | None => 0
+      | Some v => v
+
+  total fn second (p : Pair) : Int
+    = match p with
+      | P a b => b
+
+  total fn main : Int
+    = sum (Cons 10 (Cons 20 (Cons 30 Nil))) + weight Blue + meters (M 7) + get (Some 5) + get None + second (P 3 40)

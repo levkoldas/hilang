@@ -1,0 +1,6 @@
+/// Rejected by crypto-verify: the secret key decides a branch, so the
+/// running time depends on it.
+module example::crypto_branch where
+  @[crypto]
+  @[secret(k)]
+  total fn leak (k : Int) (m : Int) : Int = if k > 0 then m + k else m

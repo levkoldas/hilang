@@ -1,0 +1,8 @@
+module example::approx_goal where
+  @[open] import std::resilience
+
+  // Two stages of 3000 ppm each compose to 6009 ppm, above the goal.
+  total fn pipeline : Unit ! {Resilience}
+    = let a = perform stage({ name := "resize", errorPpm := 3000, reliabilityPpm := 999000 }) in
+      let b = perform stage({ name := "blur", errorPpm := 3000, reliabilityPpm := 999000 }) in
+      perform goal({ maxErrorPpm := 5000, minReliabilityPpm := 990000 })

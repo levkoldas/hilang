@@ -1,0 +1,7 @@
+module reject::debug_lost where
+  @[open] import std::debuginfo
+
+  total fn line (n : Nat) : SourceLoc = { file := "a.hi", line := n }
+
+  total fn loop : Unit
+    = let a = perform loc("i1", line 3) in let b = perform erase("dce", "i1") in perform final("i1")

@@ -1,0 +1,8 @@
+/// Rejected by crypto-verify: the function names a reference
+/// implementation but no theorem proves it computes it.
+module example::crypto_spec where
+  total fn padRef (k : Int) (m : Int) : Int = m + 2 * k
+
+  @[crypto(padRef)]
+  @[secret(k)]
+  total fn pad (k : Int) (m : Int) : Int = m + k

@@ -1,0 +1,2 @@
+module kernel::assumption_unrelated where
+  theorem bogus (x : Int) : x + 1 = x := by { assumption }

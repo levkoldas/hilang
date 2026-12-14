@@ -1,0 +1,9 @@
+/// Balanced parentheses are not right-linear: the library recognizer
+/// cannot decide them, so parse-total-check rejects the call.
+module example::grammar_recognize where
+  @[open] import std::grammar
+
+  total fn parens : Grammar
+    = { start := "P", rules := Cons { lhs := "P", rhs := Cons (Tok "(") (Cons (NonTerm "P") (Cons (Tok ")") Nil)) } (Cons { lhs := "P", rhs := Nil } Nil) }
+
+  total fn balanced (ts : List String) : Bool = recognize parens ts

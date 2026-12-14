@@ -1,0 +1,16 @@
+module example::quant_class where
+  @[open] import std::list
+  @[open] import std::nn
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// One layer whose weights 1000 and 1100 both round to 1024 at 4 bits.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 0) (two 0 1100)) (two 0 0))) Nil)
+
+  /// At 4 bits (all the budget holds) the sample's class flips.
+  total fn goal : Quantization
+    = Quantization.mk classifier (two 0 0) (two 2000 2000) (Cons (two 1050 960) Nil) 16 200 32 10
+
+  fn main : Nat = classify classifier (two 1000 0)

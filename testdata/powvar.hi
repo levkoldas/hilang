@@ -1,0 +1,4 @@
+module example::powvar where
+
+  total fn run (n : Int) : Int
+    = 2 ** n

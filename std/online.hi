@@ -1,0 +1,35 @@
+/// Online algorithms (§33.4): `online<α, β, U, L>` programs state a paging
+/// policy with its claimed competitive ratio α (per mille, additive
+/// constant β), its lookahead L, the request sequence it serves and the
+/// workload assumption U; the compiler checks the ratio against Belady's
+/// offline optimum and the known lower bounds.
+module std::online where
+  @[open] import std::list
+
+  /// Paging policies.
+  data Policy where
+    Lru : Policy
+    Fifo : Policy
+    RandomMarking : Policy
+    Belady : Policy
+
+  /// A pager: its policy, cache size, lookahead (requests it may see
+  /// ahead; 0 for a strictly online policy) and claimed competitive ratio.
+  structure Pager where
+    policy : Policy
+    cacheSize : Nat
+    lookahead : Nat
+    ratioPermille : Nat
+    additive : Nat
+
+  /// The workload assumption: every window of that many requests touches
+  /// at most pages distinct pages.
+  structure WorkingSet where
+    pages : Nat
+    window : Nat
+
+  effect Online {
+    pager : Pager -> Unit;
+    requests : List Int -> Unit;
+    workingSet : WorkingSet -> Unit
+  }

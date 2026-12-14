@@ -1,0 +1,34 @@
+module example::polyhedral where
+  // Loop nests over n×n matrices stored row by row in Arrays. The
+  // refinements on the parameters are the nests' polyhedral context:
+  // poly-schedule decides every schedule for all parameter values they
+  // allow.
+
+  // Initialization one column at a time: the inner loop walks a column,
+  // 64 cells apart. Interchange is legal for every n ≤ 64 (no two
+  // iterations write the same cell), so poly-extract rewrites the nest to
+  // walk rows, one cell apart.
+  total fn initColumn (1 a : Array Int) (j : Int) (i : Int) (n : Int) : Array Int
+    = if n ≤ i then a else initColumn (array_set a (i * 64 + j) (i * 3 + j)) j (i + 1) n
+
+  @[poly]
+  total fn init (1 a : Array Int) (j : {v : Int | v ≥ 0}) (n : {v : Int | v ≤ 64}) : Array Int
+    decreases n - j
+    = if n ≤ j then a else init (initColumn a j 0 n) (j + 1) n
+
+  // A wavefront stencil on a 16-wide matrix: A[i][j] = A[i−1][j+1] +
+  // A[i][j−1] + 1. Its dependences (1, −1) and (0, 1) forbid interchange
+  // and tiling; skewing keeps the order and is legal.
+  total fn stencilRow (a : Array Int) (i : Int) (j : Int) (n : Int) : Array Int
+    = if n ≤ j then a else stencilRow (array_set a (i * 16 + j) (array_get a ((i - 1) * 16 + j + 1) +% array_get a (i * 16 + j - 1) +% 1)) i (j + 1) n
+
+  @[poly(skew)]
+  total fn stencil (a : Array Int) (i : {v : Int | v ≥ 1}) (n : {v : Int | v ≤ 15}) : Array Int
+    decreases n - i
+    = if n ≤ i then a else stencil (stencilRow a i 1 n) (i + 1) n
+
+  total fn checksum (a : Array Int) (k : Int) (n : Int) : Int
+    = if n ≤ k then 0 else (array_get a k *% (k + 1)) +% checksum a (k + 1) n
+
+  total fn main (k : Int) : Int
+    = checksum (init (array_new 4096 0) 0 64) 0 4096 +% checksum (stencil (array_new 256 0) 1 15) 0 256 & 255

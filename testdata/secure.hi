@@ -1,0 +1,42 @@
+/// Secure compilation (§22.6): three components that ask their context for
+/// values, two of them contextually equivalent; a file-system capability
+/// that stays inside the application while a plugin runs behind a trust
+/// boundary.
+module example::secure where
+  @[open] import std::secure
+
+  /// Asks for x, then for the answer to x, and returns their sum.
+  @[component]
+  @[equivalent(swapped)]
+  total fn summed : Int ! {Oracle}
+    = let x = perform ask(1) in
+      let y = perform ask(x) in
+      x + y
+
+  /// The same interaction, summing in the other order.
+  @[component]
+  total fn swapped : Int ! {Oracle}
+    = let x = perform ask(1) in
+      let y = perform ask(x) in
+      y + x
+
+  /// Asks once and doubles the answer: contexts tell it apart.
+  @[component]
+  total fn doubled : Int ! {Oracle}
+    = let x = perform ask(1) in
+      if x = 0 then 0 else x + x
+
+  total fn contexts : Contexts = { responses := 3 }
+
+  total fn sandbox : Boundary = { inner := "app", outer := "plugin" }
+
+  @[domain("app")]
+  fn readConfig (fs : cap<FS>) (n : Int) : Int = n + 1
+
+  @[domain("app")]
+  fn appMain (fs : cap<FS>) : Int = readConfig fs 41 + render 1
+
+  @[domain("plugin")]
+  fn render (n : Int) : Int = n * 2
+
+  fn main : Int = 0

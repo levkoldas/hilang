@@ -1,0 +1,10 @@
+module example::ledger_overdraw where
+  data Account where
+    Alice : Account
+    Bob : Account
+
+  effect Ledger { open : Account -> Int -> Int; transfer : Account -> Account -> Int -> Int }
+
+  // On the big path Alice sends more than she holds.
+  total fn pay (big : Bool) : Int
+    = let a = perform open(Alice, 50) in let b = perform open(Bob, 0) in (if big then perform transfer(Alice, Bob, 80) else perform transfer(Alice, Bob, 10))

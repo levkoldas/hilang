@@ -1,0 +1,24 @@
+module example::enclave where
+  @[open] import std::tee
+
+  /// A wallet enclave on SGX: code, toolchain and version are measured and
+  /// the evidence carries the same digests; the VM attests the enclave.
+  total fn wallet : Attestation
+    = { platform := SGX,
+        measured := Cons { component := "code", digest := 43794 } (Cons { component := "toolchain", digest := 52532 } (Cons { component := "version", digest := 4 } (Cons { component := "vm", digest := 60945 } Nil))),
+        evidence := Cons { component := "code", digest := 43794 } (Cons { component := "toolchain", digest := 52532 } (Cons { component := "version", digest := 4 } (Cons { component := "vm", digest := 60945 } Nil))),
+        chain := Cons { parent := "hw", child := "vm" } (Cons { parent := "vm", child := "code" } Nil) }
+
+  /// Signs the request with the sealed key: the signature is released at
+  /// an explicit, trusted point; the status depends on public data only.
+  total fn sign (key : Int) (request : Int) : Int ! {Enclave}
+    = let a = perform attest(wallet) in
+      let k = perform classified(key) in
+      let sig = k * 31 + request in
+      let released = perform declassify(sig) in
+      let e = perform export(released) in
+      let blob = perform seal(k) in
+      let r = perform report(request) in
+      let status = if request > 0 then 1 else 0 in
+      let f = perform export(status) in
+      blob

@@ -1,0 +1,4 @@
+module example::effects where
+
+  total fn run (n : Int) : Int
+    = let u = tick (n + 100) in atomic { (n as Int) + 1 }

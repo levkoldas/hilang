@@ -1,0 +1,18 @@
+module example::effects_nested where
+  effect Ask { ask : Int -> Int }
+
+  handler outer : Ask where
+    op ask x => resume k (x + 100)
+
+  handler inner : Ask where
+    op ask x => resume k (x + 1)
+
+  handler stop : Ask where
+    op ask x => x + 50
+
+  total fn get (x : Int) : Int
+    = perform ask(x)
+
+  // The innermost handler of an operation handles it.
+  total fn main (n : Int) : Int
+    = handle outer with (handle inner with get n) + get n + (handle stop with get n + 1000)

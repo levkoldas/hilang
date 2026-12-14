@@ -1,0 +1,8 @@
+module example::rt_overload where
+  @[open] import std::rt
+
+  // ctl and nav leave log 2 µs of every 10: its 6 µs miss the deadline.
+  total fn flight : Unit ! {RealTime}
+    = let a = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 4, wcetHi := 5, paths := Nil, budget := 0 }) in
+      let b = perform task({ name := "nav", level := Hi, period := 10, deadline := 10, wcetLo := 4, wcetHi := 4, paths := Nil, budget := 0 }) in
+      perform task({ name := "log", level := Lo, period := 20, deadline := 20, wcetLo := 6, wcetHi := 6, paths := Nil, budget := 0 })

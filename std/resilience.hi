@@ -1,0 +1,57 @@
+/// Fault tolerance and approximate computing (§19.7): `supervise<Policy>`,
+/// `upgrade<Old, New>` and `approx<QoS>`.
+///
+/// A program declares its supervision tree and the crashes it must
+/// survive; the compiler lowers each supervisor's restart policy to HILANG
+/// code and checks the failure budget. A function marked
+/// `@[upgrade(old)]` replaces old by dynamic software update: it must
+/// have old's type, and no code reached from old may perform the update
+/// point (`upgrade ()`), so every update happens when old is quiescent.
+/// Approximate stages compose their error and reliability bounds against
+/// the QoS goal, and the runtime QoS monitor is generated as HILANG code.
+module std::resilience where
+  @[open] import std::list
+
+  /// Which children a supervisor restarts when one crashes.
+  data Strategy where
+    // The crashed child alone.
+    OneForOne : Strategy
+    // Every child.
+    OneForAll : Strategy
+    // The crashed child and the children started after it.
+    RestForOne : Strategy
+
+  /// A supervisor: its children in start order (a child may itself be a
+  /// supervisor), and its failure budget of at most maxRestarts restarts
+  /// within any window time units; one more escalates to its own
+  /// supervisor.
+  structure Supervisor where
+    name : String
+    strategy : Strategy
+    children : List String
+    maxRestarts : Nat
+    window : Nat
+
+  /// An approximate stage: its relative error bound and its reliability
+  /// (probability of success), both in parts per million.
+  structure Stage where
+    name : String
+    errorPpm : Nat
+    reliabilityPpm : Nat
+
+  /// The QoS contract of an approximate pipeline.
+  structure QoS where
+    maxErrorPpm : Nat
+    minReliabilityPpm : Nat
+
+  effect Resilience {
+    supervise : Supervisor -> Unit;
+    // The named child crashes at a time.
+    crash : String -> Nat -> Unit;
+    stage : Stage -> Unit;
+    goal : QoS -> Unit;
+    // The measured relative error of one run, in parts per million.
+    observe : Nat -> Unit;
+    // The dynamic-update point: the program switches to the new code.
+    upgrade : Unit -> Unit
+  }

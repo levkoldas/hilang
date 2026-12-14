@@ -1,0 +1,17 @@
+/// A ledger query (§17.9): the sales table's schema bounds every
+/// aggregate, and query-typecheck checks the evaluated results against
+/// the static schemas.
+module example::crypto_query where
+  @[open] import std::table
+
+  @[key(txid)]
+  structure Sale where
+    txid : Int
+    zone : Int
+    amount : Int
+
+  total fn sales : Table Sale
+    = fromRows (Cons { txid := 1, zone := 1, amount := 30 } (Cons { txid := 2, zone := 2, amount := 50 } (Cons { txid := 3, zone := 1, amount := 70 } Nil)))
+
+  total fn report : List Group
+    = sumBy (fn (s : Sale) => s.zone) (fn (s : Sale) => s.amount) (select (fn (s : Sale) => s.amount > 20 && s.amount < 100) sales)

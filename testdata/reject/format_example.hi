@@ -1,0 +1,7 @@
+/// An example whose magic byte is wrong: the format does not accept it,
+/// so parser-inverse-verify rejects the example.
+module example::format_example where
+  @[open] import std::grammar
+
+  total fn packet : Format = { formatName := "packet", fields := Cons (Magic 126) (Cons (U8 "kind") Nil) }
+  total fn sample : Example = { layout := packet, bytes := Cons 127 (Cons 1 Nil) }

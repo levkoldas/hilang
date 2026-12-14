@@ -1,0 +1,44 @@
+/// Run-length compressed sequences of Int.
+module std::compressed where
+  @[open] import std::list
+
+  /// count copies of value.
+  structure Run where
+    runValue : Int
+    runCount : Nat
+
+  /// x prepended to a run-length encoding.
+  total fn pushRun (x : Int) (rs : List Run) : List Run
+    = match rs with
+      | Nil => Cons { runValue := x, runCount := 1 } Nil
+      | Cons r rest => if r.runValue = x then Cons { runValue := r.runValue, runCount := r.runCount + 1 } rest
+                       else Cons { runValue := x, runCount := 1 } (Cons r rest)
+
+  /// The run-length encoding of a list.
+  total fn encode (xs : List Int) : List Run
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => pushRun y (encode ys)
+
+  /// The number of elements an encoding stands for.
+  total fn decodedLength (rs : List Run) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest => r.runCount + decodedLength rest
+
+  /// The sum of the elements an encoding stands for, without expanding it.
+  total fn compressedSum (rs : List Run) : Int
+    = match rs with
+      | Nil => 0
+      | Cons r rest => r.runValue * r.runCount + compressedSum rest
+
+  /// The list a run-length encoding stands for.
+  total fn decode (rs : List Run) : List Int
+    = match rs with
+      | Nil => Nil
+      | Cons r rest => append (replicate r.runCount r.runValue) (decode rest)
+
+  // The round trip, proved by induction.
+  theorem decode_push (y : Int) (rs : List Run) : decode (pushRun y rs) = Cons y (decode rs) := by { induction rs }
+  theorem decode_encode_roundtrip (xs : List Int) : decode (encode xs) = xs := by { induction xs; simp decode_push }
+

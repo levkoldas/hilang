@@ -1,0 +1,4 @@
+module example::tuple where
+
+  total fn run (n : Int) : Int
+    = let p = (n, n + 1) in p.fst + p.snd

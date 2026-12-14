@@ -1,0 +1,51 @@
+module example::protocol_reject where
+  @[open] import std::protocol
+
+  // Rejected by protocol-model-typecheck: n is fresh and long-term.
+  total fn clash : SecurityProtocol
+    = { fresh := Cons "n" Nil, longterm := Cons "n" Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "A1", steps := Send (Name "pub") Stop } Nil }
+
+  // Rejected by dy-adversary-check: the run ends with no run begun.
+  total fn unagreed : SecurityProtocol
+    = { fresh := Nil, longterm := Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "A2", steps := End "ok" (Name "pub") Stop } Nil }
+
+  // Rejected by ifc-secret-proof: the fresh name n is sent in the clear.
+  total fn leak : SecurityProtocol
+    = { fresh := Cons "n" Nil, longterm := Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "A3", steps := Send (Name "n") Stop } Nil }
+
+  // Rejected by equiv-by-typing: the arms send different public names.
+  total fn tell : SecurityProtocol
+    = { fresh := Nil, longterm := Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "A4", steps := Branch (Send (Name "yes") Stop) (Send (Name "no") Stop) Stop } Nil }
+
+  // Rejected by computational-soundness: a encrypts b and b encrypts a.
+  total fn cycle : SecurityProtocol
+    = { fresh := Cons "a" (Cons "b" Nil), longterm := Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "A5", steps := Send (Pair (Enc (Name "a") (Name "b")) (Enc (Name "b") (Name "a"))) Stop } Nil }
+
+  // Rejected by fs-pcs-verify: the payload rests on the long-term key.
+  total fn static : SecurityProtocol
+    = { fresh := Cons "m" Nil, longterm := Cons "k" Nil, known := Nil, secrets := Cons (Name "m") Nil,
+        roles := Cons { name := "A6", steps := Send (Enc (Name "k") (Name "m")) Stop } Nil }
+
+  total fn greeting : SecurityProtocol
+    = { fresh := Nil, longterm := Nil, known := Nil, secrets := Nil,
+        roles := Cons { name := "Server", steps := Recv (Name "hello") (Send (Name "world") Stop) } Nil }
+
+  total fn models (u : Unit) : Unit ! {CryptoProtocol}
+    = let a = perform verify(clash) in
+      let b = perform verify(unagreed) in
+      let c = perform verify(leak) in
+      let d = perform verify(tell) in
+      let e = perform verify(cycle) in
+      let f = perform verify(static) in
+      perform verify(greeting)
+
+  // Rejected by protocol-impl-verify: the server answers bye, not world.
+  total fn server (u : Unit) : Unit ! {CryptoProtocol}
+    = let r = perform implement("Server") in
+      let hi = perform receive(()) in
+      perform transmit(Name "bye")

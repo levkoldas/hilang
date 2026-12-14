@@ -1,0 +1,15 @@
+module example::types_lens where
+  @[open] import std::lens
+
+  structure Point where
+    x : Int
+    y : Int
+
+  total fn getX (p : Point) : Int = p.x
+
+  /// Setting x also resets y: putting back what was got changes the whole.
+  total fn setX (p : Point) (v : Int) : Point = Point.mk v 0
+
+  total fn xLens : Lens Point Int = Lens.mk getX setX
+
+  fn main : Int = 0

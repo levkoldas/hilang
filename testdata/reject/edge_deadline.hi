@@ -1,0 +1,14 @@
+module example::edge_deadline where
+  @[open] import std::edge
+  @[open] import std::option
+
+  // Detecting on the camera takes 300 µs; on the gateway the frame alone
+  // takes 200 + 50 µs to arrive: no placement meets 100 µs.
+  total fn site : Topology
+    = { nodes := Cons { name := "cam", tier := Device, capacity := 500, opsPerUs := 1, milliwatts := 50 } (Cons { name := "gw", tier := Fog, capacity := 400, opsPerUs := 4, milliwatts := 800 } Nil),
+        links := Cons { a := "cam", b := "gw", latencyUs := 200, bytesPerUs := 100 } Nil }
+
+  total fn camera : Unit ! {Edge}
+    = let a = perform deploy(site) in
+      let b = perform service({ name := "capture", ops := 20, after := Nil, outBytes := 5000, pin := Some "cam", deadlineUs := None, shadow := false }) in
+      perform service({ name := "detect", ops := 300, after := Cons "capture" Nil, outBytes := 100, pin := None, deadlineUs := Some 100, shadow := false })

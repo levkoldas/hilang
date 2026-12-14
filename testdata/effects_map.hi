@@ -1,0 +1,14 @@
+module example::effects_map where
+  effect Tick { bump : Int -> Int }
+
+  // Each bump adds the number of bumps before it.
+  handler counter (c : Int) : Tick where
+    op bump x => resume k (x + c) with c + 1
+
+  total fn range (i : Int) (n : Int) : List Int
+    = if n ≤ i then Nil else Cons i (range (i + 1) n)
+
+  // Effect-polymorphic: std::list::map performs what its function performs.
+  // n(n - 1) from the bumping map, 6 from the pure one.
+  total fn main (n : Int) : Int
+    = (handle counter 0 with sum (map (fn (x : Int) => perform bump(x)) (range 0 n))) + sum (map (fn (x : Int) => x * 2) (range 0 3))

@@ -1,0 +1,141 @@
+/// Column codecs and compressed columns (§34): `Compressed T C` is a
+/// sequence of T stored under the codec C, an instance of the class
+/// `Codec`. Every codec's round trip `decompress (compress xs) = xs` is a
+/// kernel-proved theorem (the class law the compiler's codec-law-check
+/// requires of each instance), and the operations on a compressed column
+/// are proved equal to the same operation on the decompressed values, so
+/// the compiler may run them on the encoding (predicate pushdown,
+/// compressed aggregation).
+module std::codec where
+  @[open] import std::list
+  @[open] import std::compressed
+
+  /// A codec stores a sequence of Int as a value of c and reads it back.
+  class Codec (c : Type) where
+    encode : List Int -> c
+    decode : c -> List Int
+
+  /// A sequence of T stored under codec C.
+  data Compressed (T : Type) (C : Type) where
+    Packed : C -> Compressed T C
+
+  /// xs stored under the codec of c.
+  total fn compress [k : Codec c] (xs : List Int) : Compressed Int c = Packed (encode xs)
+
+  /// The values a compressed sequence stands for.
+  total fn decompress [k : Codec c] (z : Compressed Int c) : List Int
+    = match z with
+      | Packed e => decode e
+
+  /// The values as they are (no compression).
+  structure Plain where
+    plain : List Int
+
+  /// The first value, then the difference of each value to the previous
+  /// one: sorted or slowly changing columns become small numbers.
+  structure Delta where
+    deltas : List Int
+
+  /// Runs of equal values (std::compressed).
+  structure Rle where
+    runs : List Run
+
+  /// The differences of xs to their predecessors, the first to p.
+  total fn deltaEncode (p : Int) (xs : List Int) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => Cons (y - p) (deltaEncode y ys)
+
+  /// The values whose differences ds are, starting from p.
+  total fn deltaDecode (p : Int) (ds : List Int) : List Int
+    = match ds with
+      | Nil => Nil
+      | Cons d rest => Cons (p + d) (deltaDecode (p + d) rest)
+
+  instance plainCodec : Codec Plain where
+    encode xs = { plain := xs }
+    decode p = p.plain
+
+  instance deltaCodec : Codec Delta where
+    encode xs = { deltas := deltaEncode 0 xs }
+    decode d = deltaDecode 0 d.deltas
+
+  instance rleCodec : Codec Rle where
+    encode xs = { runs := std::compressed::encode xs }
+    decode r = std::compressed::decode r.runs
+
+  // The class law of each codec: decompressing undoes compressing.
+  theorem delta_decode_encode (p : Int) (xs : List Int) : deltaDecode p (deltaEncode p xs) = xs := by { induction xs }
+  theorem plain_roundtrip (xs : List Int) : decompress plainCodec (compress plainCodec xs) = xs := by { simp }
+  theorem delta_roundtrip (xs : List Int) : decompress deltaCodec (compress deltaCodec xs) = xs := by { simp delta_decode_encode }
+  theorem rle_roundtrip (xs : List Int) : decompress rleCodec (compress rleCodec xs) = xs := by { simp decode_encode_roundtrip }
+
+  /// How many values are below p.
+  total fn countBelow (p : Int) (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => if y < p then 1 + countBelow p ys else countBelow p ys
+
+  /// How many values a run-length encoding holds below p, one test per run.
+  total fn runsBelow (p : Int) (rs : List Run) : Int
+    = match rs with
+      | Nil => 0
+      | Cons r rest => if r.runValue < p then r.runCount + runsBelow p rest else runsBelow p rest
+
+  /// A stored column under the codec the compiler selected (codec-select
+  /// rewrites `store xs` of a constant column to the smallest encoding).
+  data Column where
+    PlainColumn : Compressed Int Plain -> Column
+    DeltaColumn : Compressed Int Delta -> Column
+    RleColumn : Compressed Int Rle -> Column
+
+  /// xs as a column, uncompressed until the compiler selects a codec.
+  total fn store (xs : List Int) : Column = PlainColumn (compress xs)
+
+  /// xs delta-coded, as codec-select stores a slowly changing column.
+  total fn storeDelta (xs : List Int) : Column = DeltaColumn (compress xs)
+
+  /// xs run-length coded, as codec-select stores a column of long runs.
+  total fn storeRle (xs : List Int) : Column = RleColumn (compress xs)
+
+  /// The values of a column.
+  total fn values (c : Column) : List Int
+    = match c with
+      | PlainColumn z => decompress z
+      | DeltaColumn z => decompress z
+      | RleColumn z => decompress z
+
+  /// The sum of a column, on the encoding where the codec allows it.
+  total fn columnSum (c : Column) : Int
+    = match c with
+      | PlainColumn z => sum (decompress z)
+      | DeltaColumn z => sum (decompress z)
+      | RleColumn z => (match z with
+        | Packed r => compressedSum r.runs)
+
+  /// How many values of a column are below p, on the encoding where the
+  /// codec allows it (predicate pushdown).
+  total fn columnCountBelow (p : Int) (c : Column) : Int
+    = match c with
+      | PlainColumn z => countBelow p (decompress z)
+      | DeltaColumn z => countBelow p (decompress z)
+      | RleColumn z => (match z with
+        | Packed r => runsBelow p r.runs)
+
+  // The column operations agree with the same operation on the values.
+  theorem values_store (xs : List Int) : values (store xs) = xs := by { simp plain_roundtrip }
+  theorem values_plain (xs : List Int) : values (PlainColumn (compress plainCodec xs)) = xs := by { simp plain_roundtrip }
+  theorem values_delta (xs : List Int) : values (DeltaColumn (compress deltaCodec xs)) = xs := by { simp delta_decode_encode }
+  theorem values_rle (xs : List Int) : values (RleColumn (compress rleCodec xs)) = xs := by { simp decode_encode_roundtrip }
+  theorem sum_push (y : Int) (rs : List Run) : compressedSum (pushRun y rs) = y + compressedSum rs := by { induction rs }
+  theorem sum_encode (xs : List Int) : compressedSum (std::compressed::encode xs) = sum xs := by { induction xs; simp sum_push }
+  theorem below_push (p : Int) (y : Int) (rs : List Run) : runsBelow p (pushRun y rs) = countBelow p (Cons y Nil) + runsBelow p rs := by { induction rs }
+  theorem below_encode (p : Int) (xs : List Int) : runsBelow p (std::compressed::encode xs) = countBelow p xs := by { induction xs; simp below_push }
+  theorem sum_plain (xs : List Int) : columnSum (PlainColumn (compress plainCodec xs)) = sum xs := by { simp plain_roundtrip }
+  theorem sum_delta (xs : List Int) : columnSum (DeltaColumn (compress deltaCodec xs)) = sum xs := by { simp delta_decode_encode }
+  theorem sum_rle (xs : List Int) : columnSum (RleColumn (compress rleCodec xs)) = sum xs := by { simp sum_encode }
+  theorem below_plain (p : Int) (xs : List Int) : columnCountBelow p (PlainColumn (compress plainCodec xs)) = countBelow p xs := by { simp plain_roundtrip }
+  theorem below_delta (p : Int) (xs : List Int) : columnCountBelow p (DeltaColumn (compress deltaCodec xs)) = countBelow p xs := by { simp delta_decode_encode }
+  theorem below_rle (p : Int) (xs : List Int) : columnCountBelow p (RleColumn (compress rleCodec xs)) = countBelow p xs := by { simp below_encode }
+  theorem values_store_delta (xs : List Int) : values (storeDelta xs) = xs := by { simp delta_decode_encode }
+  theorem values_store_rle (xs : List Int) : values (storeRle xs) = xs := by { simp decode_encode_roundtrip }

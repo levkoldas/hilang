@@ -1,0 +1,19 @@
+/// UTF-8 byte strings.
+module std::string where
+  /// The length in bytes.
+  total fn byteLength (s : String) : Int = string_len s
+
+  /// The byte at index i.
+  total fn byteAt (s : String) (i : Int) : Int = string_byte s i
+
+  /// s followed by t.
+  total fn concat (s : String) (t : String) : String ! {alloc} = string_concat s t
+
+  /// The bytes from lo up to hi.
+  total fn slice (s : String) (lo : Int) (hi : Int) : String ! {alloc} = string_slice s lo hi
+
+  /// Byte-wise equality.
+  total fn equals (s : String) (t : String) : Bool = string_eq s t
+
+  /// Whether s is empty.
+  total fn isEmpty (s : String) : Bool = string_len s = 0

@@ -1,0 +1,19 @@
+module example::crypto where
+  // Incrementally verifiable computation (§17.5): the Fibonacci step
+  // (a, b) ↦ (b, a + b), run ten steps from (0, 1) and folded into one
+  // relaxed R1CS instance.
+  @[ivc(10, 0, 1)]
+  total fn fib (a : Int) (b : Int) : Int = a + b
+
+  // Homomorphic encryption (§17.6): a multiplexer over encrypted bits.
+  @[fhe]
+  total fn mux (a : Bool) (b : Bool) (s : Bool) : Bool = if s then a else b
+
+  // Multi-party computation: three parties' secrets; the parties learn
+  // only the result.
+  @[mpc(3)]
+  total fn auction (bid1 : Int) (bid2 : Int) (w : Int) : Int
+    = (bid1 + bid2) * w + (bid2 - bid1) * (bid2 - bid1)
+
+  total fn main (k : Int) : Int
+    = fib k (k + 1) + auction 40 55 k + (if mux true false (k > 3) then 1 else 0)

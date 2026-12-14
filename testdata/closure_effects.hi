@@ -1,0 +1,13 @@
+module example::closure_effects where
+  effect Counter { get : Int -> Int }
+
+  handler incH : Counter where
+    op get x => resume k (x + 1)
+
+  total fn twice (f : Int -> Int) (x : Int) : Int
+    = f (f x)
+
+  // The lambda performs get inside the handler's scope, but runs inside
+  // twice: the tail-resumptive clause is inlined into the lambda body.
+  total fn run (n : Int) : Int
+    = handle incH with twice (fn (y : Int) => perform get(y) + n) 1

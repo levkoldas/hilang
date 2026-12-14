@@ -1,0 +1,23 @@
+module example::effects_exception where
+  effect Exn { raise : Int -> Int }
+  effect Log { log : Int -> Int }
+
+  // An abortive clause: the handled computation is abandoned.
+  handler catch : Exn where
+    op raise e => e + 100
+
+  handler logging : Log where
+    op log x => (resume k x) + 0
+
+  total fn level3 (n : Int) : Int
+    = if n ≤ 3 then perform raise(n) else perform log(n) * 2
+
+  total fn level2 (n : Int) : Int
+    = level3 n + 1
+
+  // The raise passes through the inner logging handler.
+  total fn level1 (n : Int) : Int
+    = handle logging with level2 n + 1
+
+  total fn main (n : Int) : Int
+    = handle catch with level1 n + 1

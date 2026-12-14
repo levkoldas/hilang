@@ -1,0 +1,2 @@
+module kernel::law_cancel where
+  law cancel (x : Int) (y : Int) : (x + y) - y = x := by { simp }

@@ -1,0 +1,16 @@
+module example::effects_state where
+  effect State { get : Int -> Int; put : Int -> Int }
+
+  // A tail-resumptive state handler: both clauses run in place, and
+  // `resume … with` re-installs the handler with its new state.
+  handler store (s : Int) : State where
+    op get u => resume k s
+    op put v => resume k 0 with v
+
+  // Σ i for i < n, accumulated in the handler's state.
+  total fn sum (i : Int) (n : Int) : Int
+    = if n ≤ i then perform get(0)
+      else let x = perform get(0) in let u = perform put(x + i) in sum (i + 1) n
+
+  total fn main (n : Int) : Int
+    = handle store 0 with sum 0 n

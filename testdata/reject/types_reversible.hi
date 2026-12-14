@@ -1,0 +1,12 @@
+module example::types_reversible where
+  structure Point where
+    x : Int
+    y : Int
+
+  @[reversible(unshear)]
+  total fn shear (p : Point) : Point = Point.mk (p.x + p.y) p.y
+
+  /// Not the inverse: it adds the shear again.
+  total fn unshear (p : Point) : Point = Point.mk (p.x + p.y) p.y
+
+  fn main : Int = 0

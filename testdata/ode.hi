@@ -1,0 +1,9 @@
+module example::ode where
+  @[open] import std::analog
+
+  /// x' = x + 1/1000: affine dynamics.
+  total fn drift (x : Int) : Int = 1000 * x + 1
+
+  total fn run (u : Unit) : Unit ! {Analog}
+    = perform hybrid({ rhs := drift, initial := 1, horizon := 2, modes := Nil, transitions := Nil, bounds := Nil,
+                       unsafe := Nil, clocks := Nil, crossings := Nil, tolerance := 1000 })

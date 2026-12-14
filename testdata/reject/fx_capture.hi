@@ -1,0 +1,14 @@
+module example::fx_capture where
+  effect Flip { flip : Int -> Int }
+
+  handler multishot amb : Flip where
+    op flip x => resume k 0 + resume k 1
+
+  total fn release (1 h : Int) : Int = h
+
+  // Each resumption of flip's continuation would release h again.
+  total fn twice (1 h : Int) : Int
+    = let a = perform flip(0) in a + release h
+
+  total fn main (n : Int) : Int
+    = handle amb with twice n

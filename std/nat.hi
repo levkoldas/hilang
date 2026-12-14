@@ -1,0 +1,26 @@
+/// Natural numbers (`Nat` is `{v : Int | v ≥ 0}`, choices.md C1):
+/// arithmetic with proved ranges and the semiring laws.
+module std::nat where
+  /// The predecessor; 0 stays 0.
+  total fn pred (n : Nat) : Nat = if n = 0 then 0 else n - 1
+
+  /// Truncated subtraction: a − b, or 0 when b exceeds a.
+  total fn monus (a : Nat) (b : Nat) : Nat = if a ≥ b then a - b else 0
+
+  /// The smaller of two naturals.
+  total fn minNat (a : Nat) (b : Nat) : {v : Nat | v ≤ a ∧ v ≤ b} = if a ≤ b then a else b
+
+  /// The larger of two naturals.
+  total fn maxNat (a : Nat) (b : Nat) : {v : Nat | v ≥ a ∧ v ≥ b} = if a ≤ b then b else a
+
+  /// Whether n is even.
+  total fn isEven (n : Nat) : Bool
+    decreases n
+    = if n = 0 then true else if n = 1 then false else isEven (n - 2)
+
+  theorem nat_add_comm (a : Nat) (b : Nat) : a + b = b + a := by { omega }
+  theorem nat_add_assoc (a : Nat) (b : Nat) (c : Nat) : a + b + c = a + (b + c) := by { omega }
+  theorem nat_add_zero (a : Nat) : a + 0 = a := by { omega }
+  theorem nat_mul_one (a : Nat) : a * 1 = a := by { omega }
+  theorem nat_le_add (a : Nat) (b : Nat) : a ≤ a + b := by { omega }
+  theorem monus_le (a : Nat) (b : Nat) : a - b ≤ a ∨ b > a := by { omega }

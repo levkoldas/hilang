@@ -1,0 +1,60 @@
+/// Mechanism design (§28.4): `market<Mechanism>`, single-parameter
+/// auctions of identical items whose allocation and payment rules are HILANG
+/// functions.
+///
+/// The compiler checks a mechanism exhaustively on its value grid: the
+/// allocation is feasible and monotone in each bidder's own bid, truthful
+/// bidding is a dominant strategy and individually rational under the
+/// payment rule, and ties go to the bidder the declared rule names. It
+/// synthesizes Myerson's critical-value payment as HILANG code.
+module std::mech where
+  @[open] import std::list
+
+  /// Which of two equal bids wins.
+  data TieBreak where
+    LowestIndex : TieBreak
+    HighestIndex : TieBreak
+
+  /// What a winner pays.
+  data Payment where
+    // Its own bid.
+    FirstPrice : Payment
+    // The least bid at which it would still win (Myerson).
+    CriticalValue : Payment
+    // payment bids i.
+    PayBy : (List Int -> Int -> Int) -> Payment
+
+  /// bidders bid integers from 0 to grid for items identical items;
+  /// allocate maps the bids to who wins.
+  structure Mechanism where
+    bidders : Nat
+    items : Nat
+    grid : Nat
+    allocate : List Int -> List Bool
+    payment : Payment
+    ties : TieBreak
+
+  effect Market { auction : Mechanism -> Unit }
+
+  /// Whether bidder i wins under the allocation xs.
+  total fn wins (xs : List Bool) (i : Int) : Bool
+    = match xs with
+      | Nil => false
+      | Cons x rest => if i = 0 then x else wins rest (i - 1)
+
+  /// The bids with bidder i's bid replaced by v.
+  total fn setBid (bids : List Int) (i : Int) (v : Int) : List Int
+    = match bids with
+      | Nil => Nil
+      | Cons b rest => if i = 0 then Cons v rest else Cons b (setBid rest (i - 1) v)
+
+  /// The least bid from v to grid at which bidder i wins against the
+  /// others' bids, or grid + 1.
+  total fn thresholdFrom (allocate : List Int -> List Bool) (grid : Int) (bids : List Int) (i : Int) (v : Int) : Int
+    decreases grid + 1 - v
+    = if v > grid then grid + 1 else if wins (allocate (setBid bids i v)) i then v else thresholdFrom allocate grid bids i (v + 1)
+
+  /// Myerson's critical-value payment of bidder i: what a winner pays is
+  /// the least bid at which it would still win; a loser pays nothing.
+  total fn criticalPayment (allocate : List Int -> List Bool) (grid : Int) (bids : List Int) (i : Int) : Int
+    = if wins (allocate bids) i then thresholdFrom allocate grid bids i 0 else 0

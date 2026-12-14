@@ -1,0 +1,53 @@
+module example::assurance where
+  @[open] import std::list
+  @[open] import std::heap
+  @[open] import std::pmem
+
+  /// Pushing a cell onto a list: from a list at x, the new cell heads a
+  /// list ending in nil.
+  total fn pushSpec : Spec = Spec.mk (Lseg (Var "x") Null) (Lseg (Var "result") Null)
+
+  @[sl(pushSpec)]
+  fn push (x : Int) : Int ! {Heap} = perform Heap.new(x)
+
+  /// Popping a non-empty list: its tail is a list and the head cell is
+  /// freed.
+  total fn popSpec : Spec = Spec.mk (Star (Lseg (Var "x") Null) (Distinct (Var "x") Null)) (Lseg (Var "result") Null)
+
+  @[sl(popSpec)]
+  fn pop (x : Int) : Int ! {Heap}
+    = let y = perform Heap.load(x) in
+      let u = perform Heap.free(x) in
+      y
+
+  /// An undo log over three persistent cells: 0 holds the backup, 1 the
+  /// valid flag, 2 the data. Recovery rolls the data back while the log
+  /// is valid.
+  total fn rollBack (s : List Int) : List Int
+    = match s with
+      | Cons b (Cons v (Cons d Nil)) => if v = 1 then Cons b (Cons 0 (Cons b Nil)) else s
+      | _ => s
+
+  total fn consistent (s : List Int) : Bool
+    = match s with
+      | Cons b (Cons v (Cons d Nil)) => d = 5 || d = 7
+      | _ => false
+
+  total fn undoLog : Recovery = Recovery.mk (Cons 0 (Cons 0 (Cons 5 Nil))) rollBack consistent
+
+  @[pmem(undoLog)]
+  fn update : Unit ! {Pmem}
+    = let a = perform Pmem.store(0, 5) in
+      let b = perform Pmem.flush(0) in
+      let c = perform Pmem.fence(()) in
+      let d = perform Pmem.store(1, 1) in
+      let e = perform Pmem.flush(1) in
+      let f = perform Pmem.fence(()) in
+      let g = perform Pmem.store(2, 7) in
+      let h = perform Pmem.flush(2) in
+      let i = perform Pmem.fence(()) in
+      let j = perform Pmem.store(1, 0) in
+      let k = perform Pmem.flush(1) in
+      perform Pmem.fence(())
+
+  fn main : Int = 0

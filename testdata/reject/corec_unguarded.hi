@@ -1,0 +1,13 @@
+/// Rejected by guard-check: `skip` reads its own tail through a match
+/// before producing any constructor, so unfolding it never yields an
+/// element.
+module example::corec_unguarded where
+  data Seq where
+    SCons : Int -> (Unit -> Seq) -> Seq
+
+  @[corecursive]
+  partial fn skip (u : Unit) : Seq
+    = match skip () with
+      | SCons h t => t ()
+
+  fn main : Int = 0

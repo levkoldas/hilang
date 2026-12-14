@@ -1,0 +1,6 @@
+module example::rt_capacity where
+  @[open] import std::rt
+
+  // adc fires 3 times before filt can: 6 tokens in a 4-slot channel.
+  total fn sensors : Unit ! {RealTime}
+    = perform channel({ source := "adc", sink := "filt", produced := 2, consumed := 6, initial := 0, capacity := 4, overflow := Block, lossless := false })

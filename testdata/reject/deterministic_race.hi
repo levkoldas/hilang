@@ -1,0 +1,7 @@
+module example::deterministic_race where
+  total fn put (s : Shared) (v : Int) : Int = let u = atomic_set s 0 v in v
+
+  // Both tasks store word 0: the result depends on their order.
+  @[deterministic]
+  total fn race (n : Int) : Int
+    = let s = shared_new 1 in let a = spawn (fn (k : Int) => put s k) 1 in let b = spawn (fn (k : Int) => put s k) 2 in let x = join a in let y = join b in atomic_get s 0

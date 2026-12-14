@@ -1,0 +1,65 @@
+/// Provenance semirings: values annotated with how they were derived.
+/// Union of derivations is plus, joint use is times (Green, Karvounarakis
+/// & Tannen, PODS 2007).
+module std::provenance where
+  @[open] import std::list
+  class ProvSemiring (a : Type) where
+    plus : a -> a -> a
+    times : a -> a -> a
+    none : a
+    single : a
+
+  /// The counting semiring: how many derivations a value has.
+  instance countDerivations : ProvSemiring Int where
+    plus x y = x + y
+    times x y = x * y
+    none = 0
+    single = 1
+
+  /// A value with its provenance.
+  structure Annotated (p : Type) where
+    value : Int
+    prov : p
+
+  /// A value derived from nothing else.
+  total fn source [s : ProvSemiring p] (v : Int) : Annotated p = { value := v, prov := single }
+
+  /// Combines two values used together: the provenances multiply.
+  total fn joint [s : ProvSemiring p] (f : Int -> Int -> Int) (a : Annotated p) (b : Annotated p) : Annotated p
+    = { value := f a.value b.value, prov := times a.prov b.prov }
+
+  /// The semiring laws, stated for an instance (the class law checker
+  /// semiring-law-check requires a proved theorem of each for every
+  /// instance): plus commutes, times distributes over plus, none and
+  /// single are the units.
+  total fn plusOf [s : ProvSemiring a] (x : a) (y : a) : a = plus x y
+  total fn plusFlipped [s : ProvSemiring a] (x : a) (y : a) : a = plus y x
+  total fn timesOver [s : ProvSemiring a] (x : a) (y : a) (z : a) : a = times x (plus y z)
+  total fn timesSpread [s : ProvSemiring a] (x : a) (y : a) (z : a) : a = plus (times x y) (times x z)
+  total fn plusNone [s : ProvSemiring a] (x : a) : a = plus x none
+  total fn timesSingle [s : ProvSemiring a] (x : a) : a = times x single
+
+  theorem count_plus_comm (x : Int) (y : Int) : plusOf countDerivations x y = plusFlipped countDerivations x y := by { simp }
+  theorem count_distrib (x : Int) (y : Int) (z : Int) : timesOver countDerivations x y z = timesSpread countDerivations x y z := by { simp }
+  theorem count_plus_none (x : Int) : plusNone countDerivations x = x := by { simp }
+  theorem count_times_single (x : Int) : timesSingle countDerivations x = x := by { simp }
+
+  /// The identity of a base tuple. Tokens are issued only by the Lineage
+  /// operations (`insert`); a module that builds one itself forges
+  /// provenance, which the compiler's forgery-prevent rejects.
+  data Token where
+    Issued : Nat -> Token
+
+  /// Positive relational algebra over named relations, annotated in the
+  /// provenance semiring N[X] of the base tuples' tokens: `insert` adds a
+  /// base tuple and issues its token; the other operations derive the
+  /// named output relation (join on lhs column = rhs column, union,
+  /// projection onto columns, selection of rows whose column equals a
+  /// value).
+  effect Lineage {
+    insert : String -> List String -> Token;
+    join : String -> String -> Nat -> Nat -> String -> Unit;
+    union : String -> String -> String -> Unit;
+    project : String -> List Int -> String -> Unit;
+    select : String -> Nat -> String -> String -> Unit
+  }

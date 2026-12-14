@@ -1,0 +1,13 @@
+module example::txn_skew where
+  @[open] import std::transaction
+
+  data Key where
+    Alice : Key
+    Bob : Key
+
+  effect Txn { begin : Int -> Int; read : Int -> Key -> Int -> Int; write : Int -> Key -> Int -> Int; commit : Int -> Int; isolation : Serializable -> Int }
+
+  // Write skew: each transaction reads the account the other writes,
+  // concurrently. No serial order gives both reads 0.
+  total fn skew : Int
+    = let a = perform isolation(SerializableLevel) in let b = perform begin(1) in let c = perform begin(2) in let d = perform read(1, Alice, 0) in let e = perform read(2, Bob, 0) in let f = perform write(1, Bob, 1) in let g = perform write(2, Alice, 1) in let h = perform commit(1) in perform commit(2)

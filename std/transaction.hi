@@ -1,0 +1,67 @@
+/// Transactions over a persistent key-value store: `Transaction Isolation
+/// Policy` is a sequence of reads and writes run at an isolation level
+/// (`Serializable`, `Snapshot`, `ReadCommitted`, `ReadUncommitted`) under
+/// a conflict policy (`Abort`: a conflicting transaction is aborted and
+/// retried; `Wait`: it waits for the conflicting one). Committing applies
+/// the writes in order to a version of the store, which persistent maps
+/// leave intact for concurrent readers; the laws prove the serial
+/// semantics the isolation levels are measured against.
+module std::transaction where
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::persistent
+
+  /// Isolation levels and conflict policies.
+  data Serializable where
+    SerializableLevel : Serializable
+  data Snapshot where
+    SnapshotLevel : Snapshot
+  data ReadCommitted where
+    ReadCommittedLevel : ReadCommitted
+  data ReadUncommitted where
+    ReadUncommittedLevel : ReadUncommitted
+  data Abort where
+    AbortPolicy : Abort
+  data Wait where
+    WaitPolicy : Wait
+
+  /// One operation: write v at k, or read k.
+  data TxOp where
+    Write : Int -> Int -> TxOp
+    Read : Int -> TxOp
+
+  /// A transaction's operations, newest first.
+  data Transaction (Isolation : Type) (Policy : Type) where
+    Txn : List TxOp -> Transaction Isolation Policy
+
+  /// The store after one operation.
+  total fn applyOp (x : TxOp) (m : PMap) : PMap
+    = match x with
+      | Write k v => insert k v m
+      | Read k => m
+
+  /// The store after the operations (newest first: the oldest applies
+  /// first).
+  total fn applyOps (ops : List TxOp) (m : PMap) : PMap
+    = match ops with
+      | Nil => m
+      | Cons x older => applyOp x (applyOps older m)
+
+  /// The store version a committed transaction produces from m.
+  total fn commit (t : Transaction i p) (m : PMap) : PMap
+    = match t with
+      | Txn ops => applyOps ops m
+
+  /// One transaction running t then u.
+  total fn andThen (t : Transaction i p) (u : Transaction i p) : Transaction i p
+    = match t with
+      | Txn ops => (match u with
+        | Txn later => Txn (append later ops))
+
+  // Laws: the empty transaction changes nothing; running t then u is
+  // committing t then u (serial composition); a transaction reads its own
+  // last write.
+  theorem commit_empty (m : PMap) : commit (Txn Nil) m = m := by { simp }
+  theorem apply_append (later : List TxOp) (ops : List TxOp) (m : PMap) : applyOps (append later ops) m = applyOps later (applyOps ops m) := by { induction later }
+  theorem commit_andThen (t : Transaction Serializable Abort) (u : Transaction Serializable Abort) (m : PMap) : commit (andThen t u) m = commit u (commit t m) := by { induction t; induction u; simp apply_append }
+  theorem read_own_write (k : Int) (v : Int) (m : PMap) : lookup k (commit (Txn (Cons (Write k v) Nil)) m) = Some v := by { simp lookup_insert }

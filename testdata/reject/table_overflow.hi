@@ -1,0 +1,14 @@
+/// Amounts near the top of Int: summing two of them could leave Int, so
+/// table-op-typecheck rejects the aggregate (evaluating it could trap).
+module example::table_overflow where
+  @[open] import std::table
+
+  structure Transfer where
+    account : Int
+    amount : Int
+
+  total fn transfers : Table Transfer
+    = fromRows (Cons { account := 1, amount := 9000000000000000000 } (Cons { account := 1, amount := 9000000000000000000 } Nil))
+
+  total fn balances : List Group
+    = sumBy (fn (t : Transfer) => t.account) (fn (t : Transfer) => t.amount) transfers

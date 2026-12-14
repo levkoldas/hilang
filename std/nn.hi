@@ -1,0 +1,222 @@
+/// Neural networks as typed HILANG (§23.5, §36.3, §49.2): feed-forward
+/// networks of dense layers and ReLUs over fixed-point vectors, every
+/// value an Int in thousandths. A dense layer computes y = W·x/1000 + b
+/// (the division truncates toward zero, like every Int division), so the
+/// network is exact integer code and its verification is exact: the
+/// compiler's certifiers propagate intervals and zonotopes through these
+/// very functions' arithmetic.
+///
+/// The structures at the end state what the compiler certifies about a
+/// network: local robustness, global robustness, a distribution-shift
+/// risk bound, a generative perturbation set, and a quantization target.
+module std::nn where
+  @[open] import std::list
+  @[open] import std::quantized
+
+  /// A dense layer: one row of weights per output, and the biases, in
+  /// thousandths.
+  structure Dense where
+    rows : List (List Int)
+    bias : List Int
+
+  /// A layer of a network.
+  data Layer where
+    Affine : Dense -> Layer
+    Relu : Layer
+
+  /// A feed-forward network: its layers, first to last.
+  data Network where
+    Net : List Layer -> Network
+
+  /// Σ wᵢ·xᵢ over the common prefix of ws and xs.
+  total fn dot (ws : List Int) (xs : List Int) : Int
+    = match ws with
+      | Nil => 0
+      | Cons w wr =>
+        match xs with
+        | Nil => 0
+        | Cons x xr => w * x + dot wr xr
+
+  /// The outputs of a dense layer: row·x/1000 + bias per row.
+  total fn affine (rows : List (List Int)) (bias : List Int) (xs : List Int) : List Int
+    = match rows with
+      | Nil => Nil
+      | Cons r rs =>
+        match bias with
+        | Nil => Nil
+        | Cons b bs => Cons (dot r xs / 1000 + b) (affine rs bs xs)
+
+  /// max(0, x) elementwise.
+  total fn relu (xs : List Int) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons x r => Cons (if x < 0 then 0 else x) (relu r)
+
+  /// One layer applied to a vector.
+  total fn applyLayer (l : Layer) (xs : List Int) : List Int
+    = match l with
+      | Affine d => affine d.rows d.bias xs
+      | Relu => relu xs
+
+  /// Layers applied in order.
+  total fn applyLayers (ls : List Layer) (xs : List Int) : List Int
+    = match ls with
+      | Nil => xs
+      | Cons l rest => applyLayers rest (applyLayer l xs)
+
+  /// The network's outputs on an input.
+  total fn forward (nw : Network) (xs : List Int) : List Int
+    = match nw with
+      | Net ls => applyLayers ls xs
+
+  /// The index of the first greatest element of xs from index i on, best
+  /// and top the best so far.
+  total fn argmaxFrom (xs : List Int) (i : Nat) (best : Nat) (top : Int) : Nat
+    = match xs with
+      | Nil => best
+      | Cons x r => if x > top then argmaxFrom r (i + 1) i x else argmaxFrom r (i + 1) best top
+
+  /// The index of the first greatest element (0 for no elements).
+  total fn argmax (xs : List Int) : Nat
+    = match xs with
+      | Nil => 0
+      | Cons x r => argmaxFrom r 1 0 x
+
+  /// The class the network gives an input: its greatest output.
+  total fn classify (nw : Network) (xs : List Int) : Nat = argmax (forward nw xs)
+
+  /// A quantized dense layer: weights held as bits-wide codes c with
+  /// w ≈ c·2^exponent, biases in thousandths. The products are summed in the
+  /// accumulator and scaled back by 2^exponent.
+  structure QDense (bits : Nat) where
+    codes : List (List (Quantized Int bits Saturating 0))
+    bias : List Int
+    exponent : Nat
+
+  /// A layer of a quantized network, at 4, 8 or 16 bits.
+  data QLayer where
+    QAffine4 : QDense 4 -> QLayer
+    QAffine8 : QDense 8 -> QLayer
+    QAffine16 : QDense 16 -> QLayer
+    QRelu : QLayer
+
+  /// A quantized network.
+  data QNetwork where
+    QNet : List QLayer -> QNetwork
+
+  /// Σ codeᵢ·xᵢ: the accumulator of a quantized row.
+  total fn qdot (cs : List (Quantized Int bits Saturating 0)) (xs : List Int) : Int
+    = match cs with
+      | Nil => 0
+      | Cons c cr =>
+        match xs with
+        | Nil => 0
+        | Cons x xr => dequantize c * x + qdot cr xr
+
+  /// The outputs of a quantized dense layer.
+  total fn qaffine (rows : List (List (Quantized Int bits Saturating 0))) (bias : List Int) (exponent : Nat) (xs : List Int) : List Int
+    = match rows with
+      | Nil => Nil
+      | Cons r rs =>
+        match bias with
+        | Nil => Nil
+        | Cons b bs => Cons (qdot r xs * pow2 exponent / 1000 + b) (qaffine rs bs exponent xs)
+
+  /// One quantized layer applied to a vector.
+  total fn applyQLayer (l : QLayer) (xs : List Int) : List Int
+    = match l with
+      | QAffine4 d => qaffine d.codes d.bias d.exponent xs
+      | QAffine8 d => qaffine d.codes d.bias d.exponent xs
+      | QAffine16 d => qaffine d.codes d.bias d.exponent xs
+      | QRelu => relu xs
+
+  /// Quantized layers applied in order.
+  total fn applyQLayers (ls : List QLayer) (xs : List Int) : List Int
+    = match ls with
+      | Nil => xs
+      | Cons l rest => applyQLayers rest (applyQLayer l xs)
+
+  /// The quantized network's outputs on an input.
+  total fn qforward (nw : QNetwork) (xs : List Int) : List Int
+    = match nw with
+      | QNet ls => applyQLayers ls xs
+
+  /// A local robustness claim: every input within radius (L∞,
+  /// thousandths) of center is classified as center is.
+  structure Robustness where
+    network : Network
+    center : List Int
+    radius : Nat
+
+  /// A global robustness claim: on the box lo … hi, two inputs within
+  /// radius (L∞) of each other have outputs within bound of each other.
+  structure GlobalRobustness where
+    network : Network
+    lo : List Int
+    hi : List Int
+    radius : Nat
+    bound : Nat
+
+  /// A generative perturbation set: the images under generator of the
+  /// latent box lo … hi; every one must get the class of the box's
+  /// centre's image.
+  structure Perturbation where
+    network : Network
+    generator : Network
+    lo : List Int
+    hi : List Int
+
+  /// The distance between distributions a shift certificate bounds.
+  data Metric where
+    Linf : Metric
+    L2 : Metric
+    Wasserstein : Metric
+    Hellinger : Metric
+
+  /// A distribution-shift certificate: the network's risk, measured as
+  /// risk on samples drawn from the source, stays within bound on every
+  /// target within radius of the source in metric, with confidence
+  /// 1 − delta (ppm), for a loss that is lossLipschitz-Lipschitz (all in
+  /// thousandths). before and after are the observed one-dimensional
+  /// samples (Wasserstein) or outcome weights (Hellinger), else empty.
+  structure ShiftBound where
+    network : Network
+    metric : Metric
+    radius : Nat
+    risk : Nat
+    samples : Nat
+    delta : Nat
+    lossLipschitz : Nat
+    bound : Nat
+    before : List Int
+    after : List Int
+
+  /// A quantization target: the network on inputs in lo … hi, whose
+  /// weights fit budget bits in total, whose outputs move by at most
+  /// tolerance (thousandths), whose products fit an accumulator of
+  /// accumulator bits, and which classifies each of samples, and every
+  /// input within radius of one, as the network does.
+  structure Quantization where
+    network : Network
+    lo : List Int
+    hi : List Int
+    samples : List (List Int)
+    budget : Nat
+    tolerance : Nat
+    accumulator : Nat
+    radius : Nat
+
+  /// A scalar control loop x′ = (plant·x + input·u)/1000 whose control
+  /// u = q(gain)·x/1000 runs with the gain quantized at bits (4, 8 or 16;
+  /// all in thousandths), required to keep |x| ≤ safe.
+  structure Controller where
+    plant : Int
+    input : Int
+    gain : Int
+    bits : Nat
+    safe : Nat
+
+  /// The network a quantization target runs: the network itself until
+  /// the compiler's bitwidth allocation replaces the call by the
+  /// quantized network it proves within tolerance.
+  total fn infer (q : Quantization) (xs : List Int) : List Int = forward q.network xs

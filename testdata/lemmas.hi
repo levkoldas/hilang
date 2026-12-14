@@ -1,0 +1,22 @@
+module example::lemmas where
+  /// Proof-engineering inputs (§31.3): the module's theorems, the scripts
+  /// an agent proposed for them and the attempts it knows to fail.
+
+  total fn double (n : Int) : Int = n + n
+
+  total fn len (xs : List Int) : Nat
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + len ys
+
+  theorem double_twice (n : Int) : double n = 2 * n := by { simp }
+
+  @[propose("unfold double; unfold double")]
+  @[failed("refl")]
+  theorem double_mono (a : Int) (b : Int) (h : {p : Prop | a ≤ b}) : double a ≤ double b := by { simp }
+
+  theorem add_comm (a : Int) (b : Int) : a + b = b + a := by { omega }
+
+  theorem len_nonneg (xs : List Int) : len xs ≥ 0 := by { induction xs; simp }
+
+  total fn main (n : Int) : Int = double n - n

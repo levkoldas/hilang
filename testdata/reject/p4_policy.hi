@@ -1,0 +1,15 @@
+module example::p4_policy where
+  @[open] import std::p4
+
+  // The evil destination is allowed, though the policy drops it.
+  total fn router : Pipeline
+    = { parsers := Cons { name := "main",
+        states := Cons { name := "start", extract := "eth", select := Cons { value := 2048, next := Goto "ip" } Nil, otherwise := Reject }
+          (Cons { name := "ip", extract := "proto", select := Cons { value := 6, next := Accept } Nil, otherwise := Reject } Nil) } Nil,
+        tables := Cons { name := "acl", field := "dst", entries := Cons { key := 666, action := "allow" } Nil, otherwise := "allow" } Nil,
+        actions := Cons { name := "allow", body := Cons (Forward 1) Nil } Nil,
+        registers := Nil,
+        policies := Cons { field := "dst", value := 666, decision := Dropped } Nil,
+        recirculations := 0 }
+
+  total fn dataplane : Unit ! {P4} = perform install(router)

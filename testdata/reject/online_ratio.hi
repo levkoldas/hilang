@@ -1,0 +1,8 @@
+/// LRU with a cache of 3 claimed 2-competitive: below the tight bound k,
+/// so competitive-type-check rejects the claim.
+module example::online_ratio where
+  @[open] import std::online
+
+  total fn pager : Unit ! {Online}
+    = let a = perform pager({ policy := Lru, cacheSize := 3, lookahead := 0, ratioPermille := 2000, additive := 0 }) in
+      perform requests(Cons 1 (Cons 2 (Cons 3 (Cons 4 Nil))))

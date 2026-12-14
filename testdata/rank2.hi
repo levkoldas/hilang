@@ -1,0 +1,16 @@
+module example::rank2 where
+  /// Higher-rank polymorphism (§18.4): `apply` takes a polymorphic
+  /// function and uses it at Int and at Bool. Arguments are polymorphic
+  /// globals or lambdas over their type variable; `@T` passes a type
+  /// argument explicitly. Each rank-2 call is specialized on its argument,
+  /// so no polymorphic closure exists at run time.
+  total fn apply (f : ∀ a. a -> a) : Int = f 1 + (if f true then 1 else 0)
+
+  total fn ident (x : b) : b = x
+
+  total fn pick (f : ∀ a. a -> a -> a) (n : Int) : Int = f n 3 + (if f false true then 10 else 20)
+
+  total fn twice (f : ∀ a. a -> a) : Int = apply f + f @Int 2
+
+  // 2 + 4 + 13 + 4 = 23
+  fn main : Int = apply ident + twice (fn {c : Type} (x : c) => x) + pick (fn {b : Type} (x : b) (y : b) => y) 7 + ident @Int 4

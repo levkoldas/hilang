@@ -1,0 +1,5 @@
+module reject::sparse_duplicate where
+  @[open] import std::sparse
+
+  total fn shadowed : SparseTensor Coord Csr Int
+    = Sparse 0 (Cons (MkEntry (Coord.mk 0 1) 5) (Cons (MkEntry (Coord.mk 0 1) 9) Nil))

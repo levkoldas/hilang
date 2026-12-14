@@ -1,0 +1,18 @@
+module example::threads where
+
+  // Adds 1 to word 0 of s n times, atomically; returns k.
+  total fn count (s : Shared) (k : Int) (n : Int) : Int
+    = if n ≤ 0 then k else let old = atomic_add s 0 1 in count s k (n - 1)
+
+  // Two threads each add 1000 to a shared counter; their results and a
+  // compare-and-swap check come back through join.
+  total fn main : Int
+    = let s = shared_new 2 in
+      let t1 = spawn (fn (k : Int) => count s k 1000) 1 in
+      let t2 = spawn (fn (k : Int) => count s k 1000) 2 in
+      let r1 = join t1 in
+      let r2 = join t2 in
+      let first = atomic_cas s 1 0 5 in
+      let second = atomic_cas s 1 0 7 in
+      let stored = atomic_set s 1 (atomic_get s 1 + 1) in
+      atomic_get s 0 + r1 + r2 + first + second + atomic_get s 1

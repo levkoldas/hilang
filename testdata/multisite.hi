@@ -1,0 +1,8 @@
+module example::multisite where
+  effect Counter { get : Int -> Int }
+
+  handler incH : Counter where
+    op get x => resume k (x + 10)
+
+  total fn run : Int
+    = handle incH with (perform get(1)) + (perform get(2))

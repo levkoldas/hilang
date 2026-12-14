@@ -1,0 +1,25 @@
+/// Learned code-generation advice (§18.9 ml-cost-model, §23.5
+/// rl-suggest-validate): models that suggest backend decisions. A
+/// suggestion never bypasses validation: the compiler checks it against
+/// its own cost model and correctness checks, and reports how far it is
+/// from the validated optimum.
+module std::codegen where
+  /// A learned list-scheduling policy: an instruction's priority is
+  /// critical · (its critical-path height) + latency · (its own latency)
+  /// + fanout · (the instructions waiting on it); the ready instruction
+  /// of highest priority issues first.
+  structure SchedPolicy where
+    critical : Int
+    latency : Int
+    fanout : Int
+
+  /// A learned cost model of a compiled program: predicted cost =
+  /// perInstruction · instructions + perBlock · blocks + perCall · calls
+  /// + perLoad · loads, over the program's optimized MIR. ml-cost-model
+  /// lets it pick the optimization level, validated by the backend's
+  /// translation validation and measured by the reference interpreter.
+  structure CostModel where
+    perInstruction : Int
+    perBlock : Int
+    perCall : Int
+    perLoad : Int

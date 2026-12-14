@@ -1,0 +1,4 @@
+module example::proof_vacuous where
+  theorem bogus (x : Int) (h1 : {p : Prop | x > 0}) (h2 : {p : Prop | x < 0}) : x = 5 := by { omega }
+
+  total fn main : Int = 0

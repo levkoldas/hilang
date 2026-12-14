@@ -1,0 +1,46 @@
+/// Target intrinsics. Each wraps a compiler builtin that the backend
+/// selects to the target's instruction (x86-64 popcnt/lzcnt/tzcnt or their
+/// fallbacks, AArch64 cnt/clz/rbit, RISC-V Zbb cpop/clz/ctz; the high
+/// product; lock-prefixed, LSE or AMO atomics; the IEEE-754 float unit).
+module std::platform where
+  /// The number of set bits of the 64-bit word.
+  total fn popCount (x : Int) : Int = popcount x
+
+  /// The number of leading zero bits (64 for 0).
+  total fn leadingZeros (x : Int) : Int = clz x
+
+  /// The number of trailing zero bits (64 for 0).
+  total fn trailingZeros (x : Int) : Int = ctz x
+
+  /// The high 64 bits of the signed 128-bit product x·y (x86-64 imul,
+  /// AArch64 smulh, RISC-V mulh).
+  total fn mulHigh (x : Int) (y : Int) : Int = mulhi x y
+
+  /// The high 64 bits of the 128-bit product of x and y read as unsigned
+  /// words (x86-64 mul, AArch64 umulh, RISC-V mulhu).
+  total fn unsignedMulHigh (x : Int) (y : Int) : Int = umulhi x y
+
+  /// Whether x is a power of two.
+  total fn isPowerOfTwo (x : Int) : Bool = if x > 0 then popcount x = 1 else false
+
+  /// A shared cell holding v.
+  total fn newShared (v : Int) : Shared ! {alloc} = shared_new v
+
+  /// Atomically adds d to cell i of s, returning the old value.
+  total fn fetchAdd (s : Shared) (i : Int) (d : Int) : Int ! {shared} = atomic_add s i d
+
+  /// Atomically replaces cell i of s with n when it holds e; returns the
+  /// value it held.
+  total fn compareSwap (s : Shared) (i : Int) (e : Int) (n : Int) : Int ! {shared} = atomic_cas s i e n
+
+  /// The float nearest to n.
+  total fn toFloat (n : Int) : Float = float_of_int n
+
+  /// The integer part of f (toward zero).
+  total fn truncate (f : Float) : Int = int_of_float f
+
+  /// The square root (IEEE-754, correctly rounded).
+  total fn sqrt (f : Float) : Float = float_sqrt f
+
+  /// The bit pattern of f.
+  total fn floatBits (f : Float) : Int = float_bits f

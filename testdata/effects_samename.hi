@@ -1,0 +1,17 @@
+module example::effects_samename where
+  effect State { get : Int -> Int; put : Int -> Int }
+  effect Config { get : Int -> Int }
+
+  // Two effects declare `get`; a qualified perform names one of them.
+  handler store (s : Int) : State where
+    op get u => resume k s
+    op put v => resume k 0 with v
+
+  handler config : Config where
+    op get x => resume k (x * 100)
+
+  total fn step (n : Int) : Int
+    = let u = perform State.put(n + 1) in perform State.get(0) + perform Config.get(1)
+
+  total fn main (n : Int) : Int
+    = handle config with handle store 0 with step n

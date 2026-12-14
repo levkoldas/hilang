@@ -1,0 +1,29 @@
+module example::synth where
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::synth
+
+  total fn ex (a : Int) (b : Int) (out : Int) : Example = Example.mk (Cons a (Cons b Nil)) out
+
+  /// Fill the holes of x * ?0 + ?1 from examples: affine x y = 2x + 1.
+  total fn affineTask : Problem
+    = Problem.mk "affine" 2 (Cons PAdd (Cons PMul (Cons (PConst 1) (Cons (PConst 2) Nil))))
+        (Cons (ex 1 2 3) (Cons (ex 3 1 7) Nil))
+        (Cons (ex 0 0 1) Nil)
+        (Some (Add (Mul (X 0) (Hole 0)) (Hole 1)))
+        (Cons (Add (Mul (X 0) (Lit 2)) (Lit 1)) Nil)
+
+  /// The maximum of two inputs, found by enumeration with a conditional.
+  total fn maxTask : Problem
+    = Problem.mk "maxer" 2 (Cons PIte Nil)
+        (Cons (ex 1 2 2) (Cons (ex 5 3 5) (Cons (ex 4 4 4) Nil)))
+        Nil None Nil
+
+  /// The distance |x - y| with subtraction only: composed from the
+  /// library's abs.
+  total fn distTask : Problem
+    = Problem.mk "dist" 2 (Cons PSub Nil)
+        (Cons (ex 1 4 3) (Cons (ex 7 2 5) (Cons (ex 3 3 0) Nil)))
+        Nil None Nil
+
+  fn main : Int = 0

@@ -1,0 +1,14 @@
+module example::snn_weight where
+  @[open] import std::snn
+
+  total fn hold (v : Int) : Int = v
+
+  // Rejected by snn-topology-typecheck: weight 200 exceeds the 8-bit
+  // synapse format.
+  total fn network : SNN
+    = { neurons := Cons { threshold := 2, dynamics := hold } (Cons { threshold := 2, dynamics := hold } Nil),
+        synapses := Cons { pre := 0, post := 1, weight := 200, delay := 1 } Nil,
+        inputs := Cons { neuron := 0, current := 2, step := 0 } Nil }
+
+  total fn run (u : Unit) : Unit ! {Neural}
+    = perform spiking(network)

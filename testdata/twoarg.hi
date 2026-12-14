@@ -1,0 +1,7 @@
+module example::twoarg where
+
+  total fn add (a : Int, b : Int) : Int
+    = a + b
+
+  total fn run (n : Int) : Int
+    = add n 7

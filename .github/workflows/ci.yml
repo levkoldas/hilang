@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gcc llvm lld rustc iverilog spirv-tools glslang-tools
+          pip install 'openqasm3[parser]'
+      - name: Vet and generated-file freshness
+        run: |
+          go vet ./...
+          go generate ./internal/passes
+          git diff --exit-code internal/passes/passes.json docs/reference/pass-classification.md
+      - name: Full Go test suite
+        run: go test ./...
+      - name: Build reproducible toolchain (all 55 tools)
+        run: |
+          mkdir -p "$RUNNER_TEMP/hilang"
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$RUNNER_TEMP/hilang/" ./cmd/...
+          echo "$RUNNER_TEMP/hilang" >> "$GITHUB_PATH"
+      - name: Strict manifest verification across ELF, Freestanding, Wasm32/64, eBPF, and LLVM
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/artifacts"
+          mkdir -p "$out"
+          solver=kernel
+          if command -v z3 >/dev/null 2>&1 && command -v cvc5 >/dev/null 2>&1; then solver=both; fi
+          for src in testdata/answer.hi testdata/fact.hi testdata/operators.hi testdata/floats.hi; do
+            name=$(basename "$src" .hi)
+            hic --strict --solver "$solver" --emit elf --target x86_64-unknown-linux-gnu -o "$out/$name.elf" "$src"
+            himanifest verify --strict "$out/$name.elf"
+            hic --strict --solver "$solver" --emit elf --target x86_64-unknown-none-elf --target-cpu x86-64 -o "$out/$name.free.elf" "$src"
+            himanifest verify --strict "$out/$name.free.elf"
+            hic --strict --solver "$solver" --emit elf --target wasm32-wasi -o "$out/$name.wasm32" "$src"
+            himanifest verify --strict "$out/$name.wasm32"
+            hic --strict --solver "$solver" --emit elf --target wasm64-wasi -o "$out/$name.wasm64" "$src"
+            himanifest verify --strict "$out/$name.wasm64"
+          done
+          hic --solver "$solver" --emit elf --target x86_64-unknown-linux-gnu -o "$out/reduce.elf" testdata/reduce.hi
+          himanifest verify "$out/reduce.elf"
+          hic --strict --solver "$solver" --emit elf --target bpfel-unknown-none -o "$out/operators.bpf.o" testdata/operators.hi
+          himanifest verify --strict "$out/operators.bpf.o"
+          hic --backend llvm --emit elf --target x86_64-unknown-linux-gnu -o "$out/fact.llvm.elf" testdata/fact.hi
+          himanifest verify "$out/fact.llvm.elf"
+      - name: Cross-target differential execution (x86-64, freestanding emulator, Wasm32/64, eBPF VM)
+        run: hitest --suite testdata --cross all --mode cross
+      - name: Unit, property, golden, kernel corpus, reject, differential, cost, and 52 domain suites
+        run: |
+          hitest --suite testdata --mode all
+          hitest --suite testdata/fact.hi --mode unit --domains
+      - name: Metamorphic, fuzz, and multi-target reproducibility gates
+        run: |
+          hitest --suite testdata --mode metamorphic
+          hitest --suite testdata --mode fuzz --iterations 10
+          hitest --suite testdata --mode repro
+      - name: Performance gates (per-pass A/B ablation & comparative benchmarks)
+        run: |
+          hitest --suite benchmarks --mode ab
+          hitest --suite benchmarks --mode perf
+      - name: Conformance audit gate
+        run: hitest --suite testdata --mode conformance
+      - name: Release bundle, CycloneDX SBOM, SLSA v1.1 provenance & verification
+        run: |
+          hibuild release --root . --out "$RUNNER_TEMP/release"
+          hibuild verify-release --out "$RUNNER_TEMP/release"

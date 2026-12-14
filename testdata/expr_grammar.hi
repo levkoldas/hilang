@@ -1,0 +1,34 @@
+/// Grammars as data (§51.2): an expression grammar with left recursion,
+/// two right-linear grammars of a*b claimed equal, and their sentences.
+/// The compiler checks the grammars, certifies each parse and replaces the
+/// library's recognizer by the generated automaton.
+module example::expr where
+  @[open] import std::grammar
+
+  total fn expr : Grammar
+    = { start := "E",
+        rules := Cons { lhs := "E", rhs := Cons (NonTerm "E") (Cons (Tok "+") (Cons (NonTerm "T") Nil)) }
+          (Cons { lhs := "E", rhs := Cons (NonTerm "T") Nil }
+          (Cons { lhs := "T", rhs := Cons (Tok "n") Nil }
+          (Cons { lhs := "T", rhs := Cons (Tok "(") (Cons (NonTerm "E") (Cons (Tok ")") Nil)) } Nil))) }
+
+  total fn nested : Sentence
+    = { language := expr, tokens := Cons "n" (Cons "+" (Cons "(" (Cons "n" (Cons "+" (Cons "n" (Cons ")" Nil)))))) }
+
+  /// a* b, recursing on A.
+  total fn runs : Grammar
+    = { start := "A", rules := Cons { lhs := "A", rhs := Cons (Tok "a") (Cons (NonTerm "A") Nil) } (Cons { lhs := "A", rhs := Cons (Tok "b") Nil } Nil) }
+
+  /// a* b again, through two nonterminals.
+  total fn pairs : Grammar
+    = { start := "S",
+        rules := Cons { lhs := "S", rhs := Cons (Tok "a") (Cons (NonTerm "S") Nil) }
+          (Cons { lhs := "S", rhs := Cons (NonTerm "B") Nil }
+          (Cons { lhs := "B", rhs := Cons (Tok "b") Nil } Nil)) }
+
+  total fn aab : Sentence = { language := runs, tokens := Cons "a" (Cons "a" (Cons "b" Nil)) }
+
+  total fn same : Equivalence = { left := runs, right := pairs }
+
+  /// 1 when a a b is in the language of runs, 0 otherwise.
+  total fn main : Int = if recognize runs (Cons "a" (Cons "a" (Cons "b" Nil))) then 1 else 0

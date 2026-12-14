@@ -1,0 +1,58 @@
+/// Trusted execution environments (§35.1): enclave code marks its secret
+/// and untrusted data, release points and exports with the unified
+/// `Enclave` interface; the compiler checks information flow across the
+/// enclave boundary and lowers the interface to a platform.
+module std::tee where
+  @[open] import std::list
+
+  /// The TEE platforms the unified interface lowers to.
+  data Platform where
+    SGX : Platform
+    TrustZone : Platform
+    SevSnp : Platform
+
+  /// A measured component (code, toolchain, version, …) and its digest.
+  structure Measurement where
+    component : String
+    digest : Nat
+
+  /// An attestation link: `parent` attests `child` (the root is "hw").
+  structure Link where
+    parent : String
+    child : String
+
+  /// The attestation of an enclave `enclave<Attestation, IFC>`: its
+  /// platform, the measurements its report binds, the evidence a verifier
+  /// receives, and the nesting of attested environments.
+  structure Attestation where
+    platform : Platform
+    measured : List Measurement
+    evidence : List Measurement
+    chain : List Link
+
+  /// The unified enclave interface. `attest a` declares the enclave's
+  /// attestation; `classified x` marks x secret, `untrusted x` marks it as
+  /// attacker-influenced; `declassify x` is an explicit release point and
+  /// `export x` sends x out of the enclave; `seal` and `report` are the
+  /// platform-independent sealing and attestation-report primitives.
+  effect Enclave {
+    attest : Attestation -> Unit;
+    classified : Int -> Int;
+    untrusted : Int -> Int;
+    declassify : Int -> Int;
+    export : Int -> Unit;
+    seal : Int -> Int;
+    report : Int -> Int
+  }
+
+  /// Ambient host resources an enclave must not touch.
+  effect Host { file : Int -> Int; socket : Int -> Int }
+
+  /// Intel SGX: EGETKEY-derived sealing, EREPORT.
+  effect Sgx { egetkey : Int -> Int; ereport : Int -> Int }
+
+  /// Arm TrustZone (OP-TEE): HUK-derived sealing, the attestation PTA.
+  effect OpTee { hukSeal : Int -> Int; ptaReport : Int -> Int }
+
+  /// AMD SEV-SNP: MSG_KEY_REQ sealing, MSG_REPORT_REQ.
+  effect Snp { msgKeyReq : Int -> Int; msgReportReq : Int -> Int }

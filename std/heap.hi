@@ -1,0 +1,29 @@
+/// Pointer programs and their separation-logic specifications (§16.1).
+/// `Heap` is a heap of one-word cells: `new v` allocates a cell holding v
+/// and returns its address, `load p` and `store p v` read and write the
+/// cell at p, `free p` deallocates it; address 0 is nil. A function marked
+/// `@[sl(spec)]` performs Heap operations and is checked against the
+/// `Spec` constant spec: run from a heap satisfying `pre`, it must end in
+/// one satisfying `post`, never touching a cell it does not own. Locations
+/// name the function's parameters, `Var "result"` its result.
+module std::heap where
+  effect Heap { new : Int -> Int; load : Int -> Int; store : Int -> Int -> (); free : Int -> () }
+
+  /// A location of an assertion: Null (nil), or a parameter or the result.
+  data Loc where
+    Null : Loc
+    Var : String -> Loc
+
+  /// Symbolic heaps: separating conjunctions of points-to and list
+  /// segments, with pure disequalities.
+  data Assert where
+    Emp : Assert
+    PointsTo : Loc -> Loc -> Assert
+    Lseg : Loc -> Loc -> Assert
+    Star : Assert -> Assert -> Assert
+    Distinct : Loc -> Loc -> Assert
+
+  /// A Hoare triple's pre- and postcondition.
+  structure Spec where
+    pre : Assert
+    post : Assert

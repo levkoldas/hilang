@@ -1,0 +1,8 @@
+module example::cgra_nomem where
+  @[open] import std::hw
+
+  // An array without memory ports cannot run a load.
+  total fn noMemory : CgraTarget = CgraTarget.mk 2 2 2 0
+
+  @[cgra(noMemory)]
+  total fn load (a : Array Int) (i : Int) : Int = array_get a i * 3

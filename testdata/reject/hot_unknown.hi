@@ -1,0 +1,5 @@
+module reject::hot_unknown where
+  @[hot_fields(speed)]
+  structure Body where
+    id : Int
+    x : Int

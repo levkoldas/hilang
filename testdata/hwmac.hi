@@ -1,0 +1,7 @@
+module example::hwmac where
+  // A multiply-accumulate lowered to hardware (§17.4): RTL with its area
+  // and timing.
+  @[hw]
+  total fn mac (a : Int) (b : Int) (acc : Int) : Int = a * b + acc
+
+  total fn main (k : Int) : Int = mac k 3 4

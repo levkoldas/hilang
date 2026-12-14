@@ -1,0 +1,9 @@
+module example::bdi_goal where
+  @[open] import std::bdi
+
+  // Delivering needs both reaching the door and handing over; nothing
+  // plans the handover.
+  total fn courier : Unit ! {BDI}
+    = let a = perform desire("delivered") in
+      let b = perform refine("delivered", AllOf (Cons "at_door" (Cons "handed" Nil))) in
+      perform plan({ name := "walk", goal := "at_door", context := Nil, actions := Cons "move" Nil, effects := Cons (Is "at_door") Nil })

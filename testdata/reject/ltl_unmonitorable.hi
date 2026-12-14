@@ -1,0 +1,10 @@
+module example::ltl_unmonitorable where
+  @[open] import std::temporal
+
+  data Event where
+    Req : Event
+    Ack : Event
+
+  // "Infinitely often Ack": no finite run satisfies or violates it.
+  total fn spec : Unit ! {Temporal<Event>}
+    = perform property("fair", Always (Eventually (Atom Ack)))

@@ -1,0 +1,3 @@
+module example::bounds where
+  total fn main : Int
+    = array_get (array_new 3 0) 5

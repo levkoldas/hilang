@@ -1,0 +1,10 @@
+module example::qec_anticommuting where
+  @[open] import std::quantum
+
+  // Rejected by qec-code-typecheck: Z⊗I anticommutes with X⊗X.
+  total fn broken : QCode
+    = { stabilizers := Cons (X (X Done)) (Cons (Z (I Done)) Nil),
+        logicalX := Nil, logicalZ := Nil, distance := 1 }
+
+  total fn run (u : Unit) : Unit ! {QEC}
+    = perform QEC.code(broken)

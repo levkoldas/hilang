@@ -1,0 +1,10 @@
+module example::fx_unhandled where
+  effect Ask { ask : Int -> Int }
+  effect Log { log : Int -> Int }
+
+  handler reader : Ask where
+    op ask x => resume k (x + 1)
+
+  // log escapes every handler.
+  total fn main (n : Int) : Int
+    = handle reader with perform ask(n) + perform log(n)

@@ -1,0 +1,11 @@
+/// Two orders share the key 2: table-schema-infer rejects the second.
+module example::table_key where
+  @[open] import std::table
+
+  @[key(id)]
+  structure Order where
+    id : Int
+    amount : Int
+
+  total fn orders : Table Order
+    = fromRows (Cons { id := 1, amount := 30 } (Cons { id := 2, amount := 50 } (Cons { id := 2, amount := 70 } Nil)))

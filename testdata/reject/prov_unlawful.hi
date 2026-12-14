@@ -1,0 +1,10 @@
+/// A provenance semiring without its laws: semiring-law-check rejects the
+/// instance.
+module example::prov_unlawful where
+  @[open] import std::provenance
+
+  instance maxDerivations : ProvSemiring Bool where
+    plus x y = if x then true else y
+    times x y = if x then y else false
+    none = false
+    single = true

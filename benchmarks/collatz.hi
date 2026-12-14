@@ -1,0 +1,13 @@
+module bench::collatz where
+
+  partial fn steps (n : Int) (acc : Int) : Int
+    = if n ≤ 1 then acc
+      else if (n & 1) = 0 then steps (n >> 1) (acc +% 1)
+      else steps ((3 *% n) +% 1) (acc +% 1)
+
+  partial fn loop (i : Int) (limit : Int) (acc : Int) : Int
+    = if limit < i then acc
+      else loop (i +% 1) limit (acc +% steps i 0)
+
+  partial fn main (k : Int) : Int
+    = loop 1 (60000 +% k) 0 & 255

@@ -1,0 +1,20 @@
+module example::hybrid where
+  @[open] import std::analog
+
+  /// x' = x / 2: the temperature doubles every 2 ln 2 time units.
+  total fn growth (x : Int) : Int = 500 * x
+
+  /// A heater: x(t) = e^{t/2} on [0, 4], two modes switched at x = 5, two
+  /// clock domains joined through a synchronizer.
+  total fn heater : Hybrid
+    = { rhs := growth, initial := 1, horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 1, threshold := 5 } Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  total fn run (u : Unit) : Unit ! {Analog}
+    = perform hybrid(heater)

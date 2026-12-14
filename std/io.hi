@@ -1,0 +1,71 @@
+/// Standard input, output and error.
+///
+/// `Io` is a native effect: an operation no handler handles is performed
+/// by the program's default handler at the entry, which writes and reads
+/// with direct system calls (Linux write/read, WASI fd_write/fd_read).
+/// Standard output is buffered in one static buffer, written with one
+/// system call when full and at exit; standard error is not buffered, and
+/// a read from standard input writes the pending output first. A failed
+/// write or read exits with status 77. A handler of `Io` (to capture
+/// output in a test, say) replaces the default one where it is installed.
+module std::io where
+  @[open] import std::list
+
+  /// write fd s writes the bytes of s to descriptor fd; writeInt fd n its
+  /// decimal digits; read fd n reads at most n bytes ("" at end of file);
+  /// readAll fd reads to end of file; poll fd waits, busy-polling (never
+  /// sleeping in the kernel), until fd is readable, at end of file or
+  /// failed (the `@[poll]` lowering of a read, poll-vs-intr; on targets
+  /// without polling it returns at once and the read blocks).
+  @[native] effect Io { write : Int -> String -> (); writeInt : Int -> Int -> (); read : Int -> Int -> String; readAll : Int -> String; poll : Int -> () }
+
+  /// Values with a textual form: `display fd x` writes the text of x to
+  /// descriptor fd. Instances are resolved during elaboration and every
+  /// use calls its instance's method directly (choices.md C9): the
+  /// overloading costs no dictionary and no indirect call.
+  class Display (a : Type) where
+    display : Int -> a -> () ! {Io}
+
+  instance displayString : Display String where
+    display fd s = perform Io.write(fd, s)
+
+  instance displayInt : Display Int where
+    display fd n = perform Io.writeInt(fd, n)
+
+  instance displayNat : Display Nat where
+    display fd n = perform Io.writeInt(fd, n)
+
+  instance displayBool : Display Bool where
+    display fd b = perform Io.write(fd, if b then "true" else "false")
+
+  /// `[x₁, x₂, …]`.
+  instance displayList [d : Display a] : Display (List a) where
+    display fd xs = let u = perform Io.write(fd, "[") in let v = displayItems fd xs in perform Io.write(fd, "]")
+
+  /// The elements of xs separated by ", ".
+  fn displayItems [d : Display a] (fd : Int) (xs : List a) : () ! {Io}
+    = match xs with
+      | Nil => ()
+      | Cons y ys => (match ys with
+        | Nil => display fd y
+        | Cons z zs => let u = display fd y in let v = perform Io.write(fd, ", ") in displayItems fd ys)
+
+  /// Writes the text of x to standard output.
+  fn print [d : Display a] (x : a) : () ! {Io} = display 1 x
+
+  /// Writes the text of x and a newline to standard output.
+  fn println [d : Display a] (x : a) : () ! {Io}
+    = let u = display 1 x in perform Io.write(1, "\n")
+
+  /// Writes the text of x to standard error.
+  fn eprint [d : Display a] (x : a) : () ! {Io} = display 2 x
+
+  /// Writes the text of x and a newline to standard error.
+  fn eprintln [d : Display a] (x : a) : () ! {Io}
+    = let u = display 2 x in perform Io.write(2, "\n")
+
+  /// Reads at most n bytes of standard input; "" at end of input.
+  fn readStdin (n : Int) : String ! {Io} = perform Io.read(0, n)
+
+  /// Reads standard input to its end.
+  fn readAllStdin : String ! {Io} = perform Io.readAll(0)

@@ -1,0 +1,2 @@
+module kernel::refl_zero where
+  theorem r (x : Int) : x + 0 = x := refl

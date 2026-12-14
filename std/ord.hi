@@ -1,0 +1,35 @@
+/// Total orders.
+module std::ord where
+  @[open] import std::eq
+
+  /// Totally ordered types: `le` is the order; `lt`, `ge` and `gt` default
+  /// to its derived forms.
+  class Ord (a : Type) extends Eq a where
+    le : a -> a -> Bool
+    lt : a -> a -> Bool
+    ge : a -> a -> Bool
+    gt : a -> a -> Bool
+    lt x y = if le x y then ne x y else false
+    ge x y = le y x
+    gt x y = lt y x
+
+  instance ordInt : Ord Int where
+    le x y = x ≤ y
+    lt x y = x < y
+
+  instance ordNat : Ord Nat where
+    le x y = x ≤ y
+    lt x y = x < y
+
+  instance ordBool : Ord Bool where
+    le x y = if x then y else true
+
+  /// The larger of two values.
+  total fn maxOf [o : Ord a] (x : a) (y : a) : a = if le x y then y else x
+
+  /// The smaller of two values.
+  total fn minOf [o : Ord a] (x : a) (y : a) : a = if le x y then x else y
+
+  theorem int_le_total (x : Int) (y : Int) : x ≤ y ∨ y ≤ x := by { omega }
+  theorem int_le_trans (x : Int) (y : Int) (z : Int) (h1 : {p : Prop | x ≤ y}) (h2 : {p : Prop | y ≤ z}) : x ≤ z := by { omega }
+  theorem int_le_antisymm (x : Int) (y : Int) (h1 : {p : Prop | x ≤ y}) (h2 : {p : Prop | y ≤ x}) : x = y := by { omega }

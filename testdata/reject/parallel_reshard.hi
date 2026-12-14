@@ -1,0 +1,30 @@
+module example::parallel_reshard where
+  @[open] import std::list
+  @[open] import std::nn
+  @[open] import std::parallel
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// Two inputs, a hidden ReLU layer of two, two classes.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 (0 - 1000)) (two (0 - 1000) 1000)) (two 0 0)))
+          (Cons Relu
+          (Cons (Affine (Dense.mk (rows2 (two 2000 0) (two 0 1000)) (two 0 0))) Nil)))
+
+  total fn mkOp (n : String) (f : Nat) (a : Nat) (i : List Int) : Op = Op.mk n f a i
+
+  total fn gpu (n : String) : Device = Device.mk n 512 100
+
+  /// A six-operation transformer slice on three GPUs in a chain.
+  total fn training : Workload
+    = Workload.mk
+        (Cons (mkOp "embed" 400 64 Nil) (Cons (mkOp "attn1" 800 64 (Cons 0 Nil)) (Cons (mkOp "mlp1" 800 64 (Cons 1 Nil))
+          (Cons (mkOp "attn2" 800 64 (Cons 2 Nil)) (Cons (mkOp "mlp2" 800 64 (Cons 3 Nil)) (Cons (mkOp "head" 400 16 (Cons 4 Nil)) Nil))))))
+        (Cons (gpu "gpu0") (Cons (gpu "gpu1") (Cons (gpu "gpu2") Nil)))
+        (Cons (Link.mk 0 1 8) (Cons (Link.mk 1 2 8) Nil))
+        3 8
+        (Cons (Reshard.mk "w" Shard0 Replicated) (Cons (Reshard.mk "grad" Replicated PartialSum) Nil))
+        250000
+
+  fn main : Nat = classify classifier (two 1000 0)

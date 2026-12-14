@@ -1,0 +1,12 @@
+/// Rejected by dp-sensitivity-check: an unclamped sum changes by more than
+/// its declared sensitivity when the record 40 is removed.
+module example::dp_sensitivity where
+  @[open] import std::list
+  @[open] import std::privacy
+
+  total fn sumOf (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => y + sumOf ys
+
+  total fn survey : Budget = { records := Cons 3 (Cons 40 Nil), releases := Cons { label := "sum", query := sumOf, sensitivity := 10, epsilon := 500 } Nil, epsilon := 1000 }

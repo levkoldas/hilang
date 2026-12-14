@@ -1,0 +1,50 @@
+/// Hybrid analog/mixed-signal models (§42): continuous dynamics, discrete
+/// modes switched by zero crossings, refinements and clock domains as
+/// data.
+module std::analog where
+  @[open] import std::list
+
+  /// An interval of the continuous state, bounds included.
+  structure Interval where
+    lo : Int
+    hi : Int
+
+  /// A discrete transition from mode `src` to mode `dst`, taken when the
+  /// state crosses `threshold`.
+  structure Transition where
+    src : Nat
+    dst : Nat
+    threshold : Int
+
+  /// A clock domain and its frequency.
+  structure Clock where
+    domain : Nat
+    hertz : Nat
+
+  /// A signal crossing from clock domain `src` to `dst`, through a
+  /// synchronizer or not.
+  structure Crossing where
+    src : Nat
+    dst : Nat
+    synchronized : Bool
+
+  /// A hybrid model `analog<ODE, Event, Clock>`: the state x starts at
+  /// `initial` and follows x' = rhs(x) / 1000 (rhs is a total function in
+  /// thousandths per time unit) up to `horizon`; `modes` are the discrete
+  /// modes (the first is initial) switched by `transitions`; `bounds` are
+  /// refinements x(t) must satisfy, `unsafe` the sets it must avoid;
+  /// `tolerance` is the relative error (ppm) a lowering may introduce.
+  structure Hybrid where
+    rhs : Int -> Int
+    initial : Int
+    horizon : Nat
+    modes : List Int
+    transitions : List Transition
+    bounds : List Interval
+    unsafe : List Interval
+    clocks : List Clock
+    crossings : List Crossing
+    tolerance : Nat
+
+  /// `hybrid m` declares the model the program runs.
+  effect Analog { hybrid : Hybrid -> Unit }

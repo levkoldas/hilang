@@ -1,0 +1,4 @@
+module example::hls_area where
+  // A multiplier and an adder are two functional units, not one.
+  @[hls(20, 1)]
+  total fn mac (a : Int) (b : Int) (acc : Int) : Int = a * b + acc

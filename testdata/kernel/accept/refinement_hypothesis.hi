@@ -1,0 +1,2 @@
+module kernel::refinement_hypothesis where
+  total fn inc (x : {v : Int | v ≥ 1}) : {r : Int | r ≥ 2} = x + 1

@@ -1,0 +1,7 @@
+module example::threearg where
+
+  total fn add3 (a : Int, b : Int, c : Int) : Int
+    = a + b + c
+
+  total fn run (n : Int) : Int
+    = add3 n 7 9

@@ -1,0 +1,55 @@
+/// Pipeline-parallel training plans (§36.3): a `Workload` describes the
+/// model as a graph of operations with their costs, the devices and the
+/// links between them, the number of pipeline stages and micro-batches,
+/// the layout changes of tensors between stages, and the largest bubble
+/// (idle fraction, parts per million) the plan may have. The compiler
+/// partitions the operations into stages, places them, schedules the
+/// micro-batches (1F1B), overlaps communication, lowers the layout changes
+/// to collectives, chooses recomputation, proves the bubble's lower bound
+/// and validates the whole plan against the graph.
+module std::parallel where
+  @[open] import std::list
+
+  /// An operation: its cost in flops, the activation bytes it keeps per
+  /// micro-batch, and the earlier operations (by index) it reads.
+  structure Op where
+    opName : String
+    flops : Nat
+    activation : Nat
+    inputs : List Int
+
+  /// A device: its memory in bytes and its speed in flops per µs.
+  structure Device where
+    deviceName : String
+    memory : Nat
+    speed : Nat
+
+  /// A link between two devices (by index) and its bandwidth in bytes
+  /// per µs.
+  structure Link where
+    endA : Nat
+    endB : Nat
+    bandwidth : Nat
+
+  /// How a tensor is laid out across the devices of a stage.
+  data Sharding where
+    Shard0 : Sharding
+    Shard1 : Sharding
+    Replicated : Sharding
+    PartialSum : Sharding
+
+  /// A tensor's change of layout between stages.
+  structure Reshard where
+    tensor : String
+    before : Sharding
+    after : Sharding
+
+  /// A training workload and its pipeline.
+  structure Workload where
+    ops : List Op
+    devices : List Device
+    links : List Link
+    stages : Nat
+    microbatches : Nat
+    reshards : List Reshard
+    maxBubble : Nat

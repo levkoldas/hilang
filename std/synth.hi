@@ -1,0 +1,67 @@
+/// Verified synthesis from examples, sketches and grammars (§48.2) and the
+/// agent correctness loop (§13.7). A synthesis `Problem` names the Int
+/// function to synthesize and its arity, the grammar its body may use,
+/// input/output examples (each a refinement of the result), feedback
+/// examples added interactively, an optional sketch with integer holes and
+/// the candidates an agent proposed. The compiler synthesizes the body,
+/// adds the function to the module with one kernel-proved theorem per
+/// example, and checks every candidate against the examples.
+module std::synth where
+  @[open] import std::list
+  @[open] import std::option
+
+  /// Integer expressions over the function's parameters (X 0 is the first).
+  data Expr where
+    X : Nat -> Expr
+    Lit : Int -> Expr
+    Add : Expr -> Expr -> Expr
+    Sub : Expr -> Expr -> Expr
+    Mul : Expr -> Expr -> Expr
+    /// IteLt a b t e is t when a < b, else e.
+    IteLt : Expr -> Expr -> Expr -> Expr -> Expr
+    /// An integer hole of a sketch, numbered from 0.
+    Hole : Nat -> Expr
+
+  /// The productions a synthesized body may use besides the parameters.
+  data Production where
+    PAdd : Production
+    PSub : Production
+    PMul : Production
+    PIte : Production
+    PConst : Int -> Production
+
+  /// One input/output example.
+  structure Example where
+    inputs : List Int
+    output : Int
+
+  /// A synthesis problem.
+  structure Problem where
+    name : String
+    arity : Nat
+    grammar : List Production
+    examples : List Example
+    feedback : List Example
+    sketch : Option Expr
+    candidates : List Expr
+
+  /// A CEGIS task: a problem and the specification the synthesized function
+  /// must meet on every input in [-bound, bound]^arity.
+  structure Spec where
+    problem : Problem
+    holds : List Int -> Int -> Bool
+    bound : Nat
+    rounds : Nat
+
+  /// A loop planned together with its proof: the state after init n, the
+  /// loop body applied while guard holds, the invariant and the
+  /// postcondition, all over the input n and the state. The plan is checked
+  /// as one obligation on every state in [-bound, bound]^vars.
+  structure Plan where
+    vars : Nat
+    init : Int -> List Int
+    step : Int -> List Int -> List Int
+    guard : Int -> List Int -> Bool
+    invariant : Int -> List Int -> Bool
+    post : Int -> List Int -> Bool
+    bound : Nat

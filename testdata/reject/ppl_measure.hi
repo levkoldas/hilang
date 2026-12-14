@@ -1,0 +1,11 @@
+module example::ppl_measure where
+  @[open] import std::dist
+
+  /// A Bernoulli parameter above 1000 thousandths is not a probability.
+  total fn overconfident : Nat ! {Prob}
+    = let x = sample (Uniform 3) in
+      let y = sample (if x = 2 then Bernoulli 1200 else Bernoulli 500) in
+      y
+
+  fn main : Int
+    = int_of_float (handle enumerate with real overconfident)

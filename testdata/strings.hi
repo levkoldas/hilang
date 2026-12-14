@@ -1,0 +1,21 @@
+module example::strings where
+
+  // UTF-8 strings: lengths count bytes ("é" is two). The result is 0 when
+  // every check holds, otherwise the number of the first failing one.
+  total fn check (n : Int) : Int
+    = let s = "héllo" in
+      let w = string_concat s (string_slice ", wörld" n 8) in
+      if ¬ (string_len s = 6) then 1 else
+      if ¬ (string_byte s 1 = 195) then 2 else
+      if ¬ (string_byte s 2 = 169) then 3 else
+      if ¬ (string_len w = 14) then 4 else
+      if ¬ (string_eq w "héllo, wörld") then 5 else
+      if string_eq w "héllo, wörlD" then 6 else
+      if string_eq s "héll" then 7 else
+      if ¬ (string_eq (string_slice w 0 0) "") then 8 else
+      if ¬ (print_string w = 14) then 9 else
+      if ¬ (print_string "\n" = 1) then 10 else 0
+
+  // n is the first command-line argument (0 when absent).
+  total fn main (n : Int) : Int
+    = check n

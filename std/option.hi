@@ -1,0 +1,35 @@
+/// Optional values.
+module std::option where
+  data Option (a : Type) where
+    None : Option a
+    Some : a -> Option a
+
+  /// Whether a value is present.
+  total fn isSome (o : Option a) : Bool
+    = match o with
+      | None => false
+      | Some x => true
+
+  /// Whether no value is present.
+  total fn isNone (o : Option a) : Bool
+    = match o with
+      | None => true
+      | Some x => false
+
+  /// The value, or d when there is none.
+  total fn withDefault (d : a) (o : Option a) : a
+    = match o with
+      | None => d
+      | Some x => x
+
+  /// Apply f to the value, if any.
+  total fn mapOption (f : a -> b) (o : Option a) : Option b
+    = match o with
+      | None => None
+      | Some x => Some (f x)
+
+  /// Sequence an optional computation.
+  total fn bindOption (o : Option a) (f : a -> Option b) : Option b
+    = match o with
+      | None => None
+      | Some x => f x

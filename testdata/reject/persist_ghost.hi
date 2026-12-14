@@ -1,0 +1,8 @@
+/// A shared cell owned by t1 is mutated by t2, which holds no ghost token
+/// for it: ghost-ownership-check rejects the mutation.
+module example::persist_ghost where
+  @[open] import std::persistent
+
+  total fn cells : Unit ! {Persist}
+    = let a = perform cell("counter", "t1") in
+      perform mutate("counter", "t2")

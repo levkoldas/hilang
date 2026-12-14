@@ -1,0 +1,11 @@
+module example::echo_args where
+  @[open] import std::io
+
+  // Writes the command-line arguments separated by spaces and a newline:
+  // the entry takes them as a List String (the program name excluded).
+  fn echo (first : Bool) (xs : List String) : ()
+    = match xs with
+      | Nil => println ""
+      | Cons s rest => let u = (if first then () else print " ") in let v = print s in echo false rest
+
+  fn main (args : List String) : () = echo true args

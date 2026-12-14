@@ -1,0 +1,15 @@
+module example::qec_decoder where
+  @[open] import std::quantum
+
+  total fn rep : QCode
+    = { stabilizers := Cons (Z (Z (I Done))) (Cons (I (Z (Z Done))) Nil),
+        logicalX := Cons (X (X (X Done))) Nil, logicalZ := Cons (Z (I (I Done))) Nil, distance := 1 }
+
+  // Rejected by decoder-interface-check: the second syndrome element is a
+  // constant, not a measured bit.
+  total fn loop (u : Unit) : Bool ! {Quantum, QEC}
+    = let c = perform QEC.code(rep) in
+      let s0 = perform mz(perform qalloc(())) in
+      let fix = perform QEC.decode(Cons s0 (Cons true Nil)) in
+      let v = perform QEC.correct(fix) in
+      s0

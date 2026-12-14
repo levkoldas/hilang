@@ -1,0 +1,22 @@
+module example::stdlib_demo where
+  // The standard library: List, Option, Ord and Vect from the prelude,
+  // State from std::effects.
+  @[open] import std::effects
+
+  // A vector of three elements: vhead needs no check, its type proves the
+  // vector non-empty.
+  total fn firstOfThree (v : Vect 3 Int) : Int = vhead v
+
+  // Counts the elements greater than t, in the state.
+  total fn countAbove (t : Int) (xs : List Int) : Int ! {State}
+    = match xs with
+      | Nil => get ()
+      | Cons y ys => let c = get () in let u = put (if y > t then c + 1 else c) in countAbove t ys
+
+  total fn main (n : Int) : Int =
+    let xs = Cons n (Cons 3 (Cons 1 (Cons 2 Nil))) in
+    let ys = filter (fn (x : Int) => x > 1) (map (fn (x : Int) => x + 1) xs) in
+    let s = foldl (fn (acc : Int) (x : Int) => acc * 10 + x) 0 (sort ys) in
+    let v = VCons 7 (VCons 8 (VCons 9 VNil)) in
+    let above = handle runState 0 with countAbove 2 ys in
+    s + withDefault 0 (head ys) + firstOfThree v * 10000 + maxOf above 0 * 100000

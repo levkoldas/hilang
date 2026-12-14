@@ -1,0 +1,9 @@
+module example::ownership where
+
+  /// Reads nothing through the view: a View is read-only and dies with its borrow.
+  total fn peek (v : View (Array Int)) : Int = 1
+
+  total fn main (n : Int) : Int
+    = let a = array_new n 0 in
+      let k = borrow a in { peek a } in
+      region r where let u = drop r in k + array_len a

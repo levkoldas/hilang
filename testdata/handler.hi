@@ -1,0 +1,8 @@
+module example::handler where
+  effect Counter { get : Int -> Int }
+
+  handler h : Counter where
+    op get x => 7
+
+  total fn run : Int
+    = handle h with perform get(0)

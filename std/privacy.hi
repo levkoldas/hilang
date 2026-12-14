@@ -1,0 +1,20 @@
+/// Differential privacy (§20.6). A `Release` is a query over a dataset of
+/// Int records, an ordinary HILANG function, with the L1 sensitivity it
+/// declares and the privacy loss ε it spends (in thousandths) through the
+/// Laplace mechanism. A `Budget` composes releases over one dataset
+/// sequentially: their ε add up and must stay within the budget, and each
+/// declared sensitivity must bound the change of its query when any one
+/// record of the data is removed.
+module std::privacy where
+  @[open] import std::list
+
+  structure Release where
+    label : String
+    query : List Int -> Int
+    sensitivity : Nat
+    epsilon : Nat
+
+  structure Budget where
+    records : List Int
+    releases : List Release
+    epsilon : Nat

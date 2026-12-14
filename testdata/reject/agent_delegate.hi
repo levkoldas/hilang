@@ -1,0 +1,16 @@
+module example::agent_delegate where
+  @[open] import std::agent
+
+  total fn box : Toolbox
+    = { tools := Cons { name := "search", caps := Cons "read_web" Nil, policy := Allow, readOnly := true, trustedOutput := false }
+          (Cons { name := "pay", caps := Cons "money" Nil, policy := Allow, readOnly := false, trustedOutput := true } Nil),
+        admit := Cons FromUser (Cons FromModel Nil),
+        approved := Cons "read_web" Nil }
+
+  @[grants(read_web, money)]
+  total fn helper (q : String) : String ! {Agent} = perform call("search", q)
+
+  // The reader may only read the web, but delegates to a helper holding
+  // the money capability.
+  @[grants(read_web)]
+  total fn reader (q : String) : String ! {Agent} = helper q

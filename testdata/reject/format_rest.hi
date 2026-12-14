@@ -1,0 +1,8 @@
+/// The rest of the input is not the last field: format checks reject the
+/// layout.
+module example::format_rest where
+  @[open] import std::grammar
+
+  total fn broken : Format
+    = { formatName := "broken", fields := Cons (Rest "body") (Cons (U8 "crc") Nil) }
+  total fn sample : Example = { layout := broken, bytes := Cons 1 (Cons 2 Nil) }

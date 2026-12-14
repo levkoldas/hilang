@@ -1,0 +1,55 @@
+/// Belief–desire–intention agents (§27.3): `agent<Goal>`.
+///
+/// An agent's beliefs are clauses over named propositions; its desires are
+/// goals, refined into subgoals that must all (AllOf) or may each (AnyOf)
+/// be achieved; its plans achieve a goal under a context, by actions with
+/// effects; shields forbid an action while a literal holds; dialogs are
+/// session types between agents, and messages are what the agent sends.
+/// The compiler decides the belief base consistent and plan contexts
+/// entailed by SAT, checks the goal tree, the shields of the selected
+/// plans and every conversation against its session type.
+module std::bdi where
+  @[open] import std::list
+
+  data Literal where
+    Is : String -> Literal
+    IsNot : String -> Literal
+
+  data Refinement where
+    AllOf : List String -> Refinement
+    AnyOf : List String -> Refinement
+
+  structure Plan where
+    name : String
+    goal : String
+    context : List Literal
+    actions : List String
+    effects : List Literal
+
+  /// The action is forbidden while the literal holds.
+  structure Shield where
+    action : String
+    while : Literal
+
+  /// The conversation from one agent to another: at each step, the labels
+  /// it may send.
+  structure Dialog where
+    sender : String
+    receiver : String
+    steps : List (List String)
+
+  structure Message where
+    sender : String
+    receiver : String
+    label : String
+
+  effect BDI {
+    // A clause of the belief base: one of the literals holds.
+    believe : List Literal -> Unit;
+    desire : String -> Unit;
+    refine : String -> Refinement -> Unit;
+    plan : Plan -> Unit;
+    shield : Shield -> Unit;
+    dialog : Dialog -> Unit;
+    send : Message -> Unit
+  }

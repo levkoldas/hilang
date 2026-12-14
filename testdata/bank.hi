@@ -1,0 +1,20 @@
+module example::bank where
+  @[open] import std::transaction
+
+  // transaction<Serializable, L> (§47.1): the keys of the store and the
+  // conflict policy of each.
+  data Key where
+    Acct : Key
+    Fees : Key
+
+  data Conflict where
+    Merge : Conflict
+    Retry : Conflict
+
+  effect Txn { begin : Int -> Int; read : Int -> Key -> Int -> Int; write : Int -> Key -> Int -> Int; incr : Int -> Key -> Int -> Int; commit : Int -> Int; isolation : Serializable -> Int; policy : Key -> Conflict -> Int }
+
+  // Two transfers: the first deposits 10 and pays a fee, the second
+  // reads the deposit and pays a fee. Fees only grow by increments, so
+  // concurrent fee updates merge.
+  total fn transfer : Int
+    = let a = perform isolation(SerializableLevel) in let b = perform policy(Fees, Merge) in let c = perform begin(1) in let d = perform read(1, Acct, 0) in let e = perform write(1, Acct, 10) in let f = perform incr(1, Fees, 1) in let g = perform commit(1) in let h = perform begin(2) in let i = perform read(2, Acct, 10) in let j = perform incr(2, Fees, 1) in perform commit(2)

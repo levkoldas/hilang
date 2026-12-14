@@ -1,0 +1,13 @@
+module example::sl_pop where
+  @[open] import std::heap
+
+  /// The precondition forgets that the list is non-empty: x may be nil.
+  total fn popSpec : Spec = Spec.mk (Lseg (Var "x") Null) (Lseg (Var "result") Null)
+
+  @[sl(popSpec)]
+  fn pop (x : Int) : Int ! {Heap}
+    = let y = perform Heap.load(x) in
+      let u = perform Heap.free(x) in
+      y
+
+  fn main : Int = 0

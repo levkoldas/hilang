@@ -1,0 +1,6 @@
+module reject::numa_unbounded where
+  /// The region's array has a length known only at run time: numa-place
+  /// cannot know the bytes it would place.
+  @[numa(1)]
+  total fn scratch (n : Nat) : Int
+    = region r where let a = array_new n 0 in let v = array_len a in let u = drop r in v

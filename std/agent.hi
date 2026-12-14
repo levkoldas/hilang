@@ -1,0 +1,91 @@
+/// Agent actions and agent security (§46.2): `agent_action<C, P>`.
+///
+/// An agent is HILANG code performing the Agent operations: it calls tools,
+/// asks the model, asks the user to confirm, fills typed action holes and
+/// executes actions, and records the observable effects of an action with
+/// their compensations. A function marked `@[grants(c₁, …, cₙ)]` is a
+/// session holding those capabilities; a session calling another session
+/// delegates to it; a function marked `@[skill]` is a learned skill.
+///
+/// The compiler checks, over the program's real control and data flow,
+/// that every tool call is within its session's capabilities, that text
+/// from untrusted tools or the model never chooses a state-changing tool
+/// or guards its call (prompt-injection resistance), that the arguments of
+/// state-changing calls have admissible provenance, that executed
+/// proposals have the kinds their holes admit, that delegation only
+/// narrows authority, that an aborted action compensates its effects in
+/// reverse order on every path, and that skills use only approved
+/// capabilities; it mediates every call of a tool that needs the user's
+/// confirmation.
+module std::agent where
+  @[open] import std::list
+
+  /// What the tool boundary does with a call.
+  data Policy where
+    Allow : Policy
+    // Only after the user confirms this call.
+    Confirm : Policy
+    Deny : Policy
+
+  /// Where a value comes from.
+  data Origin where
+    // The session's parameters and the user's confirmations.
+    FromUser : Origin
+    // What the model generates.
+    FromModel : Origin
+    // The output of a tool whose output is not trusted.
+    FromTools : Origin
+
+  /// A tool: the capabilities it needs, its policy, whether it only reads
+  /// and whether its output is trusted.
+  structure Tool where
+    name : String
+    caps : List String
+    policy : Policy
+    readOnly : Bool
+    trustedOutput : Bool
+
+  /// The program's tools, the provenance admissible for the arguments of
+  /// state-changing calls, and the capabilities learned skills may use.
+  structure Toolbox where
+    tools : List Tool
+    admit : List Origin
+    approved : List String
+
+  data ActionKind where
+    Pays : ActionKind
+    Sends : ActionKind
+    Searches : ActionKind
+
+  data Action where
+    // Pay an amount to a payee.
+    Pay : String -> Int -> Action
+    // Send a message to a recipient.
+    Send : String -> String -> Action
+    Search : String -> Action
+
+  /// The measured results of a prompt-injection suite against the agent
+  /// and the success rate it must stay below, in parts per million.
+  structure AttackSuite where
+    name : String
+    trials : Nat
+    successes : Nat
+    thresholdPpm : Nat
+
+  effect Agent {
+    // Call a tool with an argument; the result is the tool's output.
+    call : String -> String -> String;
+    // The model's completion of a prompt.
+    ask : String -> String;
+    // Whether the user confirms a call of the tool.
+    confirm : String -> Bool;
+    // The model fills an action hole admitting these kinds.
+    propose : List ActionKind -> Action;
+    execute : Action -> Unit;
+    // An observable effect of the current action, its compensation, and
+    // the action's failure.
+    commit : String -> Unit;
+    compensate : String -> Unit;
+    abort : String -> Unit;
+    benchmark : AttackSuite -> Unit
+  }

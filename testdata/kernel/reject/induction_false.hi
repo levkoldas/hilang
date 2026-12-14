@@ -1,0 +1,2 @@
+module kernel::induction_false where
+  theorem bogus (x : Int) : x + 1 = x := by { induction x }

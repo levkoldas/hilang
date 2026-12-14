@@ -1,0 +1,26 @@
+/// Linking and scheduling (§23.5): a small program whose object hic links
+/// in parallel and revalidates after layout, whose blocks the
+/// combinatorial scheduler solves exactly against the backend's list
+/// scheduler, and a learned scheduling policy to validate.
+module example::linked where
+  @[open] import std::codegen
+  @[open] import std::io
+
+  /// A polynomial with independent products: the schedulers interleave
+  /// the multiplies.
+  @[schedule]
+  total fn poly (a : Int) (b : Int) (c : Int) (d : Int) : Int
+    = (a *% b) +% (c *% d) +% (a *% d) +% (b *% c)
+
+  /// Called, not inlined into its callers at every site: the linker
+  /// resolves the call.
+  total fn spread (x : Int) (n : Nat) : Int
+    decreases n
+    = if n = 0 then x else spread (x *% 3 +% 1) (n - 1)
+
+  total fn policy : SchedPolicy = { critical := 4, latency := 1, fanout := 1 }
+
+  /// The banner is a constant the code addresses through a relocation.
+  @[verify_link]
+  fn main (n : Int) : Int ! {Io}
+    = let u = println "linked" in poly n (n +% 1) (n +% 2) (n +% 3) +% spread n 5

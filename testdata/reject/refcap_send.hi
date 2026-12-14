@@ -1,0 +1,7 @@
+module reject::refcap_send where
+  @[open] import std::refcap
+
+  @[actor]
+  effect Worker { job : Ref Int -> Int }
+
+  fn send (n : Int) : Int = perform job(Ref.mk n)

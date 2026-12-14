@@ -1,0 +1,199 @@
+/// Sparse tensors: `SparseTensor Index Format T` stores only the elements
+/// that differ from a fill value, under a storage format tag (`Coo`
+/// coordinate lists, `Csr` compressed rows, `Csc` compressed columns);
+/// every other index reads as the fill value. Indices are compared with
+/// their `Eq` instance. The format never changes what an operation
+/// computes: a matrix (`Coord` indices, Int elements) in the Csr format is
+/// compiled to compressed-row loops by the sparse-lower pass, which builds
+/// the `CsrMatrix` of a tensor once where it is bound and runs `spmv` and
+/// `sget` on it.
+module std::sparse where
+  @[open] import std::list
+  @[open] import std::eq
+
+  /// Storage formats.
+  data Coo where
+    CooFormat : Coo
+  data Csr where
+    CsrFormat : Csr
+  data Csc where
+    CscFormat : Csc
+
+  /// One stored element: its index and value.
+  data Entry (Index : Type) (T : Type) where
+    MkEntry : Index -> T -> Entry Index T
+
+  data SparseTensor (Index : Type) (Format : Type) (T : Type) where
+    Sparse : T -> List (Entry Index T) -> SparseTensor Index Format T
+
+  /// The tensor whose every element is the fill value z.
+  total fn filled (z : a) : SparseTensor idx fmt a = Sparse z Nil
+
+  /// The value stored at i among the entries, or z.
+  total fn entryAt [e : Eq idx] (z : a) (i : idx) (es : List (Entry idx a)) : a
+    = match es with
+      | Nil => z
+      | Cons (MkEntry j v) rest => if eq i j then v else entryAt z i rest
+
+  /// The entries without those at i.
+  total fn dropIndex [e : Eq idx] (i : idx) (es : List (Entry idx a)) : List (Entry idx a)
+    = match es with
+      | Nil => Nil
+      | Cons (MkEntry j v) rest => if eq i j then dropIndex i rest else Cons (MkEntry j v) (dropIndex i rest)
+
+  /// The element at index i.
+  total fn sget [e : Eq idx] (i : idx) (t : SparseTensor idx fmt a) : a
+    = match t with
+      | Sparse z es => entryAt z i es
+
+  /// The tensor with the element at i set to v (one stored entry per index).
+  total fn sset [e : Eq idx] (i : idx) (v : a) (t : SparseTensor idx fmt a) : SparseTensor idx fmt a
+    = match t with
+      | Sparse z es => Sparse z (Cons (MkEntry i v) (dropIndex i es))
+
+  /// The number of stored entries.
+  total fn nnz (t : SparseTensor idx fmt a) : Nat
+    = match t with
+      | Sparse z es => length es
+
+  /// The same tensor under another storage format.
+  total fn reformat (t : SparseTensor idx fmt a) : SparseTensor idx fmt2 a
+    = match t with
+      | Sparse z es => Sparse z es
+
+  /// A matrix coordinate.
+  structure Coord where
+    row : Int
+    col : Int
+
+  instance eqCoord : Eq Coord where
+    eq p q = if p.row = q.row then p.col = q.col else false
+
+  /// Row r of the matrix times x from column c on: the sum of
+  /// A(r, c')·x(c') for c ≤ c' < array_len x, every element stored or
+  /// fill, in wrapping arithmetic.
+  total fn rowTimes (t : SparseTensor Coord fmt Int) (x : Array Int) (r : Int) (c : Nat) (acc : Int) : Int
+    decreases array_len x - c
+    = if c ≥ array_len x then acc
+      else rowTimes t x r (c + 1) (acc +% sget (Coord.mk r c) t *% array_get x c)
+
+  total fn spmvFrom (rows : Nat) (t : SparseTensor Coord fmt Int) (x : Array Int) (1 y : Array Int) (r : Nat) : Array Int
+    decreases rows - r
+    = if r ≥ rows then y
+      else spmvFrom rows t x (array_set y r (rowTimes t x r 0 0)) (r + 1)
+
+  /// The product y = A·x of the rows × (array_len x) matrix A: y(r) is the
+  /// sum of A(r, c)·x(c) over every column, in wrapping arithmetic.
+  total fn spmv (rows : Nat) (t : SparseTensor Coord fmt Int) (x : Array Int) : Array Int
+    = spmvFrom rows t x (array_new rows 0) 0
+
+  /// Compressed rows of a matrix: `rows` is one more than its largest row;
+  /// row r stores the elements k with ptr(r) ≤ k < ptr(r + 1), element k's
+  /// column at cells(rows + 2k) and its value at cells(rows + 2k + 1)
+  /// (cells(0 … rows − 1) were the placement cursors). Every other element
+  /// with a row and column ≥ 0 is fill.
+  structure CsrMatrix where
+    fill : Int
+    rows : Int
+    ptr : Array Int
+    cells : Array Int
+
+  /// Whether coordinate c is stored among es.
+  total fn storedIn (c : Coord) (es : List (Entry Coord Int)) : Bool
+    = match es with
+      | Nil => false
+      | Cons (MkEntry d v) rest => if eq c d then true else storedIn c rest
+
+  /// The first entry of each coordinate with a row and column ≥ 0, in
+  /// order (onto the reversed seen).
+  total fn firstEntries (es : List (Entry Coord Int)) (seen : List (Entry Coord Int)) : List (Entry Coord Int)
+    = match es with
+      | Nil => reverse seen
+      | Cons (MkEntry d v) rest =>
+          if d.row < 0 then firstEntries rest seen
+          else if d.col < 0 then firstEntries rest seen
+          else if storedIn d seen then firstEntries rest seen
+          else firstEntries rest (Cons (MkEntry d v) seen)
+
+  /// One more than the largest row of the entries (at least m).
+  total fn rowBound (es : List (Entry Coord Int)) (m : Int) : {v : Int | v ≥ m}
+    = match es with
+      | Nil => m
+      | Cons (MkEntry d v) rest => rowBound rest (if d.row + 1 > m then d.row + 1 else m)
+
+  total fn countRows (es : List (Entry Coord Int)) (1 cnt : Array Int) : Array Int
+    = match es with
+      | Nil => cnt
+      | Cons (MkEntry d v) rest => countRows rest (array_set cnt (d.row + 1) (array_get cnt (d.row + 1) + 1))
+
+  total fn prefixFrom (1 p : Array Int) (n : Nat) (i : Nat) : Array Int
+    decreases n - i
+    = if i ≥ n then p
+      else prefixFrom (array_set p i (array_get p i + array_get p (i - 1))) n (i + 1)
+
+  total fn copyRows (src : Array Int) (n : Nat) (1 dst : Array Int) (i : Nat) : Array Int
+    decreases n - i
+    = if i ≥ n then dst
+      else copyRows src n (array_set dst i (array_get src i)) (i + 1)
+
+  total fn placeAll (rows : Int) (es : List (Entry Coord Int)) (1 b : Array Int) : Array Int
+    = match es with
+      | Nil => b
+      | Cons (MkEntry d v) rest =>
+          let k = array_get b d.row in
+          placeAll rows rest (array_set (array_set (array_set b (rows + 2 * k) d.col) (rows + 2 * k + 1) v) d.row (k + 1))
+
+  /// The compressed rows of a matrix (its first entry for each coordinate).
+  total fn toCsr (t : SparseTensor Coord fmt Int) : CsrMatrix
+    = match t with
+      | Sparse z es =>
+          let kept = firstEntries es Nil in
+          let rows = rowBound kept 0 in
+          let ptr = prefixFrom (countRows kept (array_new (rows + 1) 0)) (rows + 1) 1 in
+          let cells = placeAll rows kept (copyRows ptr rows (array_new (rows + 2 * length kept) 0) 0) in
+          CsrMatrix.mk z rows ptr cells
+
+  total fn sumWrap (x : Array Int) (i : Nat) (acc : Int) : Int
+    decreases array_len x - i
+    = if i ≥ array_len x then acc else sumWrap x (i + 1) (acc +% array_get x i)
+
+  /// The sum of (A(r, c) − fill)·x(c) over the stored elements k … end − 1
+  /// of a row.
+  total fn csrRow (m : CsrMatrix) (x : Array Int) (k : Int) (end : Int) (acc : Int) : Int
+    decreases end - k
+    = if k ≥ end then acc
+      else
+        let c = array_get m.cells (m.rows + 2 * k) in
+        if c < array_len x then csrRow m x (k + 1) end (acc +% (array_get m.cells (m.rows + 2 * k + 1) -% m.fill) *% array_get x c)
+        else csrRow m x (k + 1) end acc
+
+  total fn csrSpmvFrom (rows : Nat) (m : CsrMatrix) (x : Array Int) (base : Int) (1 y : Array Int) (r : Nat) : Array Int
+    decreases rows - r
+    = if r ≥ rows then y
+      else if r < m.rows then csrSpmvFrom rows m x base (array_set y r (csrRow m x (array_get m.ptr r) (array_get m.ptr (r + 1)) base)) (r + 1)
+      else csrSpmvFrom rows m x base (array_set y r base) (r + 1)
+
+  /// spmv on the compressed rows of the same matrix.
+  total fn csrSpmv (rows : Nat) (m : CsrMatrix) (x : Array Int) : Array Int
+    = csrSpmvFrom rows m x (m.fill *% sumWrap x 0 0) (array_new rows 0) 0
+
+  total fn csrFind (m : CsrMatrix) (c : Int) (k : Int) (end : Int) : Int
+    decreases end - k
+    = if k ≥ end then m.fill
+      else if array_get m.cells (m.rows + 2 * k) = c then array_get m.cells (m.rows + 2 * k + 1)
+      else csrFind m c (k + 1) end
+
+  /// sget on the compressed rows m of t: a coordinate with a negative row
+  /// or column, which m does not store, is read from t itself.
+  total fn csrGet (m : CsrMatrix) (t : SparseTensor Coord fmt Int) (c : Coord) : Int
+    = if c.row < 0 then sget c t
+      else if c.col < 0 then sget c t
+      else if c.row ≥ m.rows then m.fill
+      else csrFind m c.col (array_get m.ptr c.row) (array_get m.ptr (c.row + 1))
+
+  // Laws (at Int indices and values).
+  theorem drop_drop (i : Int) (es : List (Entry Int Int)) : dropIndex eqInt i (dropIndex eqInt i es) = dropIndex eqInt i es := by { induction es }
+  theorem get_set (i : Int) (v : Int) (t : SparseTensor Int Coo Int) : sget eqInt i (sset eqInt i v t) = v := by { induction t }
+  theorem set_set (i : Int) (v : Int) (w : Int) (t : SparseTensor Int Coo Int) : sset eqInt i v (sset eqInt i w t) = sset eqInt i v t := by { induction t; simp drop_drop }
+  theorem get_filled (i : Int) (z : Int) : sget eqInt i (filled z) = z := by { simp }
+  theorem get_reformat (i : Int) (t : SparseTensor Int Coo Int) : sget eqInt i (reformat t) = sget eqInt i t := by { induction t }

@@ -1,0 +1,23 @@
+module bench::array_reduce where
+
+  total fn fill (1 a : Array Int) (i : Int) (n : Int) : Array Int
+    ensures len(result) = len(a)
+    = if n ≤ i then a else fill (array_set a i ((i *% 3) +% 7)) (i + 1) n
+
+  total fn sum (a : Array Int) (i : Int) (n : Int) : Int
+    requires 0 ≤ i ∧ n ≤ len(a)
+    = if n ≤ i then 0 else array_get a i +% sum a (i + 1) n
+
+  total fn mix (a : Array Int) (i : Int) (n : Int) : Int
+    requires 0 ≤ i ∧ n ≤ len(a)
+    = if n ≤ i then 0 else (array_get a i << 3) ^ mix a (i + 1) n
+
+  partial fn repeats (a : Array Int) (n : Int) (r : Int) (acc : Int) : Int
+    requires 0 ≤ n ∧ n ≤ len(a)
+    = if r ≤ 0 then acc
+      else repeats a n (r - 1) ((acc +% sum a 0 n) ^ mix a 0 n)
+
+  partial fn main (k : Int) : Int
+    = let n = 8193 +% (if k < 0 then 0 else k) in
+      let a = fill (array_new n 0) 0 n in
+      repeats a n 1500 0 & 255

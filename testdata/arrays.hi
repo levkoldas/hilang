@@ -1,0 +1,9 @@
+module example::arrays where
+  total fn fill (a : Array Int) (i : Int) (n : Int) : Array Int
+    = if n ≤ i then a else fill (array_set a i (i * i)) (i + 1) n
+
+  total fn sum (a : Array Int) (i : Int) (n : Int) : Int
+    = if n ≤ i then 0 else array_get a i + sum a (i + 1) n
+
+  total fn main : Int
+    = let a = fill (array_new 5 0) 0 5 in sum a 0 5

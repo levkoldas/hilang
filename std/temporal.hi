@@ -1,0 +1,31 @@
+/// Temporal properties of event streams (§19.7): `temporal<LTL>`.
+///
+/// A program states linear temporal properties over the events of one of
+/// its own data types (the alphabet: the type's constructors without
+/// arguments) and the runs it observes. The compiler decides whether each
+/// property is monitorable, synthesizes its monitor and its safety shield
+/// as HILANG functions over the event type, and runs the monitors on the
+/// observed runs.
+module std::temporal where
+  @[open] import std::list
+
+  /// Linear temporal logic over events of type e, interpreted on finite
+  /// runs with three-valued verdicts.
+  data Formula (e : Type) where
+    Atom : e -> Formula e
+    Top : Formula e
+    Bottom : Formula e
+    Not : Formula e -> Formula e
+    And : Formula e -> Formula e -> Formula e
+    Or : Formula e -> Formula e -> Formula e
+    Next : Formula e -> Formula e
+    Always : Formula e -> Formula e
+    Eventually : Formula e -> Formula e
+    Until : Formula e -> Formula e -> Formula e
+
+  /// `property name f` states the property f; `observed run` records a
+  /// run of events the monitors are checked on.
+  effect Temporal (e : Type) {
+    property : String -> Formula e -> Unit;
+    observed : List e -> Unit
+  }

@@ -1,0 +1,19 @@
+module example::quant_tolerance where
+  @[open] import std::list
+  @[open] import std::nn
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// Two inputs, a hidden ReLU layer of two, two classes.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 (0 - 1000)) (two (0 - 1000) 1000)) (two 0 0)))
+          (Cons Relu
+          (Cons (Affine (Dense.mk (rows2 (two 2000 0) (two 0 1000)) (two 0 0))) Nil)))
+
+  /// 32 bits hold the eight weights only at 4 bits, whose error is far
+  /// above 0.
+  total fn goal : Quantization
+    = Quantization.mk classifier (two 0 0) (two 1000 1000) (Cons (two 1000 0) Nil) 32 0 32 50
+
+  fn main : Nat = classify classifier (two 1000 0)

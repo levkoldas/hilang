@@ -1,0 +1,8 @@
+module example::bdi_shield where
+  @[open] import std::bdi
+
+  // The selected plan moves while the door is open.
+  total fn courier : Unit ! {BDI}
+    = let a = perform believe(Cons (Is "door_open") Nil) in
+      let b = perform plan({ name := "walk", goal := "at_door", context := Nil, actions := Cons "move" Nil, effects := Cons (Is "at_door") Nil }) in
+      perform shield({ action := "move", while := Is "door_open" })

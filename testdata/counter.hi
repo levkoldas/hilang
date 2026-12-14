@@ -1,0 +1,10 @@
+module example::counter where
+  effect Counter { get : Nat -> Nat; inc : Nat -> Nat }
+
+  // A counter kept in the handler's parameter.
+  handler counting (c : Nat) : Counter where
+    op get u => resume k c
+    op inc u => resume k (c + 1) with c + 1
+
+  total fn count : Int
+    = handle counting 0 with let a = perform get(0) in let b = perform inc(0) in b + 5

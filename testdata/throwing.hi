@@ -1,0 +1,8 @@
+module example::throwing where
+  effect Exn { throw : Int -> Int }
+
+  handler abort : Exn where
+    op throw x => x
+
+  total fn boom : Int
+    = handle abort with perform throw(9) + 1

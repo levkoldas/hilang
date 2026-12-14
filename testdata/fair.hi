@@ -1,0 +1,29 @@
+module example::fair where
+  @[open] import std::list
+  @[open] import std::dist
+  @[open] import std::fair
+
+  total fn w3 (a : Int) (b : Int) (c : Int) : List Int = Cons a (Cons b (Cons c Nil))
+
+  /// The classifier: approve a score of at least 2.
+  total fn approve (score : Nat) : Nat = if score ≥ 2 then 1 else 0
+
+  /// Applicants: the group, a skill the group influences, the outcome.
+  @[parity(100)]
+  @[opportunity(60)]
+  @[admissible(skill)]
+  total fn applicants : Decision ! {Prob}
+    = let g = sample (Bernoulli 400) in
+      let skill = sample (if g = 1 then Categorical (w3 3 3 4) else Categorical (w3 2 4 4)) in
+      let outcome = sample (if skill ≥ 1 then Bernoulli 800 else Bernoulli 300) in
+      let score = skill + outcome in
+      Decision.mk g outcome (approve score)
+
+  total fn audit : Audit
+    = Audit.mk (append (replicate 10 (Decision.mk 0 1 1)) (append (replicate 10 (Decision.mk 0 0 0))
+        (append (replicate 12 (Decision.mk 1 1 1)) (replicate 8 (Decision.mk 1 0 0))))) 900 50000
+
+  total fn pipeline : Pipeline
+    = Pipeline.mk (Cons (Stage.mk "clean" 30) (Cons (Stage.mk "model" 50) Nil)) 100
+
+  fn main : Int = 0

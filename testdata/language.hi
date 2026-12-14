@@ -1,0 +1,65 @@
+module example::language where
+  @[open] import std::refcap
+
+  /// Borrows: the view reads the array; the owner is used again after.
+  total fn peek (v : View (Array Int)) : Int = 0
+
+  fn borrowed (n : Nat) : Int =
+    let a = array_new n 7 in
+    let k = borrow a in { peek a } in
+    k + array_len a
+
+  /// Reference capabilities: an isolated buffer is sent once to an actor;
+  /// an immutable configuration is shared.
+  @[actor]
+  effect Worker { job : Iso Int -> Int; stats : Val Int -> Int }
+
+  fn actors (n : Int) : Int =
+    let buf = Iso.mk n in
+    perform job(buf) + perform stats(freeze (Iso.mk 2))
+
+  /// Compile-time evaluation.
+  @[comptime]
+  total fn tableSize (k : Int) : Int = k * k
+
+  total fn staged : Int = tableSize 12
+
+  /// Multimethod dispatch: one instance per head.
+  class Shape (a : Type) where
+    area : a -> Int
+
+  structure Circle where
+    r : Int
+
+  structure Square where
+    side : Int
+
+  instance : Shape Circle where
+    area c = c.r * c.r * 3
+
+  instance : Shape Square where
+    area s = s.side * s.side
+
+  total fn shapes : Int = area (Circle.mk 2) + area (Square.mk 3)
+
+  /// A platform boundary: the browser offers a console only.
+  effect Console { log : String -> Int }
+
+  @[platform(Console)]
+  fn sandboxed : Int = perform log("hello")
+
+  /// An opaque positive number: clients use the interface only.
+  @[opaque(mkPos, getPos, addPos)]
+  structure Pos where
+    val : {v : Int | v > 0}
+
+  total fn mkPos (x : {v : Int | v > 0}) : Pos = Pos.mk x
+  total fn getPos (p : Pos) : Int = p.val
+  total fn addPos (p : Pos) (q : Pos) : Pos = Pos.mk (p.val + q.val)
+  total fn client : Int = getPos (addPos (mkPos 1) (mkPos 2))
+
+  /// A component interface.
+  @[export]
+  total fn scale (x : Int) (k : Int) : Int = x * k
+
+  fn main : Int = borrowed 4 + staged + shapes + client + scale 2 3

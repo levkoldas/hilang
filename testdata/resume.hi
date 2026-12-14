@@ -1,0 +1,8 @@
+module example::resume where
+  effect Counter { get : Int -> Int }
+
+  handler incH : Counter where
+    op get x => resume k (x + 1)
+
+  total fn run : Int
+    = handle incH with perform get(5) + 10

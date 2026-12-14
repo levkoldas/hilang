@@ -1,0 +1,15 @@
+module example::snn where
+  @[open] import std::snn
+
+  /// The potential loses an eighth of itself per step.
+  total fn leak (v : Int) : Int = v - v / 8
+
+  /// Neuron 0 receives 2 + 2 at step 0 and fires; neuron 1 receives 3 at
+  /// step 1 and fires, then 1 more from neuron 0 at step 1 via the synapse.
+  total fn network : SNN
+    = { neurons := Cons { threshold := 2, dynamics := leak } (Cons { threshold := 2, dynamics := leak } Nil),
+        synapses := Cons { pre := 0, post := 1, weight := 1, delay := 1 } Nil,
+        inputs := Cons { neuron := 0, current := 2, step := 0 } (Cons { neuron := 0, current := 2, step := 0 } (Cons { neuron := 1, current := 3, step := 1 } Nil)) }
+
+  total fn run (u : Unit) : Unit ! {Neural}
+    = perform spiking(network)

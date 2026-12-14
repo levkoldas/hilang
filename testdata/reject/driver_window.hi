@@ -1,0 +1,20 @@
+/// Rejected by driver-verify: the STATUS register lies outside the
+/// driver's MMIO window, so its footprint would reach another device.
+module example::driver_window where
+  @[open] import std::list
+  @[open] import std::driver
+
+  total fn uart : Device
+    = { name := "uart",
+        registers := Cons { name := "CTRL", address := 0x1000 } (Cons { name := "STATUS", address := 0x2000 } Nil),
+        base := 0x1000, size := 64,
+        transitions := Cons { source := "idle", step := WriteReg "CTRL" (Exactly 1), next := "enabled" }
+            (Cons { source := "enabled", step := ReadReg "STATUS" AnyValue, next := "idle" } Nil),
+        start := "idle", goal := "idle" }
+
+  total fn send : Unit ! {Driver}
+    = let a = perform device(uart) in
+      let b = perform access(Write 0x1000 1) in
+      perform access(Read 0x2000 0)
+
+  fn main : Int = 0

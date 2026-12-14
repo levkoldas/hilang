@@ -1,0 +1,32 @@
+module example::causal where
+  @[open] import std::option
+  @[open] import std::dist
+
+  /// Smoking and cancer, confounded by a gene.
+  total fn smoking (doSmoke : Option Int) : Nat ! {Prob}
+    = let ug = sample (Bernoulli 300) in
+      let us = sample (Bernoulli 700) in
+      let uv = sample (Bernoulli 200) in
+      let uc = sample (Bernoulli 200) in
+      let gene = ug in
+      let smoke = mechanism doSmoke (if gene = 1 then us else uv) in
+      let cancer = if (gene = 1 && smoke = 1) || uc = 1 then 1 else 0 in
+      cancer
+
+  /// Smoking and cancer, confounded by a gene.
+  @[counterfactual(0, 1, 290, 300)]
+  total fn smokingSeen (doSmoke : Option Int) : Nat ! {Prob}
+    = let ug = sample (Bernoulli 300) in
+      let us = sample (Bernoulli 700) in
+      let uv = sample (Bernoulli 200) in
+      let uc = sample (Bernoulli 200) in
+      let gene = ug in
+      let smoke = mechanism doSmoke (if gene = 1 then us else uv) in
+      let cancer = if (gene = 1 && smoke = 1) || uc = 1 then 1 else 0 in
+      let u = condition (smoke = 1 && cancer = 1) in
+      cancer
+
+  fn main : Int
+    = let treated = handle enumerate with indicator 1 (smoking (Some 1)) in
+      let untreated = handle enumerate with indicator 1 (smoking (Some 0)) in
+      int_of_float ((treated - untreated) * 1000.0)

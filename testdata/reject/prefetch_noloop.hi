@@ -1,0 +1,4 @@
+module reject::prefetch_noloop where
+  /// A prefetch needs a loop: this function never calls itself.
+  @[prefetch]
+  total fn first (a : Array Int) : Int = array_get a 0

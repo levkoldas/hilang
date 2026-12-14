@@ -1,0 +1,9 @@
+module reject::dispatch_overlap where
+  class Size (a : Type) where
+    size : a -> Int
+
+  instance sizeA : Size Int where
+    size x = 1
+
+  instance sizeB : Size Int where
+    size x = 2

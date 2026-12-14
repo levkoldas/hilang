@@ -1,0 +1,8 @@
+module reject::dataflow_linear where
+  @[open] import std::dataflow
+
+  total fn twice : Dataflow
+    = { operators := Cons { name := "input", inputs := Nil, feedback := false } Nil,
+        steps := Cons (Update "edges" "a" 1 0) (Cons (Take "edges" "a" 0) (Cons (Take "edges" "a" 0) Nil)) }
+
+  fn execute : Unit = perform run(twice)

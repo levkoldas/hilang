@@ -1,0 +1,31 @@
+/// Hardware targets of the HLS and CGRA passes. A function marked
+/// `@[hls(latency, area, units)]` is synthesized onto `units` (a global
+/// `Units` value); `@[cgra(target)]` maps a loop kernel onto `target` (a
+/// global `CgraTarget` value). Both are read at compile time and cost
+/// nothing at run time.
+module std::hw where
+  /// A functional-unit class: `count` instances, each busy `latency`
+  /// cycles per operation (units are not pipelined).
+  structure Unit where
+    count : Nat
+    latency : Nat
+
+  /// The functional units of a datapath per operation class: adders (+),
+  /// subtractors (−), multipliers (×) and logic units (&, |, ^). Without
+  /// `units` a design has one of each, the multiplier taking two cycles.
+  structure Units where
+    add : Unit
+    sub : Unit
+    mul : Unit
+    logic : Unit
+
+  /// A coarse-grained reconfigurable array: a rows × cols mesh of
+  /// processing elements, each holding `regs` values in its register file;
+  /// the PEs of the first `memCols` columns reach memory. Without a target
+  /// a kernel maps onto a 4 × 4 array with 2 registers per PE and memory on
+  /// the first column.
+  structure CgraTarget where
+    rows : Nat
+    cols : Nat
+    regs : Nat
+    memCols : Nat

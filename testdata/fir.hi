@@ -1,0 +1,28 @@
+module example::fir where
+  @[open] import std::hw
+
+  // One two-cycle multiplier and one adder.
+  total fn firUnits : Units = Units.mk (Unit.mk 1 1) (Unit.mk 1 1) (Unit.mk 1 2) (Unit.mk 1 1)
+
+  // A three-tap FIR filter, synthesized within 8 cycles on at most 4
+  // functional units. The coefficients are secret and so is the output.
+  @[hls(8, 4, firUnits)]
+  @[secret(c0, c1, c2, result)]
+  total fn fir (x0 : Int) (x1 : Int) (x2 : Int) (c0 : Int) (c1 : Int) (c2 : Int) : Int
+    = x0 * c0 + x1 * c1 + x2 * c2
+
+  // The filter's controller: idle until start, running until done.
+  data Phase where
+    Idle : Phase
+    Run : Phase
+
+  @[fsm]
+  total fn control (p : Phase) (start : Bool) (done : Bool) : Phase
+    = match p with
+      | Idle => if start then Run else Idle
+      | Run => if done then Idle else Run
+
+  total fn main (k : Int) : Int
+    = match control Idle (k > 2) false with
+      | Run => fir k 2 3 4 5 6
+      | Idle => 0

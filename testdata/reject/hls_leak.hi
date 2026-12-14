@@ -1,0 +1,5 @@
+module example::hls_leak where
+  // The key flows into the public result.
+  @[hls]
+  @[secret(key)]
+  total fn mask (key : Int) (x : Int) : Int = x * 3 + key

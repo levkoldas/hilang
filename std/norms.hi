@@ -1,0 +1,63 @@
+/// Normative institutions (§29.3): `norm<Institution>`.
+///
+/// An institution assigns agents to roles, roles to missions, and binds
+/// each role by norms: an action is permitted, forbidden, or obliged by a
+/// deadline. Roles are ordered by precedence, and an unfulfilled
+/// obligation may carry a sanction. The compiler proves the norms
+/// consistent, every mission staffed, every conflict between an agent's
+/// roles resolved by precedence and every obligation of the acts the
+/// program records fulfilled or sanctioned, and lowers the sanctions to
+/// HILANG code.
+module std::norms where
+  @[open] import std::list
+
+  /// What a norm says about an action.
+  data Modality where
+    May : Modality
+    MustNot : Modality
+    // Obliged by the deadline.
+    Must : Nat -> Modality
+
+  structure Norm where
+    role : String
+    action : String
+    modality : Modality
+
+  /// An agent plays a role.
+  structure Assignment where
+    agent : String
+    role : String
+
+  structure Mission where
+    name : String
+    role : String
+
+  /// The norms of role over take precedence over those of role under.
+  structure Precedence where
+    over : String
+    under : String
+
+  /// The penalty for a role's unfulfilled obligation to an action.
+  structure Sanction where
+    role : String
+    action : String
+    penalty : String
+
+  structure Institution where
+    roles : List String
+    agents : List Assignment
+    missions : List Mission
+    norms : List Norm
+    precedence : List Precedence
+    sanctions : List Sanction
+
+  /// An agent did an action at a time (at).
+  structure Act where
+    agent : String
+    action : String
+    at : Nat
+
+  effect Institutional {
+    establish : Institution -> Unit;
+    does : Act -> Unit
+  }

@@ -1,0 +1,54 @@
+/// A data centre (§33.4): a pager with its claimed competitive ratio, an
+/// erasure-coded blob store with its stripe protocol and repair plans, an
+/// archive whose code the compiler selects, and the provenance of a query
+/// over employees and departments.
+module example::datacenter where
+  @[open] import std::online
+  @[open] import std::storage
+  @[open] import std::provenance
+
+  total fn pager : Unit ! {Online}
+    = let s0 = perform pager({ policy := Lru, cacheSize := 3, lookahead := 0, ratioPermille := 3000, additive := 3 }) in
+      let s1 = perform requests((Cons 1 (Cons 2 (Cons 3 (Cons 1 (Cons 4 (Cons 2 (Cons 5 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 5 (Cons 1 (Cons 1 (Cons 2 Nil)))))))))))))))) in
+      perform workingSet({ pages := 5, window := 6 })
+
+  total fn blobs : Unit ! {Storage}
+    = let s0 = perform code(LocalRepair 6 2 2) in
+      let s1 = perform payload((Cons 3 (Cons 1 (Cons 4 (Cons 1 (Cons 5 (Cons 9 Nil))))))) in
+      let s2 = perform stripe("s0", WriteData) in
+      let s3 = perform stripe("s0", WriteParity) in
+      let s4 = perform stripe("s0", CrashStripe) in
+      let s5 = perform stripe("s0", RecoverStripe) in
+      let s6 = perform stripe("s0", WriteData) in
+      let s7 = perform stripe("s0", WriteParity) in
+      let s8 = perform stripe("s0", CommitStripe) in
+      let s9 = perform place({ shard := 0, rack := 0 }) in
+      let s10 = perform place({ shard := 1, rack := 1 }) in
+      let s11 = perform place({ shard := 2, rack := 2 }) in
+      let s12 = perform place({ shard := 3, rack := 3 }) in
+      let s13 = perform place({ shard := 4, rack := 4 }) in
+      let s14 = perform place({ shard := 5, rack := 5 }) in
+      let s15 = perform place({ shard := 6, rack := 6 }) in
+      let s16 = perform place({ shard := 7, rack := 7 }) in
+      let s17 = perform place({ shard := 8, rack := 8 }) in
+      let s18 = perform place({ shard := 9, rack := 9 }) in
+      let s19 = perform rackFailures(3) in
+      let s20 = perform repair({ lostShard := 0, helpers := (Cons 1 (Cons 2 (Cons 6 Nil))) }) in
+      perform repair({ lostShard := 9, helpers := (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 5 Nil)))))) })
+
+  total fn archive : Unit ! {Storage}
+    = let s0 = perform code(AnyCode 6 3) in
+      let s1 = perform payload((Cons 2 (Cons 7 (Cons 1 (Cons 8 (Cons 2 (Cons 8 Nil))))))) in
+      let s2 = perform workload({ reads := 200, repairs := 700, overhead := 100 }) in
+      perform rackFailures(0)
+
+  total fn audit : Unit ! {Lineage}
+    = let s0 = perform insert("Emp", (Cons "ann" (Cons "sales" Nil))) in
+      let s1 = perform insert("Emp", (Cons "bob" (Cons "sales" Nil))) in
+      let s2 = perform insert("Emp", (Cons "cy" (Cons "ops" Nil))) in
+      let s3 = perform insert("Dept", (Cons "sales" (Cons "nyc" Nil))) in
+      let s4 = perform insert("Dept", (Cons "ops" (Cons "sf" Nil))) in
+      let s5 = perform join("Emp", "Dept", 1, 0, "ED") in
+      let s6 = perform project("ED", (Cons 3 Nil), "Cities") in
+      let s7 = perform select("ED", 3, "nyc", "NYC") in
+      perform union("Cities", "Cities", "Twice")

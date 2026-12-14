@@ -1,0 +1,6 @@
+module example::rt_crossing where
+  @[open] import std::rt
+
+  // Climbing at 500 from 2000, the altitude never falls to 1000.
+  total fn flight : Unit ! {RealTime}
+    = perform crossing({ signal := "alt", init := 2000, rate := 500, threshold := 1000, bound := 3000 })

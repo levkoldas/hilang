@@ -1,0 +1,7 @@
+module example::rt_rely where
+  @[open] import std::rt
+
+  // ctl is analysed with a 10 µs period, but arrives every 8 µs.
+  total fn flight : Unit ! {RealTime}
+    = let a = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Nil, budget := 0 }) in
+      perform arrival("ctl", 8)

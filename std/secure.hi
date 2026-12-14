@@ -1,0 +1,31 @@
+/// Secure compilation (§22.6): components that interact with their context
+/// only through effect operations, the finite family of contexts they are
+/// compared in, and the trust boundaries capabilities must not cross.
+///
+/// A component is a function marked `@[component]` whose only effect is
+/// `Oracle`: each `ask` hands a value to the context and continues with the
+/// context's answer. A context answers the i-th ask of a run with the i-th
+/// value of its answer sequence; the family is every sequence over
+/// 0 … responses − 1 of the component's length (a `Contexts` constant,
+/// three responses without one). The compiler proves its compilation chain
+/// preserves every component's traces in every context of the family and
+/// is fully abstract on them (`secure-compile-verify`), checks each
+/// `@[equivalent(other)]` claim in every context (`contextual-eq-check`),
+/// and rejects a call that passes a capability across a declared
+/// `Boundary` between the `@[domain("…")]`s of caller and callee
+/// (`capability-boundary-check`).
+module std::secure where
+  /// The context's side of a component's interface.
+  effect Oracle {
+    ask : Int -> Int
+  }
+
+  /// The context family: answers range over 0 … responses − 1.
+  structure Contexts where
+    responses : Nat
+
+  /// A trust boundary between two domains: no capability passes from one
+  /// to the other, in either direction.
+  structure Boundary where
+    inner : String
+    outer : String

@@ -1,0 +1,11 @@
+module example::types_subtype where
+  structure Point where
+    x : Int
+    y : Int
+
+  @[subtype(Point)]
+  structure Tick where
+    x : Int
+    color : Nat
+
+  fn main : Int = 0

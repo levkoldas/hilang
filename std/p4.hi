@@ -1,0 +1,91 @@
+/// Programmable switches (§28.4): `net<Pipeline>`, a P4 pipeline as data.
+///
+/// Header fields are named and hold integers. A parser state extracts one
+/// field and selects its successor on the field's value; a table matches
+/// one field exactly and runs an action of primitives; registers count
+/// packets up to a limit; policies state the decision a packet with a
+/// given field value must end with. The compiler proves every parser
+/// terminating (and two parsers equivalent), every policy preserved over
+/// the exhaustive packet space, the register invariants over every
+/// reachable state, and the whole switch correct, and compiles the
+/// pipeline to P4₁₆ for the v1model architecture (`--emit p4`).
+module std::p4 where
+  @[open] import std::list
+
+  /// Where a parser state goes.
+  data Next where
+    Goto : String -> Next
+    Accept : Next
+    Reject : Next
+
+  /// On this value of the extracted field, go to next.
+  structure Transition where
+    value : Int
+    next : Next
+
+  structure ParserState where
+    name : String
+    extract : String
+    select : List Transition
+    otherwise : Next
+
+  /// A parser starts in its state named "start".
+  structure Parser where
+    name : String
+    states : List ParserState
+
+  data Primitive where
+    // Set a header field to a value.
+    SetField : String -> Int -> Primitive
+    // Send the packet to an egress port.
+    Forward : Int -> Primitive
+    Drop : Primitive
+    // Count the packet in a register; at the register's limit the packet
+    // is dropped instead.
+    Count : String -> Primitive
+    // Run the pipeline again on the rewritten packet.
+    Recirculate : Primitive
+    NoOp : Primitive
+
+  structure Action where
+    name : String
+    body : List Primitive
+
+  /// A packet whose key field equals key runs the named action.
+  structure Entry where
+    key : Int
+    action : String
+
+  structure Table where
+    name : String
+    field : String
+    entries : List Entry
+    otherwise : String
+
+  structure Register where
+    name : String
+    limit : Nat
+
+  /// The fate of a packet.
+  data Decision where
+    Dropped : Decision
+    ForwardedTo : Int -> Decision
+
+  /// A packet whose field has this value must end with this decision.
+  structure Policy where
+    field : String
+    value : Int
+    decision : Decision
+
+  /// The parsers (the first one, by name, is the switch's), the tables in
+  /// pipeline order, actions, registers, policies and the most
+  /// recirculations a packet may take.
+  structure Pipeline where
+    parsers : List Parser
+    tables : List Table
+    actions : List Action
+    registers : List Register
+    policies : List Policy
+    recirculations : Nat
+
+  effect P4 { install : Pipeline -> Unit }

@@ -1,0 +1,20 @@
+module example::mech_firstprice where
+  @[open] import std::mech
+
+  total fn highest (bids : List Int) (i : Int) (best : Int) (winner : Int) : Int
+    = match bids with
+      | Nil => winner
+      | Cons b rest => if b > best then highest rest (i + 1) b i else highest rest (i + 1) best winner
+
+  total fn mark (bids : List Int) (i : Int) (winner : Int) : List Bool
+    = match bids with
+      | Nil => Nil
+      | Cons b rest => Cons (i = winner) (mark rest (i + 1) winner)
+
+  total fn topBid (bids : List Int) : List Bool = mark bids 0 (highest bids 0 (0 - 1) 0)
+
+  // A winner paying its own bid gains by shading it: not truthful.
+  total fn sale : Mechanism
+    = { bidders := 2, items := 1, grid := 4, allocate := topBid, payment := FirstPrice, ties := LowestIndex }
+
+  total fn auction : Unit ! {Market} = perform auction(sale)

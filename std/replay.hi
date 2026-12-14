@@ -1,0 +1,11 @@
+/// Deterministic record and replay (§20.1). A `Recording` is the inputs a
+/// run observed, in order, and the check the run failed, an ordinary HILANG
+/// predicate over the inputs. The compiler replays the recording,
+/// minimizes it to a 1-minimal reproducer and adds the reproducer to the
+/// module.
+module std::replay where
+  @[open] import std::list
+
+  structure Recording where
+    inputs : List Int
+    fails : List Int -> Bool

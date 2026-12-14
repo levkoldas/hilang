@@ -1,0 +1,60 @@
+/// Device drivers (§22.6): a device's register map, the MMIO window a
+/// driver may touch and the protocol state machine the device follows, and
+/// the memory-mapped accesses a driver performs.
+///
+/// A driver states its device with `perform device(d)` and then performs
+/// its accesses in order (`perform access(Write 0x1000 1)`). The compiler
+/// replays the accesses on the protocol (`device-protocol-check`: every
+/// access is one the device accepts in its current state) and proves the
+/// driver isolated and functionally correct (`driver-verify`: every access
+/// hits a mapped register inside the window, the separation-logic footprint
+/// of the driver, and the device ends in its goal state).
+module std::driver where
+  @[open] import std::list
+
+  /// A device register: its name and its address.
+  structure Register where
+    name : String
+    address : Nat
+
+  /// The values a protocol step admits.
+  data Expect where
+    // Exactly this value.
+    Exactly : Int -> Expect
+    // Any value.
+    AnyValue : Expect
+
+  /// One protocol step of the device: a write or a read of a register by
+  /// name, with the values it admits.
+  data Step where
+    WriteReg : String -> Expect -> Step
+    ReadReg : String -> Expect -> Step
+
+  /// A protocol transition: in state source, the step moves the device to
+  /// state next.
+  structure Transition where
+    source : String
+    step : Step
+    next : String
+
+  /// A device: its registers, the MMIO window [base, base + size) of its
+  /// driver, its protocol, and its start and goal states.
+  structure Device where
+    name : String
+    registers : List Register
+    base : Nat
+    size : Nat
+    transitions : List Transition
+    start : String
+    goal : String
+
+  /// A memory-mapped access the driver performs: a write of a value to an
+  /// address, or a read of an address that returned a value.
+  data Access where
+    Write : Nat -> Int -> Access
+    Read : Nat -> Int -> Access
+
+  effect Driver {
+    device : Device -> Unit;
+    access : Access -> Unit
+  }

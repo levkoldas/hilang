@@ -1,0 +1,25 @@
+/// Software transactional memory over the atomics (`stm<T,C>`, §17.9).
+///
+/// Transactional variables are words of a Shared array made by `tvars n`:
+/// TVar i is word 8 + i, and words 0 to 7 are the lock words. A
+/// transaction is a computation performing `Stm.load` and `Stm.store`,
+/// run by `handle memory s with tx`; the `stm-lower` pass makes every
+/// such handle atomic, choosing from the footprints of all the module's
+/// transactions: transactions whose TVars are disjoint get distinct lock
+/// words and run in parallel, a read of one TVar needs no lock, and every
+/// other transaction holds its lock word while it runs. Every atomic
+/// operation is sequentially consistent, so lock-protected transactions
+/// are serializable.
+module std::stm where
+  effect Stm { load : Int -> Int; store : Int -> Int -> Int }
+
+  /// n transactional variables, all 0.
+  total fn tvars (n : Nat) : Shared = shared_new (n + 8)
+
+  /// TVar reads and writes, each one atomic operation.
+  handler memory (s : Shared) : Stm where
+    op load i => resume k (atomic_get s (i + 8))
+    op store i v => let u = atomic_set s (i + 8) v in resume k 0
+
+  /// TVar i outside transactions.
+  total fn peek (s : Shared) (i : Int) : Int = atomic_get s (i + 8)

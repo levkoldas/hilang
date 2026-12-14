@@ -1,0 +1,20 @@
+/// Rejected by device-protocol-check: the idle UART accepts only the
+/// enabling write of 1 to CTRL, and the driver writes the data first.
+module example::driver_protocol where
+  @[open] import std::list
+  @[open] import std::driver
+
+  total fn uart : Device
+    = { name := "uart",
+        registers := Cons { name := "CTRL", address := 0x1000 } (Cons { name := "DATA", address := 0x1008 } Nil),
+        base := 0x1000, size := 64,
+        transitions := Cons { source := "idle", step := WriteReg "CTRL" (Exactly 1), next := "enabled" }
+            (Cons { source := "enabled", step := WriteReg "DATA" AnyValue, next := "enabled" } Nil),
+        start := "idle", goal := "enabled" }
+
+  total fn send : Unit ! {Driver}
+    = let a = perform device(uart) in
+      let b = perform access(Write 0x1008 65) in
+      perform access(Write 0x1000 1)
+
+  fn main : Int = 0

@@ -1,0 +1,14 @@
+/// Rejected by capability-boundary-check: the application hands its
+/// file-system capability to the plugin across the declared boundary.
+module example::secure_boundary where
+  @[open] import std::secure
+
+  total fn sandbox : Boundary = { inner := "app", outer := "plugin" }
+
+  @[domain("plugin")]
+  fn render (fs : cap<FS>) (n : Int) : Int = n * 2
+
+  @[domain("app")]
+  fn appMain (fs : cap<FS>) : Int = render fs 21
+
+  fn main : Int = 0

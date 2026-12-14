@@ -1,0 +1,5 @@
+module example::asset_shared where
+  @[open] import std::ledger
+
+  // An unrestricted asset binder: the asset could be spent twice.
+  total fn keep (a : Asset) (to : Int) : Int = 0

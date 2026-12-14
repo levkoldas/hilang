@@ -1,0 +1,20 @@
+/// The prelude: opened in every module outside the standard library
+/// (opt out with the module attribute @[no_prelude]). It re-exports the
+/// basic types, equality and order, the containers List and Vect, and
+/// standard input and output (std::io) with the text of a Float
+/// (std::float).
+/// A module keeps only the prelude declarations it uses, so the prelude
+/// costs nothing where it is not used.
+module std::prelude where
+  @[open] import std::bool
+  @[open] import std::nat
+  @[open] import std::int
+  @[open] import std::option
+  @[open] import std::result
+  @[open] import std::eq
+  @[open] import std::ord
+  @[open] import std::list
+  @[open] import std::fin
+  @[open] import std::vect
+  @[open] import std::io
+  @[open] import std::float

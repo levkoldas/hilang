@@ -1,0 +1,63 @@
+/// Device–fog–cloud placement (§29.3): `edge<Topology>` with latency and
+/// bandwidth grades.
+///
+/// A program declares its topology — nodes on three tiers with their
+/// capacity, speed and power, and links with their latency and bandwidth —
+/// and its services: work, the services whose output they read, the bytes
+/// they send on, a node they are pinned to, a completion deadline, and
+/// whether they need a standby. The compiler type-checks the topology,
+/// finds the placement and the energy-optimal placement meeting every
+/// capacity and deadline, plans standbys that keep the deadlines when a
+/// node fails, and checks the replication history of shadowed services.
+module std::edge where
+  @[open] import std::list
+  @[open] import std::option
+
+  data Tier where
+    Device : Tier
+    Fog : Tier
+    Cloud : Tier
+
+  /// A node: its tier, capacity (operations it can host), speed
+  /// (operations per µs) and power (mW).
+  structure Node where
+    name : String
+    tier : Tier
+    capacity : Nat
+    opsPerUs : Nat
+    milliwatts : Nat
+
+  /// A bidirectional link.
+  structure Link where
+    a : String
+    b : String
+    latencyUs : Nat
+    bytesPerUs : Nat
+
+  structure Topology where
+    nodes : List Node
+    links : List Link
+
+  structure Service where
+    name : String
+    ops : Nat
+    after : List String
+    outBytes : Nat
+    pin : Option String
+    deadlineUs : Option Int
+    shadow : Bool
+
+  /// The replication history of a shadowed service.
+  data Replication where
+    // The primary commits write number n.
+    Commit : String -> Nat -> Replication
+    // The shadow has received write number n.
+    Sync : String -> Nat -> Replication
+    // The shadow takes over.
+    Failover : String -> Replication
+
+  effect Edge {
+    deploy : Topology -> Unit;
+    service : Service -> Unit;
+    replicate : Replication -> Unit
+  }

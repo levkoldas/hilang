@@ -1,0 +1,6 @@
+module example::quantum_dropped where
+  @[open] import std::quantum
+
+  // Rejected by quantum-linear-check: b is neither measured nor returned.
+  total fn lose (1 a : Qubit) (1 b : Qubit) : Qubit ! {Quantum}
+    = perform h(a)

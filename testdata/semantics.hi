@@ -1,0 +1,13 @@
+module example::semantics where
+  /// A score's distance from the midpoint; the interval domain bounds it
+  /// from the parameter's refinement.
+  total fn distance (x : {v : Int | v ≥ 0 ∧ v ≤ 100}) : {r : Int | r ≥ 0} = if x > 50 then x - 50 else 50 - x
+
+  /// Three paths, each with a concrete witness for the fuzz corpus.
+  @[fuzz]
+  total fn classify (a : Int) (b : Int) : Int = if a < b then (if a < 0 then 1 else 2) else 3
+
+  total fn double (n : Int) : Int = n + n
+
+  @[oracle]
+  total fn main (n : Int) : Int = classify n 3 + double n

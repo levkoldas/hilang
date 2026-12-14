@@ -1,0 +1,38 @@
+/// Reference capabilities (§14.2, after Pony): a value's mode says which
+/// aliases of it may exist. `deny-cap-check` enforces the deny properties
+/// on every binder and every message:
+///
+///   Iso a  isolated: the only reference; every binder of it is used at
+///          most once on each path, so it is transferred, never aliased.
+///   Val a  immutable and shareable: holds no Iso, Ref, Box, View, Region
+///          or Shared.
+///   Box a  a read-only alias of something another reference may mutate.
+///   Ref a  a mutable alias.
+///   Tag a  an identity only: neither read nor written.
+///
+/// An operation of an effect marked `@[actor]` is a message to another
+/// actor: its arguments may carry Iso, Val and Tag, never Ref, Box, a View,
+/// a Region or Shared memory. The wrappers are single-field structures, so
+/// they cost nothing at run time.
+module std::refcap where
+  structure Iso (a : Type) where
+    isolated : a
+
+  structure Val (a : Type) where
+    immutable : a
+
+  structure Box (a : Type) where
+    readable : a
+
+  structure Ref (a : Type) where
+    mutable : a
+
+  structure Tag (a : Type) where
+    identity : a
+
+  /// The isolated value itself (the Iso's one use).
+  total fn recover (x : Iso a) : a = x.isolated
+
+  /// An immutable view of an isolated value (the Iso's one use: no
+  /// writable reference remains).
+  total fn freeze (x : Iso a) : Val a = Val.mk x.isolated

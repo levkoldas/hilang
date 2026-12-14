@@ -1,0 +1,64 @@
+/// A binary packet format, a constraint problem and a rewrite system
+/// (§22.6), all as typed HILANG: the compiler generates the packet's parser
+/// with its proved round trip, solves the puzzle at compile time and
+/// proves the rewrite system terminating and confluent.
+module example::systems_format where
+  @[open] import std::grammar
+  @[open] import std::solve
+
+  /// A packet: the magic byte 0x7e, a kind, a 16-bit sequence number and
+  /// the payload.
+  total fn packet : Format
+    = { formatName := "packet", fields := Cons (Magic 126) (Cons (U8 "kind") (Cons (U16 "seq") (Cons (Rest "body") Nil))) }
+
+  /// A packet of kind 1, sequence 3, carrying "abc".
+  total fn sample : Example = { layout := packet, bytes := Cons 126 (Cons 1 (Cons 0 (Cons 3 (Cons 97 (Cons 98 (Cons 99 Nil)))))) }
+
+  /// 2x + 3y = 12 with x, y, z distinct digits and x < z, minimising z.
+  total fn digits : Problem
+    = { domains := Cons { name := "x", lo := 0, hi := 9 } (Cons { name := "y", lo := 0, hi := 9 } (Cons { name := "z", lo := 0, hi := 9 } Nil)),
+        constraints := Cons (Linear (Cons { coeff := 2, var := "x" } (Cons { coeff := 3, var := "y" } Nil)) Equal 12)
+          (Cons (Linear (Cons { coeff := 1, var := "x" } (Cons { coeff := -1, var := "z" } Nil)) Below 0)
+          (Cons (AllDifferent (Cons "x" (Cons "y" (Cons "z" Nil)))) Nil)),
+        minimize := Cons { coeff := 1, var := "z" } Nil,
+        budget := 10000 }
+
+  /// The puzzle's solution, found at compile time.
+  total fn puzzle : List Int ! {Solve} = perform solve(digits)
+
+  /// Peano numbers with addition and multiplication as rewrite rules.
+  data N where
+    Z : N
+    S : N -> N
+
+  @[rewrite]
+  total fn plus (x : N) (y : N) : N
+    = match x with
+      | Z => y
+      | S p => S (plus p y)
+
+  @[rewrite]
+  total fn times (x : N) (y : N) : N
+    = match x with
+      | Z => Z
+      | S p => plus y (times p y)
+
+  @[law] theorem plus_zero (x : N) : plus x Z = x := by { induction x }
+
+  /// The packet's sequence number (3) plus its payload length (3).
+  total fn main : Int
+    = match parseFormat packet sample.bytes with
+      | Fail => 0
+      | Done vs rest => (match vs with
+        | Nil => 0
+        | Cons k more => (match more with
+          | Nil => 0
+          | Cons s tail => (match s with
+            | VByte b => 0
+            | VBytes bs => 0
+            | VWord hi lo => hi * 256 + lo + (match tail with
+              | Nil => 0
+              | Cons body none => (match body with
+                | VByte b => 0
+                | VWord h l => 0
+                | VBytes bs => length bs)))))

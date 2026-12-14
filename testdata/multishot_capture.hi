@@ -1,0 +1,8 @@
+module example::multishot_capture where
+  effect Counter { get : Int -> Int }
+
+  handler multishot twice : Counter where
+    op get x => (resume k (0)) + (resume k (1))
+
+  total fn run (n : Int) : Int
+    = handle twice with perform get(n) + 10

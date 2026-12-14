@@ -1,0 +1,6 @@
+module example::unit_main where
+  @[open] import std::io
+
+  // A Unit entry exits 0; its output is buffered and written at exit.
+  fn main : ()
+    = let a = println "sum" in let b = println (19 + 23) in eprintln "done"

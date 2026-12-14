@@ -1,0 +1,21 @@
+module example::reduce where
+
+  total fn fill (1 a : Array Int) (i : Int) (n : Int) : Array Int
+    ensures len(result) = len(a)
+    = if n ≤ i then a else fill (array_set a i (i * 3)) (i + 1) n
+
+  // Reductions the vectorizer turns into two-lane SIMD loops: a wrapping
+  // sum (a checked one traps at the first overflowing partial sum, so it
+  // cannot be reassociated) and an xor of shifted elements, over an odd
+  // length so the scalar loop finishes the last element.
+  total fn sum (a : Array Int) (i : Int) (n : Int) : Int
+    requires 0 ≤ i ∧ n ≤ len(a)
+    = if n ≤ i then 0 else array_get a i +% sum a (i + 1) n
+
+  total fn mix (a : Array Int) (i : Int) (n : Int) : Int
+    requires 0 ≤ i ∧ n ≤ len(a)
+    = if n ≤ i then 0 else (array_get a i << 3) ^ mix a (i + 1) n
+
+  // k is the first command-line argument (0 when absent).
+  total fn main (k : Int) : Int
+    = let a = fill (array_new (1001 + k) 0) 0 (1001 + k) in sum a 0 (1001 + k) + mix a 0 (1001 + k)

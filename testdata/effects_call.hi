@@ -1,0 +1,13 @@
+module example::effects_call where
+  effect Ask { ask : Int -> Int }
+
+  // A parameterised handler: base is fixed when the handler is installed.
+  handler answer (base : Int) : Ask where
+    op ask x => resume k (base + x)
+
+  // The operations are performed by a callee of the handled computation.
+  total fn twice (x : Int) : Int
+    = perform ask(x) + perform ask(x + 1)
+
+  total fn main (n : Int) : Int
+    = handle answer n with twice 1 * 2

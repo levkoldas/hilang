@@ -1,0 +1,11 @@
+module example::synth_grammar where
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::synth
+
+  total fn task : Problem
+    = Problem.mk "adder" 2 (Cons PAdd Nil)
+        (Cons (Example.mk (Cons 1 (Cons 2 Nil)) 3) Nil) Nil None
+        (Cons (Mul (X 0) (X 1)) Nil)
+
+  fn main : Int = 0

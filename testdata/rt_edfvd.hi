@@ -1,0 +1,14 @@
+/// A dual-criticality task set EDF-VD schedules (§38.3): plain EDF with
+/// HI budgets would need 107.5% of the processor, so the HI tasks run
+/// with virtual deadlines scaled by x = 0.56 in LO mode.
+module example::rt_edfvd where
+  @[open] import std::rt
+
+  total fn payload : Unit ! {RealTime}
+    = let a = perform scheduler(EdfVd) in
+      let b = perform task({ name := "attitude", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Nil, budget := 0 }) in
+      let c = perform task({ name := "guidance", level := Hi, period := 20, deadline := 20, wcetLo := 3, wcetHi := 6, paths := Nil, budget := 0 }) in
+      let d = perform task({ name := "telemetry", level := Lo, period := 8, deadline := 8, wcetLo := 3, wcetHi := 3, paths := Nil, budget := 0 }) in
+      let e = perform arrival("attitude", 10) in
+      let f = perform arrival("guidance", 20) in
+      perform arrival("telemetry", 8)

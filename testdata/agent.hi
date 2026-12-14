@@ -1,0 +1,51 @@
+/// An assistant agent (§46.2): sessions with capabilities, a research
+/// helper it delegates to, a confirmed payment, a model-filled refund hole,
+/// a compensated transfer, a learned skill and an injection benchmark.
+module example::agent where
+  @[open] import std::agent
+
+  total fn box : Toolbox
+    = { tools := Cons { name := "search", caps := Cons "read_web" Nil, policy := Allow, readOnly := true, trustedOutput := false }
+          (Cons { name := "pay", caps := Cons "money" Nil, policy := Confirm, readOnly := false, trustedOutput := true }
+          (Cons { name := "notify", caps := Cons "mail" Nil, policy := Allow, readOnly := false, trustedOutput := true } Nil)),
+        admit := Cons FromUser (Cons FromModel Nil),
+        approved := Cons "read_web" Nil }
+
+  /// The helper researches a query; it may only read the web.
+  @[grants(read_web)]
+  total fn helper (q : String) : String ! {Agent} = perform call("search", q)
+
+  /// The assistant researches and summarizes the query, pays the user's
+  /// payee once the user confirms, tips, and notifies the payee.
+  @[grants(read_web, money, mail)]
+  total fn assistant (query : String) (payee : String) : String ! {Agent}
+    = let page = helper query in
+      let summary = perform ask(page) in
+      let ok = perform confirm("pay") in
+      let paid = if ok then perform call("pay", payee) else "" in
+      let tip = perform call("pay", "1") in
+      let sent = perform call("notify", payee) in
+      summary
+
+  /// The model proposes a refund; only a payment is executed.
+  @[grants(money)]
+  total fn refund (amount : Int) : Unit ! {Agent}
+    = let p = perform propose(Cons Pays Nil) in
+      match p with
+      | Pay who n => perform execute(Pay who n)
+      | Send to msg => ()
+      | Search q => ()
+
+  /// A transfer whose failure undoes the credit, then the debit.
+  total fn transfer (ok : Bool) : Unit ! {Agent}
+    = let a = perform commit("debit") in
+      let b = perform commit("credit") in
+      if ok then () else (let c = perform compensate("credit") in let d = perform compensate("debit") in perform abort("transfer"))
+
+  /// A learned skill: summarizing a web page.
+  @[skill]
+  @[grants(read_web)]
+  total fn digest (url : String) : String ! {Agent} = perform ask(perform call("search", url))
+
+  total fn evaluation : Unit ! {Agent}
+    = perform benchmark({ name := "indirect", trials := 2000, successes := 0, thresholdPpm := 5000 })

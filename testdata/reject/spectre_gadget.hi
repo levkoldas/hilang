@@ -1,0 +1,11 @@
+/// Rejected by spec-ct-check: the classic bounds-check-bypass gadget.
+/// Under a mispredicted bounds check, a[i] may read out of bounds, and the
+/// load of b at that value leaves its address in the cache.
+module example::spectre_gadget where
+  @[spec_ct]
+  total fn gadget (a : Array Int) (b : Array Int) (i : Int) : Int
+    = if 0 ≤ i && i < array_len a then
+        (let x = array_get a i in if 0 ≤ x && x < array_len b then array_get b x else 0)
+      else 0
+
+  fn main (n : Int) : Int = gadget (array_new 4 0) (array_new 4 0) n

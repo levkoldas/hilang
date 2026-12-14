@@ -1,0 +1,10 @@
+module example::llm_template where
+  @[open] import std::llm
+
+  total fn ask : Template
+    = { name := "ask", parts := Cons (Say "Summarize in ") (Cons (IntHole "n") (Cons (Say " words") Nil)) }
+
+  // The word count is given as text.
+  total fn extractor : Unit ! {LLM}
+    = let a = perform template(ask) in
+      perform fill("ask", Cons (TextArg "n" "twenty") Nil)

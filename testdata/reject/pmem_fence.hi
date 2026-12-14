@@ -1,0 +1,32 @@
+module example::pmem_fence where
+  @[open] import std::list
+  @[open] import std::pmem
+
+  total fn rollBack (s : List Int) : List Int
+    = match s with
+      | Cons b (Cons v (Cons d Nil)) => if v = 1 then Cons b (Cons 0 (Cons b Nil)) else s
+      | _ => s
+
+  total fn consistent (s : List Int) : Bool
+    = match s with
+      | Cons b (Cons v (Cons d Nil)) => d = 5 || d = 7
+      | _ => false
+
+  total fn undoLog : Recovery = Recovery.mk (Cons 0 (Cons 0 (Cons 5 Nil))) rollBack consistent
+
+  /// The backup is never fenced before the log is marked valid.
+  @[pmem(undoLog)]
+  fn update : Unit ! {Pmem}
+    = let a = perform Pmem.store(0, 5) in
+      let b = perform Pmem.flush(0) in
+      let d = perform Pmem.store(1, 1) in
+      let e = perform Pmem.flush(1) in
+      let f = perform Pmem.fence(()) in
+      let g = perform Pmem.store(2, 7) in
+      let h = perform Pmem.flush(2) in
+      let i = perform Pmem.fence(()) in
+      let j = perform Pmem.store(1, 0) in
+      let k = perform Pmem.flush(1) in
+      perform Pmem.fence(())
+
+  fn main : Int = 0

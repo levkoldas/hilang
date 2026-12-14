@@ -1,0 +1,16 @@
+module example::p4_stateful where
+  @[open] import std::p4
+
+  // Every packet to 5 must be forwarded, but the rate counter drops
+  // the fourth.
+  total fn router : Pipeline
+    = { parsers := Cons { name := "main",
+        states := Cons { name := "start", extract := "eth", select := Cons { value := 2048, next := Goto "ip" } Nil, otherwise := Reject }
+          (Cons { name := "ip", extract := "proto", select := Cons { value := 6, next := Accept } Nil, otherwise := Reject } Nil) } Nil,
+        tables := Cons { name := "acl", field := "dst", entries := Nil, otherwise := "allow" } Nil,
+        actions := Cons { name := "allow", body := Cons (Count "rate") (Cons (Forward 1) Nil) } Nil,
+        registers := Cons { name := "rate", limit := 3 } Nil,
+        policies := Cons { field := "dst", value := 5, decision := ForwardedTo 1 } Nil,
+        recirculations := 0 }
+
+  total fn dataplane : Unit ! {P4} = perform install(router)

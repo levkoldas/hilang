@@ -1,0 +1,19 @@
+module example::robust_fragile where
+  @[open] import std::list
+  @[open] import std::nn
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn one (a : Int) : List Int = Cons a Nil
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// Two inputs, a hidden ReLU layer of two, two classes: class 0 when
+  /// the first input exceeds the second.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 (0 - 1000)) (two (0 - 1000) 1000)) (two 0 0)))
+          (Cons Relu
+          (Cons (Affine (Dense.mk (rows2 (two 2000 0) (two 0 1000)) (two 0 0))) Nil)))
+
+  /// At radius 600 the second input can exceed the first.
+  total fn fragile : Robustness = Robustness.mk classifier (two 1000 0) 600
+
+  fn main : Nat = classify classifier (two 1000 0)

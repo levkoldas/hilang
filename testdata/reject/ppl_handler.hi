@@ -1,0 +1,15 @@
+module example::ppl_handler where
+  @[open] import std::dist
+
+  /// Ignores the weights of the flips: not Prob's semantics.
+  handler multishot uniformly : Prob where
+    op reject u => 0.0
+    op flip w t => (resume k true) + (resume k false)
+    op flipParam p => (resume k true) + (resume k false)
+    op factor w t => resume k ()
+
+  total fn coin : Nat ! {Prob}
+    = sample (Bernoulli 900)
+
+  fn main : Int
+    = int_of_float (handle uniformly with real coin)

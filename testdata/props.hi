@@ -1,0 +1,15 @@
+module example::props where
+  /// Wrapping addition commutes.
+  @[property]
+  total fn add_comm (a : Int) (b : Int) : Bool
+    = a +% b = b +% a
+
+  /// The magnitude of a bounded value is never negative.
+  @[property]
+  total fn abs_nonneg (x : {v : Int | v ≥ 0 - 1000000 ∧ v ≤ 1000000}) : Bool
+    = (if x < 0 then 0 - x else x) ≥ 0
+
+  /// Doubling a Nat never decreases it.
+  @[property]
+  total fn double_grows (n : {v : Nat | v ≤ 1000000}) : Bool
+    = n + n ≥ n

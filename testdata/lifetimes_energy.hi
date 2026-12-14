@@ -1,0 +1,28 @@
+/// Energy-aware scheduling (§30.4): a media pipeline whose phases the
+/// compiler extracts from its data flow and schedules on a big.LITTLE
+/// platform within a 2 ms SLO at minimal energy.
+module example::lifetimes_energy where
+  @[open] import std::energy
+
+  total fn soc : Platform
+    = { cores := Cons { name := "big", mhz := 2000, milliwatts := 1500 } (Cons { name := "little", mhz := 800, milliwatts := 200 } Nil),
+        samples := Cons { phase := "load", core := "big", microjoules := 250 } Nil }
+
+  @[phase(400)]
+  total fn load (n : Int) : Int = n + 1
+
+  @[phase(1200)]
+  total fn decode (x : Int) : Int = x * 2
+
+  @[phase(800)]
+  total fn filter (x : Int) : Int = x - 1
+
+  @[phase(600)]
+  total fn encode (a : Int) (b : Int) : Int = a + b
+
+  @[slo(2000)]
+  total fn pipeline (n : Int) : Int
+    = let l = load n in
+      let d = decode l in
+      let f = filter l in
+      encode d f

@@ -1,0 +1,18 @@
+module bench::bitops_hash where
+
+  total fn step (h : Int) (i : Int) : Int
+    = let x = (h *% 6364136223846793005) +% (i +% 1442695040888963407) in
+      let b = popcount x +% clz x +% ctz (x | 1) in
+      (x ^ (x >> 17)) +% (b *% 31) +% (i / 10)
+
+  partial fn inner (i : Int) (end : Int) (h : Int) : Int
+    = if end ≤ i then h
+      else inner (i +% 1) end (step h i)
+
+  partial fn outer (blk : Int) (blks : Int) (h : Int) : Int
+    = if blks ≤ blk then h
+      else let base = blk *% 2000 in
+           outer (blk +% 1) blks (inner base (base +% 2000) h)
+
+  partial fn main (k : Int) : Int
+    = outer 0 (1500 +% k) (123456789 +% k) & 255

@@ -1,0 +1,20 @@
+module example::robust_wasserstein where
+  @[open] import std::list
+  @[open] import std::nn
+
+  total fn two (a : Int) (b : Int) : List Int = Cons a (Cons b Nil)
+  total fn one (a : Int) : List Int = Cons a Nil
+  total fn rows2 (r : List Int) (s : List Int) : List (List Int) = Cons r (Cons s Nil)
+
+  /// Two inputs, a hidden ReLU layer of two, two classes: class 0 when
+  /// the first input exceeds the second.
+  total fn classifier : Network
+    = Net (Cons (Affine (Dense.mk (rows2 (two 1000 (0 - 1000)) (two (0 - 1000) 1000)) (two 0 0)))
+          (Cons Relu
+          (Cons (Affine (Dense.mk (rows2 (two 2000 0) (two 0 1000)) (two 0 0))) Nil)))
+
+  /// The samples moved by 50, beyond the radius 10.
+  total fn moved : ShiftBound
+    = ShiftBound.mk classifier Wasserstein 10 50 10000 50000 1000 900 (Cons 0 (Cons 100 (Cons 200 Nil))) (Cons 50 (Cons 150 (Cons 250 Nil)))
+
+  fn main : Nat = classify classifier (two 1000 0)

@@ -1,0 +1,7 @@
+module example::flush_trap where
+  @[open] import std::io
+
+  // A trap writes the pending standard output before it exits: the line
+  // printed before the out-of-bounds read is not lost.
+  fn main : Int
+    = let u = println "before" in array_get (array_new 2 0) 5

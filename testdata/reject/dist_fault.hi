@@ -1,0 +1,9 @@
+module example::dist_fault where
+  @[open] import std::consensus
+
+  effect Distributed { cluster : Consensus Crash Agreement -> Int }
+
+  // Four replicas cannot tolerate two crashes: quorums of two need not meet.
+  total fn four : Consensus Crash Agreement = Cluster 4 2
+
+  total fn register : Int = perform cluster(four)

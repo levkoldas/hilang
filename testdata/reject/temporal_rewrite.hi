@@ -1,0 +1,8 @@
+/// A history whose older record follows a newer one rewrites the past:
+/// temporal-key-check rejects the out-of-order record.
+module example::temporal_rewrite where
+  @[open] import std::bitemporal
+
+  total fn salaries : Bitemporal Int ValidTime TxTime
+    = History (Cons { key := 1, value := 100, validFrom := 1, validTo := 10, recordedAt := 2 }
+        (Cons { key := 1, value := 120, validFrom := 1, validTo := 10, recordedAt := 7 } Nil))

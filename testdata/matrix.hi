@@ -1,0 +1,5 @@
+module example::matrix where
+  total fn main (n : Int) : Int
+    = let a = matrix_set (matrix_new 2 3) 0 1 n in
+      let b = matrix_set (matrix_new 3 2) 1 0 5 in
+      matrix_get (matrix_transpose (matrix_mul (matrix_transpose b) (matrix_transpose a))) 0 0

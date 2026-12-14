@@ -1,0 +1,10 @@
+module example::dsu_active where
+  @[open] import std::resilience
+
+  total fn swap : Unit ! {Resilience} = perform upgrade(())
+
+  // The update point is reached from get1, which it replaces.
+  total fn get1 (key : Int) : Int ! {Resilience} = let u = swap in key + 1
+
+  @[upgrade(get1)]
+  total fn get2 (key : Int) : Int ! {Resilience} = key + 2

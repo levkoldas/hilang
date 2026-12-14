@@ -1,0 +1,41 @@
+/// Arrays of machine words as vectors: whole-array maps, zips, folds and
+/// sums. Each stage is one counted loop over the indices; the vector-fuse
+/// pass fuses a pipeline of them into a single loop that builds no
+/// intermediate array, which the backend's loop vectorizer turns into SIMD
+/// code when the stage functions are lane operations.
+module std::vector where
+  /// f applied to element i of a, stored at i of d, for every i from i on.
+  total fn vecMapFrom (f : Int -> Int) (a : Array Int) (1 d : Array Int) (i : Nat) : Array Int ! {alloc}
+    decreases array_len a - i
+    = if i ≥ array_len a then d else vecMapFrom f a (array_set d i (f (array_get a i))) (i + 1)
+
+  /// The array of f applied to every element of a.
+  total fn vecMap (f : Int -> Int) (a : Array Int) : Array Int ! {alloc}
+    = vecMapFrom f a (array_new (array_len a) 0) 0
+
+  /// f applied to elements i of a and b, stored at i of d, for every
+  /// index i of b from i on.
+  total fn vecZipFrom (f : Int -> Int -> Int) (a : Array Int) (b : Array Int) (1 d : Array Int) (i : Nat) : Array Int ! {alloc}
+    decreases array_len b - i
+    = if i ≥ array_len b then d else vecZipFrom f a b (array_set d i (f (array_get a i) (array_get b i))) (i + 1)
+
+  /// The array of f a[i] b[i] for every index i of b; traps (exit 70)
+  /// unless a has at least as many elements.
+  total fn vecZip (f : Int -> Int -> Int) (a : Array Int) (b : Array Int) : Array Int ! {alloc}
+    = vecZipFrom f a b (array_new (array_len b) 0) 0
+
+  /// Left fold of the elements of a from index i on.
+  total fn vecFoldFrom (f : Int -> Int -> Int) (acc : Int) (a : Array Int) (i : Nat) : Int
+    decreases array_len a - i
+    = if i ≥ array_len a then acc else vecFoldFrom f (f acc (array_get a i)) a (i + 1)
+
+  /// Left fold: f (… (f z a[0]) …) a[n−1].
+  total fn vecFold (f : Int -> Int -> Int) (z : Int) (a : Array Int) : Int = vecFoldFrom f z a 0
+
+  /// The sum of the elements of a from index i on, onto acc, modulo 2^64.
+  total fn vecSumFrom (acc : Int) (a : Array Int) (i : Nat) : Int
+    decreases array_len a - i
+    = if i ≥ array_len a then acc else vecSumFrom (acc +% array_get a i) a (i + 1)
+
+  /// The sum of the elements modulo 2^64 (wrapping, like the vector lanes).
+  total fn vecSum (a : Array Int) : Int = vecSumFrom 0 a 0

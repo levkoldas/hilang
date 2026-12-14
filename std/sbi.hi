@@ -1,0 +1,56 @@
+/// The RISC-V Supervisor Binary Interface (SBI v2.0) of a
+/// riscv64-unknown-none-elf program, which runs in S-mode under an SBI
+/// implementation (OpenSBI).
+///
+/// There is no ambient authority: every call takes the capability
+/// `cap<SBI>`, which only the platform grants, as a parameter of the
+/// program's entry or of an interrupt handler, and which code passes on
+/// explicitly (the sbi_call builtins are accepted only in a function that
+/// holds one). The capability has no runtime value; each operation is one
+/// `ecall` (the extension in a7, the function in a6). The operations
+/// return the SBI error code: 0 for success, negative for a failure
+/// (−1 failed, −2 not supported, −3 invalid parameter, …), except the
+/// queries, which return the value.
+module std::sbi where
+  /// Writes the byte c to the debug console (DBCN write_byte).
+  fn consolePutchar (s : cap<SBI>) (c : Int) : Int ! {sbi} = sbi_call 0x4442434E 2 c 0 0
+
+  /// Writes the bytes of t to the debug console, one call per byte; the
+  /// first error, or 0.
+  fn consoleWrite (s : cap<SBI>) (t : String) : Int ! {sbi} = writeFrom s t 0 (string_len t)
+
+  /// consoleWrite of the n bytes of t from index i on.
+  fn writeFrom (s : cap<SBI>) (t : String) (i : Int) (n : Int) : Int ! {sbi}
+    decreases n
+    = if n ≤ 0 then 0
+      else
+        let e = consolePutchar s (string_byte t i) in
+        if e ≠ 0 then e else writeFrom s t (i + 1) (n - 1)
+
+  /// Programs the next supervisor timer interrupt (interrupt<5>) for when
+  /// the time counter reaches t, clearing the pending one; a t in the past
+  /// raises it at once, and −1 (the largest unsigned time) never does
+  /// (TIME set_timer).
+  fn setTimer (s : cap<SBI>) (t : Int) : Int ! {sbi} = sbi_call 0x54494D45 0 t 0 0
+
+  /// Resets the system: kind 0 shuts down, 1 is a cold and 2 a warm
+  /// reboot; reason 0 is none, 1 a system failure (SRST system_reset).
+  /// It returns only on failure.
+  fn systemReset (s : cap<SBI>) (kind : Int) (reason : Int) : Int ! {sbi} = sbi_call 0x53525354 0 kind reason 0
+
+  /// Powers the machine off.
+  fn shutdown (s : cap<SBI>) : Int ! {sbi} = systemReset s 0 0
+
+  /// Suspends the hart until an interrupt is pending (HSM hart_suspend,
+  /// default retentive suspend: execution continues after the call, once
+  /// the enabled interrupt has been taken). An interrupt taken before the
+  /// call does not end the suspension.
+  fn waitForInterrupt (s : cap<SBI>) : Int ! {sbi} = sbi_call 0x48534D 3 0 0 0
+
+  /// The SBI specification version: major in bits 24–30, minor in 0–23
+  /// (Base get_spec_version).
+  fn specVersion (s : cap<SBI>) : Int ! {sbi} = sbi_value 0x10 0 0 0 0
+
+  /// Whether the extension eid is available: nonzero when it is (Base
+  /// probe_extension).
+  fn probeExtension (s : cap<SBI>) (eid : Int) : Int ! {sbi} = sbi_value 0x10 3 eid 0 0

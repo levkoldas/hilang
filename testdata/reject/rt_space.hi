@@ -1,0 +1,8 @@
+module example::rt_space where
+  @[open] import std::rt
+
+  // The channels hold 12 tokens; the memory holds 8.
+  total fn sensors : Unit ! {RealTime}
+    = let a = perform channel({ source := "adc", sink := "filt", produced := 2, consumed := 3, initial := 0, capacity := 6, overflow := Block, lossless := false }) in
+      let b = perform channel({ source := "filt", sink := "out", produced := 1, consumed := 2, initial := 0, capacity := 6, overflow := Block, lossless := false }) in
+      perform memory(8)

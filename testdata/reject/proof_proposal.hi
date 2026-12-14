@@ -1,0 +1,7 @@
+module example::proof_proposal where
+  total fn double (n : Int) : Int = n + n
+
+  @[propose("refl")]
+  theorem double_twice (n : Int) : double n = 2 * n := by { simp }
+
+  total fn main : Int = double 2

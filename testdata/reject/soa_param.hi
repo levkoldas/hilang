@@ -1,0 +1,5 @@
+module reject::soa_param where
+  @[layout(soa)]
+  structure Pair (a : Type) where
+    first : a
+    second : a

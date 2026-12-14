@@ -1,0 +1,18 @@
+module example::causal_counterfactual where
+  @[open] import std::option
+  @[open] import std::dist
+
+  /// Smoking and cancer, confounded by a gene.
+  @[counterfactual(0, 1, 0, 100)]
+  total fn smokingSeen (doSmoke : Option Int) : Nat ! {Prob}
+    = let ug = sample (Bernoulli 300) in
+      let us = sample (Bernoulli 700) in
+      let uv = sample (Bernoulli 200) in
+      let uc = sample (Bernoulli 200) in
+      let gene = ug in
+      let smoke = mechanism doSmoke (if gene = 1 then us else uv) in
+      let cancer = if (gene = 1 && smoke = 1) || uc = 1 then 1 else 0 in
+      let u = condition (smoke = 1 && cancer = 1) in
+      cancer
+
+  fn main : Int = 0

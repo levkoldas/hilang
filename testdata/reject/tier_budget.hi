@@ -1,0 +1,5 @@
+module reject::tier_budget where
+  effect Tier { tier : String -> Int -> Int -> Int -> Int; object : String -> Int -> Int; access : String -> String -> Int -> Int; budget : Int -> Int -> Int }
+
+  total fn slow : Int
+    = let a = perform tier("dram", 100, 64, 10) in let b = perform tier("nvm", 1000, 1024, 50) in let c = perform object("log", 200) in let d = perform access("load", "log", 50000) in perform budget(10, 1)

@@ -1,0 +1,11 @@
+/// a* b and a* claimed equal: grammar-equiv-check finds b in one only.
+module example::grammar_differ where
+  @[open] import std::grammar
+
+  total fn withB : Grammar
+    = { start := "A", rules := Cons { lhs := "A", rhs := Cons (Tok "a") (Cons (NonTerm "A") Nil) } (Cons { lhs := "A", rhs := Cons (Tok "b") Nil } Nil) }
+
+  total fn withoutB : Grammar
+    = { start := "A", rules := Cons { lhs := "A", rhs := Cons (Tok "a") (Cons (NonTerm "A") Nil) } (Cons { lhs := "A", rhs := Nil } Nil) }
+
+  total fn claim : Equivalence = { left := withB, right := withoutB }

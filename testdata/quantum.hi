@@ -1,0 +1,6 @@
+module example::bell where
+  @[open] import std::quantum
+
+  /// A Bell pair: H on the first qubit, then CNOT onto the second.
+  total fn bell (1 a : Qubit) (1 b : Qubit) : Qubits ! {Quantum}
+    = let a1 = perform h(a) in perform cnot(a1, b)

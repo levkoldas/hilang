@@ -1,0 +1,57 @@
+module example::typelevel where
+  @[open] import std::list
+  @[open] import std::lens
+
+  structure Point where
+    x : Int
+    y : Int
+
+  /// A pixel can stand wherever a point is expected: it has a point's
+  /// fields, and more.
+  @[subtype(Point)]
+  structure Pixel where
+    x : Int
+    y : Int
+    color : Nat
+
+  total fn getX (p : Point) : Int = p.x
+
+  total fn setX (p : Point) (v : Int) : Point = Point.mk v p.y
+
+  total fn xLens : Lens Point Int = Lens.mk getX setX
+
+  /// A shear and its inverse: a reversible state update.
+  @[reversible(unshear)]
+  total fn shear (p : Point) : Point = Point.mk (p.x + p.y) p.y
+
+  total fn unshear (p : Point) : Point = Point.mk (p.x - p.y) p.y
+
+  /// Integers as pairs (a, b) standing for a − b: pairs with the same
+  /// difference are equal, and the difference respects the quotient.
+  total fn sameDiff (a : Int) (b : Int) (c : Int) (d : Int) : Bool = a + d = b + c
+
+  @[quotient(sameDiff)]
+  total fn diff (a : Int) (b : Int) : Int = a - b
+
+  total fn len (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + len ys
+
+  total fn app (xs : List Int) (zs : List Int) : List Int
+    = match xs with
+      | Nil => zs
+      | Cons y ys => Cons y (app ys zs)
+
+  total fn rev (xs : List Int) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => app (rev ys) (Cons y Nil)
+
+  /// The lengths of every suffix, summed: quadratic in the input's length.
+  total fn suffixes (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => len ys + suffixes ys
+
+  fn main : Int = diff 7 2 + len (rev (Cons 1 (Cons 2 Nil))) + suffixes Nil

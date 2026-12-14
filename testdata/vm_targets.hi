@@ -1,0 +1,13 @@
+module example::vm_targets where
+  /// One program for the virtual targets (§20.2): `@[wasm]` and `@[ebpf]`
+  /// ask for its WebAssembly module and its eBPF program, both built by
+  /// the native backend and validated before they are emitted.
+  total fn mix (a : Int) (b : Int) : Int = (a *% 31 +% b) ^ (a >> 3)
+
+  total fn fold (i : Int) (n : Int) (acc : Int) : Int
+    decreases n - i
+    = if i ≥ n then acc else fold (i + 1) n (mix acc i)
+
+  @[wasm]
+  @[ebpf]
+  total fn main (n : Int) : Int = fold 0 (n % 16) 7 % 256

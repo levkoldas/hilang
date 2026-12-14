@@ -1,0 +1,17 @@
+module example::agent_hole where
+  @[open] import std::agent
+
+  total fn box : Toolbox
+    = { tools := Cons { name := "search", caps := Cons "read_web" Nil, policy := Allow, readOnly := true, trustedOutput := false }
+          (Cons { name := "pay", caps := Cons "money" Nil, policy := Allow, readOnly := false, trustedOutput := true } Nil),
+        admit := Cons FromUser (Cons FromModel Nil),
+        approved := Cons "read_web" Nil }
+
+  // The refund hole admits payments, but a proposed message is sent.
+  @[grants(money)]
+  total fn refund (amount : Int) : Unit ! {Agent}
+    = let p = perform propose(Cons Pays Nil) in
+      match p with
+      | Pay who n => perform execute(Pay who n)
+      | Send to msg => perform execute(Send to msg)
+      | Search q => ()

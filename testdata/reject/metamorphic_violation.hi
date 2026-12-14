@@ -1,0 +1,8 @@
+module reject::metamorphic_violation where
+  @[open] import std::list
+
+  @[metamorphic(permute)]
+  total fn firstOrZero (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => y

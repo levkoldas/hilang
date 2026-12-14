@@ -1,0 +1,11 @@
+module example::pcc where
+  total fn mix (a : Int) (b : Int) : Int = if a < b then a * 3 + b else b - a
+
+  total fn sum (n : Nat) : Int
+    decreases n
+    = if n = 0 then 0 else n + sum (n - 1)
+
+  /// The release entry: its machine code must check against its typed
+  /// interface, and ships with the proof-carrying-code note.
+  @[pcc]
+  fn main (n : Int) : Int = mix n 3 + sum 10

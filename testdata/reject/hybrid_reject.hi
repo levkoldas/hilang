@@ -1,0 +1,90 @@
+module example::hybrid_reject where
+  @[open] import std::analog
+
+  total fn growth (x : Int) : Int = 500 * x
+
+  // Rejected by hybrid-type-check: the transition targets mode 2, which is not declared.
+  total fn undeclared : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 2, threshold := 5 } Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  // Rejected by zero-crossing-verify: x never reaches 50 on the horizon, so the transition never fires.
+  total fn dead : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 1, threshold := 50 } Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  // Rejected by ode-refine-check: x reaches e² ≈ 7.39, above the bound 6.
+  total fn overshoot : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 1, threshold := 5 } Nil,
+        bounds := Cons { lo := 0, hi := 6 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  // Rejected by clock-domain-verify: 100 Hz to 50 Hz without a synchronizer.
+  total fn unsynchronized : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 1, threshold := 5 } Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := false } Nil,
+        tolerance := 5000 }
+
+  // Rejected by ams-semantic-check: a horizon of 0.
+  total fn instant : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 0,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 10, hi := 20 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  // Rejected by reachability-verify: x passes through [7, 9].
+  total fn unsafe : Hybrid
+    = { rhs := growth,
+        initial := 1,
+        horizon := 4,
+        modes := Cons 0 (Cons 1 Nil),
+        transitions := Cons { src := 0, dst := 1, threshold := 5 } Nil,
+        bounds := Cons { lo := 0, hi := 8 } Nil,
+        unsafe := Cons { lo := 7, hi := 9 } Nil,
+        clocks := Cons { domain := 0, hertz := 100 } (Cons { domain := 1, hertz := 50 } Nil),
+        crossings := Cons { src := 0, dst := 1, synchronized := true } Nil,
+        tolerance := 5000 }
+
+  total fn run (u : Unit) : Unit ! {Analog}
+    = let r0 = perform hybrid(undeclared) in
+      let r1 = perform hybrid(dead) in
+      let r2 = perform hybrid(overshoot) in
+      let r3 = perform hybrid(unsynchronized) in
+      let r4 = perform hybrid(instant) in
+      perform hybrid(unsafe)

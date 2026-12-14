@@ -1,0 +1,35 @@
+/// Timely and differential dataflow (§25.5): the operator graph and the
+/// execution a program records, as data. The dataflow passes track
+/// progress with pointstamps, check that every differential update is
+/// consumed exactly once and grade incremental work.
+module std::dataflow where
+  @[open] import std::list
+
+  /// An operator and the operators whose output it reads; `feedback`
+  /// operators advance the loop counter.
+  structure Operator where
+    name : String
+    inputs : List String
+    feedback : Bool
+
+  /// One step of an execution.
+  data FlowStep where
+    // A record in flight from one operator to another at an epoch.
+    Message : String -> String -> Nat -> FlowStep
+    // The record at an operator and epoch consumed.
+    Deliver : String -> Nat -> FlowStep
+    // The operator told that the epoch is complete.
+    Notify : String -> Nat -> FlowStep
+    // An update of a collection's key by a difference at an epoch.
+    Update : String -> String -> Int -> Nat -> FlowStep
+    // The update of a collection's key at an epoch consumed.
+    Take : String -> String -> Nat -> FlowStep
+    // Iteration n changed these keys of a collection of so many keys.
+    Iteration : Nat -> List String -> Nat -> FlowStep
+
+  structure Dataflow where
+    operators : List Operator
+    steps : List FlowStep
+
+  /// `run d` declares the dataflow a program executes (`dataflow<Timestamp>`).
+  effect Flow { run : Dataflow -> Unit }

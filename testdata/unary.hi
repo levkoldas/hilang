@@ -1,0 +1,4 @@
+module example::unary where
+
+  total fn run (n : Int) : Int
+    = if ¬(n ≡ 5) then -(n - 7) else 7

@@ -1,0 +1,101 @@
+/// Real-time systems and streams (§38.3): `criticality<L>`,
+/// `stream<R, B, C>` and the Time grade.
+///
+/// A program declares its mixed-criticality task set, the scheduler it
+/// runs under, its operating modes, the arrivals its environment
+/// guarantees, the zero crossings of its continuous signals, its
+/// synchronous-dataflow channels with their rates, capacities and
+/// overflow strategies, and its clocks. The compiler proves the task set
+/// schedulable (AMC-rtb under fixed priorities, EDF-VD under EDF), carries
+/// the hyperperiod schedule as a validated artifact, checks the stream
+/// rates and buffers, and lowers each channel's backpressure protocol to
+/// HILANG code. Times are in microseconds.
+module std::rt where
+  @[open] import std::list
+
+  /// The criticality level of a task.
+  data Criticality where
+    Lo : Criticality
+    Hi : Criticality
+
+  /// The scheduler of a task set.
+  data Scheduler where
+    // Preemptive fixed priorities, deadline monotonic, analysed with
+    // AMC-rtb.
+    FixedPriority : Scheduler
+    // EDF with virtual deadlines for the HI tasks in LO mode.
+    EdfVd : Scheduler
+
+  /// A sporadic task: minimum inter-arrival time (period), constrained
+  /// deadline, WCET in LO and HI mode, the costs of its control-flow paths
+  /// (each a list of block costs) and the budget a timing enforcer gives
+  /// it (0: not enforced).
+  structure RtTask where
+    name : String
+    level : Criticality
+    period : Nat
+    deadline : Nat
+    wcetLo : Nat
+    wcetHi : Nat
+    paths : List (List Int)
+    budget : Nat
+
+  /// An operating mode and the tasks it runs.
+  structure Mode where
+    name : String
+    tasks : List String
+
+  /// A continuous signal x' = rate (milli-units per µs) from init, whose
+  /// crossing of threshold must happen within bound µs.
+  structure Crossing where
+    signal : String
+    init : Int
+    rate : Int
+    threshold : Int
+    bound : Nat
+
+  /// What a full channel does with a new token.
+  data Overflow where
+    // The producer waits: no token is lost.
+    Block : Overflow
+    // The oldest token is dropped.
+    DropOldest : Overflow
+    // The program fails.
+    Fail : Overflow
+
+  /// A synchronous-dataflow channel: tokens per firing of its producer and
+  /// consumer, initial tokens, capacity and overflow strategy; a lossless
+  /// channel must not drop.
+  structure Channel where
+    source : String
+    sink : String
+    produced : Nat
+    consumed : Nat
+    initial : Nat
+    capacity : Nat
+    overflow : Overflow
+    lossless : Bool
+
+  /// A signal sampled every so many ticks of its base clock.
+  structure Clock where
+    signal : String
+    base : String
+    every : Nat
+
+  effect RealTime {
+    scheduler : Scheduler -> Unit;
+    task : RtTask -> Unit;
+    // The environment guarantees the named task arrives at most once
+    // every so many µs.
+    arrival : String -> Nat -> Unit;
+    mode : Mode -> Unit;
+    // A transition between two modes.
+    transition : String -> String -> Unit;
+    crossing : Crossing -> Unit;
+    channel : Channel -> Unit;
+    clock : Clock -> Unit;
+    // Two signals that must be synchronous.
+    sync : String -> String -> Unit;
+    // The tokens the channel buffers may hold in total.
+    memory : Nat -> Unit
+  }

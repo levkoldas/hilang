@@ -1,0 +1,12 @@
+module example::ppl_dependent where
+  @[open] import std::dist
+
+  /// rain and wet are not independent: wet reads rain.
+  @[independent(rain, wet)]
+  total fn weather : Nat ! {Prob}
+    = let rain = sample (Bernoulli 300) in
+      let wet = sample (if rain = 1 then Bernoulli 900 else Bernoulli 100) in
+      rain
+
+  fn main : Int
+    = int_of_float (handle enumerate with real weather)

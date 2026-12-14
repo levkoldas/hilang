@@ -1,0 +1,9 @@
+module reject::refcap_alias where
+  @[open] import std::refcap
+
+  @[actor]
+  effect Worker { job : Iso Int -> Int }
+
+  fn twice (n : Int) : Int =
+    let buf = Iso.mk n in
+    perform job(buf) + perform job(buf)

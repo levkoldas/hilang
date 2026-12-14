@@ -1,0 +1,8 @@
+module reject::opaque_ctor where
+  @[opaque(mkPos, getPos)]
+  structure Pos where
+    val : {v : Int | v > 0}
+
+  total fn mkPos (x : {v : Int | v > 0}) : Pos = Pos.mk x
+  total fn getPos (p : Pos) : Int = p.val
+  total fn client : Int = getPos (Pos.mk 5)

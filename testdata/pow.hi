@@ -1,0 +1,4 @@
+module example::pow where
+
+  total fn run (n : Int) : Int
+    = (n ** 2) + (2 ** 3)

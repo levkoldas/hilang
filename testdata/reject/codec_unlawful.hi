@@ -1,0 +1,11 @@
+/// A codec without its round-trip law: codec-law-check rejects the
+/// instance.
+module example::codec_unlawful where
+  @[open] import std::codec
+
+  structure Reversed where
+    reversed : List Int
+
+  instance reversedCodec : Codec Reversed where
+    encode xs = { reversed := reverse xs }
+    decode r = reverse r.reversed

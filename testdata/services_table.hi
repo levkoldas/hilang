@@ -1,0 +1,43 @@
+/// Typed dataframe queries (§21.5): orders and regions are tables of
+/// structure rows, so every column is a typed field; the queries are
+/// ordinary functions the compiler fuses into single loops.
+module example::services_table where
+  @[open] import std::table
+
+  @[key(id)]
+  structure Order where
+    id : Int
+    zone : Int
+    amount : Int
+
+  @[key(code)]
+  structure Zone where
+    code : Int
+    manager : Int
+
+  total fn orders : Table Order
+    = fromRows (Cons { id := 1, zone := 1, amount := 30 } (Cons { id := 2, zone := 2, amount := 50 }
+        (Cons { id := 3, zone := 1, amount := 70 } (Cons { id := 4, zone := 3, amount := 10 } Nil))))
+
+  total fn zones : Table Zone
+    = fromRows (Cons { code := 1, manager := 11 } (Cons { code := 2, manager := 12 } (Cons { code := 3, manager := 13 } Nil)))
+
+  /// Revenue of big orders per zone.
+  total fn totals : List Group
+    = sumBy (fn (o : Order) => o.zone) (fn (o : Order) => o.amount) (select (fn (o : Order) => o.amount > 20) orders)
+
+  /// The amounts of big orders.
+  total fn bigAmounts : Table Int
+    = project (fn (o : Order) => o.amount) (select (fn (o : Order) => o.amount > 20) orders)
+
+  /// Every order with its zone's manager.
+  total fn staffed : Table (Joined Order Zone)
+    = joinOn (fn (o : Order) => o.zone) (fn (z : Zone) => z.code) orders zones
+
+  /// Zone 1's revenue (100) plus the number of staffed orders (4), less
+  /// the big amounts' count (3).
+  total fn main : Int
+    = let zone1 = (match totals with
+        | Nil => 0
+        | Cons g more => g.groupSum) in
+      zone1 + rowCount staffed - rowCount bigAmounts

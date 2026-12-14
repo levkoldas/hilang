@@ -1,0 +1,6 @@
+module example::region_overlap where
+  @[open] import std::shape
+
+  // The pieces [0, 30) and [25, 50) overlap.
+  total fn grid : Unit ! {Regions}
+    = perform partition({ name := "cells", size := 50, pieces := Cons { lo := 0, hi := 30 } (Cons { lo := 25, hi := 50 } Nil) })

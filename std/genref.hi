@@ -1,0 +1,33 @@
+/// Generational references (IMPLEMENTATION.md §14.3): non-linear aliases
+/// into storage whose slots are freed and reused. A generation table
+/// holds one generation per slot; a reference records its slot and the
+/// generation it was taken at, its epoch. Freeing a slot increments its
+/// generation, so every alias taken before is stale, and reading through
+/// a stale reference traps with exit status 79 (choices.md C2) instead of
+/// reading the slot's new occupant. Generations only grow: `genFree` is
+/// the only write to a table and adds one with checked arithmetic, so an
+/// epoch never comes back. The generational-ref pass checks that no other
+/// code writes a table and removes the check wherever the reference was
+/// taken from the same table value it reads (no free can lie between).
+module std::genref where
+  /// A reference to slot `slot`, valid while the slot's generation is
+  /// `gen`.
+  structure GenRef where
+    slot : Int
+    gen : Int
+
+  /// A generation table of n slots, all at generation 0.
+  total fn generations (n : Nat) : Array Int = array_new n 0
+
+  /// A reference to slot s at its current generation.
+  total fn genRef (gens : Array Int) (s : Int) : GenRef = GenRef.mk s (array_get gens s)
+
+  /// Frees slot s: every reference taken to it so far becomes stale.
+  total fn genFree (1 gens : Array Int) (s : Int) : Array Int = array_set gens s (array_get gens s + 1)
+
+  /// Whether r is still valid in gens.
+  total fn genLive (gens : Array Int) (r : GenRef) : Bool = array_get gens r.slot = r.gen
+
+  /// The element of vals at r's slot; traps (exit 79) when r is stale.
+  total fn genGet (gens : Array Int) (vals : Array a) (r : GenRef) : a
+    = generation_check (array_get gens r.slot) r.gen (array_get vals r.slot)

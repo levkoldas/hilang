@@ -1,0 +1,13 @@
+module example::agent_atomic where
+  @[open] import std::agent
+
+  total fn box : Toolbox
+    = { tools := Cons { name := "search", caps := Cons "read_web" Nil, policy := Allow, readOnly := true, trustedOutput := false }
+          (Cons { name := "pay", caps := Cons "money" Nil, policy := Allow, readOnly := false, trustedOutput := true } Nil),
+        admit := Cons FromUser (Cons FromModel Nil),
+        approved := Cons "read_web" Nil }
+
+  // When the credit fails the debit stays: the abort leaves it.
+  total fn transfer (ok : Bool) : Unit ! {Agent}
+    = let a = perform commit("debit") in
+      if ok then perform commit("credit") else perform abort("transfer")

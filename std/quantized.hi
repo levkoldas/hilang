@@ -1,0 +1,48 @@
+/// Quantized numbers: `Quantized T bits Scheme eps` is a value of T held as
+/// a bits-wide signed integer code under the quantization scheme Scheme,
+/// within eps of the value it stands for. `quantize` saturates an Int to
+/// the code range [qmin bits, qmax bits]: exact (eps = 0) inside it.
+module std::quantized where
+  @[open] import std::nat
+
+  /// Quantization schemes.
+  data Saturating where
+    SaturatingScheme : Saturating
+
+  data Quantized (T : Type) (bits : Nat) (Scheme : Type) (eps : Nat) where
+    Quant : Int -> Quantized T bits Scheme eps
+
+  /// 2^n.
+  total fn pow2 (n : Nat) : {v : Int | v ≥ 1}
+    decreases n
+    = if n = 0 then 1 else 2 * pow2 (n - 1)
+
+  /// The least and greatest code of a bits-wide signed integer (a width
+  /// of 0 holds what a width of 1 does).
+  total fn qmin (bits : Nat) : Int = 0 - pow2 (pred bits)
+  total fn qmax (bits : Nat) : Int = pow2 (pred bits) - 1
+
+  /// The code a quantized value holds.
+  total fn code (q : Quantized t bits s eps) : Int
+    = match q with
+      | Quant c => c
+
+  /// x saturated to the bits-wide code range.
+  total fn quantize (bits : Nat) (x : Int) : Quantized Int bits Saturating 0
+    = Quant (if x < qmin bits then qmin bits else if x > qmax bits then qmax bits else x)
+
+  /// The value a quantized Int stands for.
+  total fn dequantize (q : Quantized Int bits s eps) : Int = code q
+
+  /// The same code at a wider width (always representable).
+  total fn widen (q : Quantized t bits s eps) : Quantized t (bits + 1) s eps
+    = match q with
+      | Quant c => Quant c
+
+  // Laws: codes stay in range, quantization is exact in range, and
+  // widening keeps the value.
+  theorem qmin_le_qmax (bits : Nat) : qmin bits ≤ qmax bits := by { simp }
+  theorem quantize_ge_min (bits : Nat) (x : Int) : qmin bits ≤ code (quantize bits x) := by { simp }
+  theorem quantize_le_max (bits : Nat) (x : Int) : code (quantize bits x) ≤ qmax bits := by { simp }
+  theorem quantize_exact (bits : Nat) (x : Int) : x < qmin bits ∨ x > qmax bits ∨ dequantize (quantize bits x) = x := by { simp }
+  theorem widen_keeps (bits : Nat) (q : Quantized Int bits Saturating 0) : dequantize (widen q) = dequantize q := by { induction q }

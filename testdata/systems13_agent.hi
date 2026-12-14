@@ -1,0 +1,54 @@
+module example::systems13_agent where
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::synth
+
+  total fn ex (a : Int) (b : Int) (out : Int) : Example = Example.mk (Cons a (Cons b Nil)) out
+
+  /// An agent proposed x * y and x - y for an adder; hirepair repairs them
+  /// from their counterexamples.
+  total fn addTask : Problem
+    = Problem.mk "adder" 2 (Cons PAdd (Cons PSub (Cons PMul Nil)))
+        (Cons (ex 1 2 3) (Cons (ex 5 0 5) Nil)) Nil None
+        (Cons (Mul (X 0) (X 1)) (Cons (Sub (X 0) (X 1)) (Cons (Add (X 0) (X 1)) Nil)))
+
+  /// The absolute value, specified as a relation and synthesized by CEGIS.
+  total fn absSpec (xs : List Int) (y : Int) : Bool
+    = match xs with
+      | Cons x Nil => y ≥ 0 && (y = x || y = 0 - x)
+      | _ => false
+
+  total fn absTask : Spec
+    = Spec.mk (Problem.mk "absval" 1 (Cons PIte (Cons PSub (Cons (PConst 0) Nil)))
+        (Cons (Example.mk (Cons 3 Nil) 3) Nil) Nil None Nil) absSpec 6 6
+
+  /// x = 0 + 1 + … + (i - 1), planned with its invariant 2x = i(i - 1).
+  total fn sumInit (n : Int) : List Int = Cons 0 (Cons 0 Nil)
+
+  total fn sumStep (n : Int) (s : List Int) : List Int
+    = match s with
+      | Cons x (Cons i Nil) => Cons (x + i) (Cons (i + 1) Nil)
+      | _ => s
+
+  total fn sumGuard (n : Int) (s : List Int) : Bool
+    = match s with
+      | Cons x (Cons i Nil) => i < n
+      | _ => false
+
+  total fn sumInv (n : Int) (s : List Int) : Bool
+    = match s with
+      | Cons x (Cons i Nil) => 2 * x = i * (i - 1) && 0 ≤ i && i ≤ n
+      | _ => false
+
+  total fn sumPost (n : Int) (s : List Int) : Bool
+    = match s with
+      | Cons x (Cons i Nil) => 2 * x = n * (n - 1)
+      | _ => false
+
+  total fn sumPlan : Plan = Plan.mk 2 sumInit sumStep sumGuard sumInv sumPost 6
+
+  /// A rule learned from agent traces, admitted on its proof.
+  @[learned(42)]
+  theorem add_monotone (a : Int) (b : Int) (c : Int) (h : {p : Prop | a ≤ b}) : a + c ≤ b + c := by { omega }
+
+  fn main : Int = 0

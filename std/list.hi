@@ -1,0 +1,151 @@
+/// Finite lists.
+module std::list where
+  @[open] import std::option
+  @[open] import std::ord
+
+  data List (a : Type) where
+    Nil : List a
+    Cons : a -> List a -> List a
+
+  /// The number of elements.
+  total fn length (xs : List a) : Nat
+    = match xs with
+      | Nil => 0
+      | Cons y ys => 1 + length ys
+
+  /// The list of f applied to each element.
+  total fn map (f : a -> b) (xs : List a) : List b
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => Cons (f y) (map f ys)
+
+  /// The elements satisfying p, in order.
+  total fn filter (p : a -> Bool) (xs : List a) : List a
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => if p y then Cons y (filter p ys) else filter p ys
+
+  /// Left fold: f (… (f z x₁) …) xₙ.
+  total fn foldl (f : b -> a -> b) (z : b) (xs : List a) : b
+    = match xs with
+      | Nil => z
+      | Cons y ys => foldl f (f z y) ys
+
+  /// Right fold: f x₁ (… (f xₙ z)).
+  total fn foldr (f : a -> b -> b) (z : b) (xs : List a) : b
+    = match xs with
+      | Nil => z
+      | Cons y ys => f y (foldr f z ys)
+
+  /// xs followed by ys.
+  total fn append (xs : List a) (ys : List a) : List a
+    = match xs with
+      | Nil => ys
+      | Cons y rest => Cons y (append rest ys)
+
+  /// The elements in reverse order, onto acc.
+  total fn reverseOnto (xs : List a) (acc : List a) : List a
+    = match xs with
+      | Nil => acc
+      | Cons y ys => reverseOnto ys (Cons y acc)
+
+  /// The elements in reverse order.
+  total fn reverse (xs : List a) : List a = reverseOnto xs Nil
+
+  /// The first element, if any.
+  total fn head (xs : List a) : Option a
+    = match xs with
+      | Nil => None
+      | Cons y ys => Some y
+
+  /// The sum of a list of integers.
+  total fn sum (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => y + sum ys
+
+  /// Whether some element satisfies p.
+  total fn anyOf (p : a -> Bool) (xs : List a) : Bool
+    = match xs with
+      | Nil => false
+      | Cons y ys => if p y then true else anyOf p ys
+
+  /// Whether every element satisfies p.
+  total fn allOf (p : a -> Bool) (xs : List a) : Bool
+    = match xs with
+      | Nil => true
+      | Cons y ys => if p y then allOf p ys else false
+
+  /// Whether x is an element.
+  total fn elem [e : Eq a] (x : a) (xs : List a) : Bool
+    = match xs with
+      | Nil => false
+      | Cons y ys => if eq x y then true else elem x ys
+
+  /// x inserted into a sorted list before the first larger element.
+  total fn insertSorted [o : Ord a] (x : a) (xs : List a) : List a
+    = match xs with
+      | Nil => Cons x Nil
+      | Cons y ys => if le x y then Cons x (Cons y ys) else Cons y (insertSorted x ys)
+
+  /// The elements in ascending order (insertion sort; stable).
+  total fn sort [o : Ord a] (xs : List a) : List a
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => insertSorted y (sort ys)
+
+  /// The first n elements.
+  total fn take (n : Nat) (xs : List a) : List a
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => if n = 0 then Nil else Cons y (take (n - 1) ys)
+
+  /// All but the first n elements.
+  total fn dropFirst (n : Nat) (xs : List a) : List a
+    = match xs with
+      | Nil => Nil
+      | Cons y ys => if n = 0 then Cons y ys else dropFirst (n - 1) ys
+
+  /// n copies of x.
+  total fn replicate (n : Nat) (x : a) : List a
+    decreases n
+    = if n = 0 then Nil else Cons x (replicate (n - 1) x)
+
+  instance eqList [e : Eq a] : Eq (List a) where
+    eq xs ys = match xs with
+      | Nil => (match ys with
+        | Nil => true
+        | Cons z zs => false)
+      | Cons x rest => (match ys with
+        | Nil => false
+        | Cons y more => if eq x y then eq rest more else false)
+
+  /// Function composition: compose f g x = f (g x).
+  total fn compose (f : b -> c) (g : a -> b) (x : a) : c = f (g x)
+
+  // Laws, proved by induction on the list.
+  theorem append_nil (xs : List Int) : append xs Nil = xs := by { induction xs }
+  theorem append_assoc (xs : List Int) (ys : List Int) (zs : List Int) : append (append xs ys) zs = append xs (append ys zs) := by { induction xs }
+  theorem length_append (xs : List Int) (ys : List Int) : length (append xs ys) = length xs + length ys := by { induction xs }
+  @[law] theorem map_fusion (f : Int -> Int) (g : Int -> Int) (xs : List Int) : map f (map g xs) = map (compose f g) xs := by { induction xs }
+
+  /// How many times z occurs in xs.
+  total fn occurrences (z : Int) (xs : List Int) : Int
+    = match xs with
+      | Nil => 0
+      | Cons y ys => (if y = z then 1 else 0) + occurrences z ys
+
+  /// Whether xs is in non-decreasing order.
+  total fn isSorted (xs : List Int) : Bool
+    = match xs with
+      | Nil => true
+      | Cons y ys => (match ys with
+        | Nil => true
+        | Cons z zs => if y ≤ z then isSorted ys else false)
+
+  // Insertion sort (at Int) permutes its input and orders it.
+  theorem occurrences_insert (z : Int) (x : Int) (xs : List Int) : occurrences z (insertSorted ordInt x xs) = occurrences z (Cons x Nil) + occurrences z xs := by { induction xs }
+  theorem sort_permutes (z : Int) (xs : List Int) : occurrences z (sort ordInt xs) = occurrences z xs := by { induction xs; simp occurrences_insert }
+  theorem sorted_insert (x : Int) (xs : List Int) : isSorted (insertSorted ordInt x xs) = isSorted xs := by { induction xs }
+  theorem sort_sorted (xs : List Int) : isSorted (sort ordInt xs) = true := by { induction xs; simp sorted_insert }
+

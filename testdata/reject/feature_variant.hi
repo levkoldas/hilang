@@ -1,0 +1,24 @@
+module example::feature_variant where
+  data Feat where
+    Os : Feat
+    Net : Feat
+    Fs : Feat
+    Ram : Feat
+
+  data Kind where
+    Optional : Kind
+    Or : Kind
+
+  data Cond where
+    Has : Feat -> Cond
+
+  effect Feature { root : Feat -> Int; feat : Feat -> Feat -> Kind -> Int; code : (Int -> Int) -> Cond -> Int; select : List Feat -> Int }
+
+  total fn store (k : Int) : Int = k * 3
+
+  // Logging is present with networking, but writes through the file
+  // system, which a variant with a RAM disk lacks.
+  total fn netlog (k : Int) : Int = store k + 1
+
+  total fn product : Int
+    = let a = perform root(Os) in let b = perform feat(Net, Os, Optional) in let c = perform feat(Fs, Os, Or) in let d = perform feat(Ram, Os, Or) in let e = perform code(netlog, Has Net) in let f = perform code(store, Has Fs) in perform select(Cons Net Nil)

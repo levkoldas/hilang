@@ -1,0 +1,22 @@
+module example::fed where
+  @[open] import std::federated
+
+  total fn secure : Round = Round.mk 10 3 0 1000 1100 6 false NoFilter SumAgg
+  total fn robustRound : Round = Round.mk 10 0 2 1000 1100 0 false TrimmedMean MeanAgg
+
+  fn training : () ! {Federated}
+    = let p0 = perform broadcast(secure) in
+      let p1 = perform train(secure) in
+      let p2 = perform clipUpdates(secure) in
+      let p3 = perform addNoise(secure) in
+      let p4 = perform upload(secure) in
+      let p5 = perform aggregate(secure) in
+      let p6 = perform broadcast(robustRound) in
+      let p7 = perform train(robustRound) in
+      let p8 = perform clipUpdates(robustRound) in
+      let p9 = perform addNoise(robustRound) in
+      let p10 = perform upload(robustRound) in
+      let p11 = perform aggregate(robustRound) in
+      perform account(Budget.mk 8000 10)
+
+  fn main : Int = 0

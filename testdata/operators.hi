@@ -1,0 +1,4 @@
+module example::operators where
+
+  total fn run (n : Int) : Int
+    = if (n ≠ 5) then (n % 3) else 7

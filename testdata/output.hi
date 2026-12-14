@@ -1,0 +1,3 @@
+module example::output where
+  total fn main : Int
+    = let a = print_int 1234 in let b = print_int (0 - 56) in print_int 0

@@ -1,0 +1,8 @@
+module example::types_quotient where
+  total fn sameDiff (a : Int) (b : Int) (c : Int) (d : Int) : Bool = a + d = b + c
+
+  /// The first component alone distinguishes equal pairs.
+  @[quotient(sameDiff)]
+  total fn first (a : Int) (b : Int) : Int = a
+
+  fn main : Int = 0

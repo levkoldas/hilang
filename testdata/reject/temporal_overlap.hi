@@ -1,0 +1,8 @@
+/// One transaction records two salaries for ann over overlapping valid
+/// times: bitemporal-nonoverlap rejects the second.
+module example::temporal_overlap where
+  @[open] import std::bitemporal
+
+  total fn salaries : Bitemporal Int ValidTime TxTime
+    = History (Cons { key := 1, value := 100, validFrom := 1, validTo := 10, recordedAt := 2 }
+        (Cons { key := 1, value := 120, validFrom := 5, validTo := 20, recordedAt := 2 } Nil))

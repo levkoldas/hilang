@@ -1,0 +1,75 @@
+/// Embedded systems (§18.9): synchronous dataflow equations on clocks,
+/// reactors with their precedences, intermittently powered task chains,
+/// and the error specifications of floating-point functions.
+///
+/// - `perform equation(e)`: a variable defined on a clock from the
+///   variables it reads now and the ones it reads one instant late (`Pre`).
+///   `sync-clock-check` proves every instantaneous read is on the same
+///   clock (or the base clock every clock samples) and no instantaneous
+///   cycle exists.
+/// - `perform reaction(r)`: a reaction with its priority, worst-case time
+///   and the reactions it follows; `reactor-schedule` computes the
+///   deterministic static schedule and its per-tick time bound.
+/// - `perform harvest(h)` and `perform task(t)`: an energy-harvesting
+///   device and its task chain; `intermittent-checkpoint` places the fewest
+///   checkpoints that keep every region within the capacitor and
+///   idempotent under re-execution, and `energy-grade` reports the energy.
+/// - An `FpSpec` constant names a Float function, the ranges of its
+///   arguments and its error tolerance; `fp-check` proves the rounding
+///   error bound in binary64 and `precision-tune` selects the lowest
+///   precision that still meets the tolerance.
+module std::embedded where
+  @[open] import std::list
+
+  /// A read of a variable: in the same instant, or its value one instant
+  /// earlier.
+  data Flow where
+    Now : String -> Flow
+    Pre : String -> Flow
+
+  /// A dataflow equation: the variable, its clock and what it reads.
+  structure Equation where
+    var : String
+    clock : String
+    reads : List Flow
+
+  /// A reaction: its priority (lower runs first among ready reactions),
+  /// worst-case execution time in µs, and the reactions it follows.
+  structure Reaction where
+    name : String
+    priority : Nat
+    wcet : Nat
+    after : List String
+
+  /// A task of an intermittent chain: the energy it uses (µJ) and the
+  /// nonvolatile locations it reads and writes.
+  structure Task where
+    name : String
+    energy : Nat
+    reads : List String
+    writes : List String
+
+  /// The device's capacitor and the energy one checkpoint costs (µJ).
+  structure Harvest where
+    capacitor : Nat
+    checkpoint : Nat
+
+  /// An argument range in thousandths.
+  structure Range where
+    lo : Int
+    hi : Int
+
+  /// The error specification of a Float function of type f: the ranges
+  /// of its arguments, in order, and the absolute error it tolerates, in
+  /// units of 10⁻¹² (picounits).
+  structure FpSpec (f : Type) where
+    function : f
+    ranges : List Range
+    tolerance : Nat
+
+  effect Embedded {
+    equation : Equation -> Unit;
+    reaction : Reaction -> Unit;
+    harvest : Harvest -> Unit;
+    task : Task -> Unit
+  }

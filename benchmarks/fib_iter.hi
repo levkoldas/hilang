@@ -1,0 +1,13 @@
+module bench::fib_iter where
+
+  total fn mix (a : Int) (b : Int) : Int
+    = ((a +% b) ^ (a >> 3)) +% 1
+
+  partial fn fib (n : Int) (a : Int) (b : Int) : Int
+    = if n ≤ 0 then a else fib (n - 1) b (mix a b)
+
+  partial fn outer (r : Int) (n : Int) (acc : Int) : Int
+    = if r ≤ 0 then acc else outer (r - 1) n (acc +% fib n (r & 15) 1)
+
+  partial fn main (k : Int) : Int
+    = outer (40000 +% k) (90 +% (k & 7)) 0 & 255

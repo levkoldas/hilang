@@ -1,0 +1,15 @@
+module example::p4_loop where
+  @[open] import std::p4
+
+  // The ip state goes back to start: the parser can loop.
+  total fn router : Pipeline
+    = { parsers := Cons { name := "main",
+          states := Cons { name := "start", extract := "eth", select := Cons { value := 2048, next := Goto "ip" } Nil, otherwise := Reject }
+            (Cons { name := "ip", extract := "proto", select := Cons { value := 6, next := Accept } Nil, otherwise := Goto "start" } Nil) } Nil,
+        tables := Cons { name := "acl", field := "dst", entries := Nil, otherwise := "allow" } Nil,
+        actions := Cons { name := "allow", body := Cons (Forward 1) Nil } Nil,
+        registers := Nil,
+        policies := Nil,
+        recirculations := 0 }
+
+  total fn dataplane : Unit ! {P4} = perform install(router)

@@ -1,0 +1,18 @@
+/// Session-typed request/reply over a channel (the session operations are
+/// the effect Channel's send and recv, so a program importing this module
+/// does not declare operations of those names itself). The protocol's two roles
+/// are dual (checked where it is declared); each combinator performs
+/// exactly its role's exchanges, so a program using them follows the
+/// protocol by construction.
+module std::session where
+  effect Channel { send : Int -> Int; recv : Int -> Int }
+
+  protocol RequestReply { requester : !Int.?Int.end; responder : ?Int.!Int.end }
+
+  /// Sends the request q and returns the reply.
+  total fn request (c : sess requester) (q : Int) : Int
+    = let sent = perform send(c, q) in perform recv(c)
+
+  /// Receives a request and replies with f applied to it; returns the reply.
+  total fn respond (c : sess responder) (f : Int -> Int) : Int
+    = let q = perform recv(c) in perform send(c, f q)
