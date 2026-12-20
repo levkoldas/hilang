@@ -1,6 +1,9 @@
+// expect-error: E.PASS kernel-code=domain-rt line=8 message="flight: budget 3 of ctl is below its WCET 4"
 module example::rt_budget where
   @[open] import std::rt
 
-  // The enforcer gives ctl 3 µs, below its 4 µs HI WCET.
+  // The enforcer gives ctl 3 µs, below its 4 µs HI WCET. (ctl's arrivals
+  // are bounded, so the rely-guarantee check is not what rejects it.)
   total fn flight : Unit ! {RealTime}
-    = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Nil, budget := 3 })
+    = let a = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Nil, budget := 3 }) in
+      perform arrival("ctl", 10)

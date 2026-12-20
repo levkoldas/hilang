@@ -157,12 +157,16 @@ const (
 	// yields its result.
 	OpSpawn
 	OpJoin
-	// OpFence orders all earlier memory accesses before all later ones.
+	// OpFence orders all earlier memory accesses before all later ones;
+	// with Target fenceIO, device (MMIO) accesses too: mmio_barrier
+	// (x86-64 mfence, AArch64 dsb sy, RISC-V fence iorw,iorw).
 	OpFence
 	// OpVector runs the vector program Target over D elements (a multiple
 	// of the target CPU's lane count, vectorLanes): destination A, sources
 	// B and C (C may be a broadcast scalar); a reduction has no destination
-	// A and yields its result in Dst. See vector.go.
+	// A and yields its result in Dst, and may read its sources with
+	// strides (decodeStridedProgram); an ordered binary64 fold starts
+	// from the value A and yields its result in Dst. See vector.go.
 	OpVector
 	// IEEE-754 binary64 arithmetic. A float value is a 64-bit word, its
 	// bit pattern; the register allocator keeps values that only float
@@ -219,6 +223,46 @@ const (
 	// validator treats it as a no-op; only dead-code elimination keeps
 	// it (array_prefetch, prefetch-place).
 	OpPrefetch
+	// OpMMIORead loads the B-byte (1, 2, 4 or 8) device register at
+	// address A, zero-extended; OpMMIOWrite stores the low B bytes of C
+	// there (core mmio.go). Both are volatile: one access of exactly that
+	// width, never removed, duplicated, merged, speculated or reordered
+	// with another device access, a fence or a call. Only freestanding
+	// x86-64, AArch64 and RISC-V programs have them.
+	OpMMIORead
+	OpMMIOWrite
+	// OpFuncAddr yields the code address of the function named by
+	// Target: a PC-relative address computation (x86-64 lea, AArch64
+	// adrp+add, RISC-V auipc+addi), the function's table index on Wasm.
+	// The function is address-taken: an indirect call may enter it, so
+	// under IBT it starts with endbr64.
+	OpFuncAddr
+	// OpCallIndirect calls the code address A with Args under the
+	// signature its Target spells ("(int, float) -> int", sigText): a
+	// call to an unknown function, which may read and write any memory,
+	// perform any effect its caller's row allows and exit.
+	OpCallIndirect
+	// OpFrameLoad reads, and OpFrameStore writes C to, word A of the
+	// C-word (OpFrameStore: D-word) block of the function's activation
+	// frame whose first word lies B bytes below the frame pointer: the
+	// word at fp − B + 8·A. Each activation has its own frame, which other
+	// activations reach only through an address OpFrameAddr gives. A frame
+	// access exits with trapExitCode unless 0 ≤ A < the block's words.
+	// Only eBPF modules have them: their arrays and boxed values live on
+	// the stack (bpf_stack.go).
+	OpFrameLoad
+	OpFrameStore
+	// OpFrameAddr yields fp − B, the address of the frame word B bytes
+	// below the frame pointer (B a multiple of 8): how an eBPF function
+	// passes a block of its frame to a callee.
+	OpFrameAddr
+	// OpBlockLoad reads, and OpBlockStore writes C to, word A of the
+	// C-word (OpBlockStore: D-word) block whose first word is at address
+	// B: the word at B + 8·A. It exits with trapExitCode unless
+	// 0 ≤ A < the block's words. An eBPF function indexes a block its
+	// caller passed with them.
+	OpBlockLoad
+	OpBlockStore
 )
 
 // PhiArg is the value a phi takes when control arrives from block Pred.
@@ -258,8 +302,10 @@ const (
 	TermExit
 )
 
-// Cond is the predicate of a conditional terminator. CondNZ tests A != 0; the
-// others compare A with B as signed integers.
+// Cond is the predicate of a conditional terminator. CondNZ tests A != 0;
+// CondTestZ and CondTestNZ test the bits A and B share (A & B == 0, != 0),
+// which only instruction selection forms, on targets with a bit-test
+// branch (testbranch.go); the others compare A with B as signed integers.
 type Cond uint8
 
 const (
@@ -270,6 +316,8 @@ const (
 	CondLe
 	CondGt
 	CondGe
+	CondTestZ
+	CondTestNZ
 )
 
 // Term is a block terminator. TermIf transfers control to Then when Cmp holds
@@ -307,10 +355,57 @@ const (
 )
 
 // Signature is a function's calling convention: the class of each
-// parameter, in order, and of the result.
+// parameter, in order, and of the result. C, when set, is the platform's
+// C calling convention the function is called with (ffi.go): a foreign
+// function, or a HILANG function C code calls.
 type Signature struct {
 	Params []Class
 	Result Class
+	C      *CConv
+}
+
+// CConv places a call's arguments and results by the platform's C ABI
+// (System V x86-64, AAPCS64, RISC-V LP64D; cabi.go). The IR arguments
+// are machine words, a C argument becoming one or more of them (a struct
+// by value is its eightbytes).
+type CConv struct {
+	// Locs is each IR argument's location: a color, or −1−k for stack
+	// word k of the outgoing area.
+	Locs []int
+	// Stack is the number of outgoing stack words the call uses,
+	// including RetBuf's.
+	Stack int
+	// Results are the colors the result's words come back in: none for
+	// void, one for a scalar (or a one-word struct), more for a struct
+	// returned in registers, which the call stores at the address of IR
+	// argument RetBuf (kept in its stack word across the call).
+	Results []int
+	RetBuf  int
+	// VectorArgs is, for a variadic call on x86-64, the number of vector
+	// registers the arguments use (passed in AL); −1 otherwise.
+	VectorArgs int
+	// Symbol is a foreign function's C symbol, the target of the call's
+	// relocation (several declarations may name one C function, each a
+	// prototype of it); empty for a function C code calls.
+	Symbol string
+}
+
+// linkSymbol is the symbol a call to target with signature sig is
+// relocated against.
+func (sig Signature) linkSymbol(target string) string {
+	if sig.C != nil && sig.C.Symbol != "" {
+		return sig.C.Symbol
+	}
+	return target
+}
+
+// equal reports whether c and o place everything alike.
+func (c *CConv) equal(o *CConv) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	return c.Stack == o.Stack && c.RetBuf == o.RetBuf && c.VectorArgs == o.VectorArgs && c.Symbol == o.Symbol &&
+		slices.Equal(c.Locs, o.Locs) && slices.Equal(c.Results, o.Results)
 }
 
 // Function is one compiled function in the backend IR.
@@ -320,6 +415,10 @@ type Function struct {
 	// and Result the class of the returned value.
 	Params []Class
 	Result Class
+	// C is set on a function C code calls (a callback, ffi.go): its
+	// parameters arrive by the C ABI, and its prologue and epilogue keep
+	// the registers C's callers expect while giving the body the arena.
+	C      *CConv
 	Blocks []Block
 	Facts  Facts
 	// Lowering decisions, reported by Emit.
@@ -327,10 +426,13 @@ type Function struct {
 	fences, fencesElided, sessionOps    int
 	tensorRewrites, tensorFusions       int
 	tensorSaturated, tensorBudgetHit    int
-	tensorRules                         []string // applied tensor e-graph rules, the build's claims
+	tensorClaims                        []string // tensor-equal payloads (tensor.go), the build's claims
 	// regallocDeleted is the register allocator's witness: per block, the
 	// indices (into the block before allocation) of the Movs it deleted.
 	regallocDeleted [][]int
+	// witness records, while a validated stage runs, the correspondence
+	// its rewrite makes (witness.go); nil otherwise.
+	witness *witnessLog
 	// src is the declaration the function compiles (debug.go).
 	src funcSource
 	// inlines are the calls of source functions inlined into it, and
@@ -347,7 +449,10 @@ type Function struct {
 type Module struct {
 	Entry     string
 	Functions []Function
-	Target    Target
+	// build are the inputs Lower built the module from, which a
+	// constant-result claim re-checks its constant against (constresult.go).
+	build  *buildInputs
+	Target Target
 	// CPU is the target CPU's instruction-set extensions; instruction
 	// selection uses exactly these (cpu.go).
 	CPU Features
@@ -361,18 +466,33 @@ type Module struct {
 	data *dataLayout
 	// rodata is the module's constant pool, the items OpDataAddr names.
 	rodata *rodataPool
+	// argvProbes are the command lines validation runs the entry wrapper
+	// on (entryArgvProbes); nil when the entry reads none.
+	argvProbes [][]string
 	// External maps the functions the module calls but another object
 	// defines (separate compilation) to their signatures; a call to one is
 	// a relocation.
 	External map[string]Signature
 	// Freestanding: no operating system (Options.Freestanding).
 	Freestanding bool
+	// CRuntime: C code is linked in (Options.CRuntime).
+	CRuntime bool
 	// Exports are the functions a library module defines for other
 	// objects (separate.go), and a program's interrupt handlers, which
 	// the startup object's vector table enters.
 	Exports []string
 	// Interrupts are the program's interrupt handlers (freestanding.go).
 	Interrupts []Interrupt
+	// BPF describes an eBPF program for its loader: section, license and
+	// maps (bpf_program.go); nil on other targets.
+	BPF *BPFProgram
+	// bpfStackBefore holds the module's texts while the bpf-stack stage
+	// validates its rewrites: the payload of their claims.
+	bpfStackBefore []byte
+	// clonedFrom names, while a module stage validates its rewrites, the
+	// function each function the stage appended is a clone of (an index
+	// of the functions before the stage).
+	clonedFrom []int
 	// closures counts the closure constructors defunctionalization made
 	// and handlersExpanded the handle expressions inlined.
 	closures, handlersExpanded int
@@ -389,27 +509,27 @@ type moduleEnv struct {
 	heap         bool // the module allocates: reserve the arena
 	profileBytes int  // instrumented: counters at the arena base
 	freestanding bool // no operating system: the startup object's hooks
+	threadAreas  bool // C code is linked: spawn gives each thread a TLS area
 	cpu          Features
 	rf           *regFile // the allocator's register file (debug locations)
 	sigs         map[string]Signature
-	exports      map[string]bool // functions other objects call
+	// indirect are the indirect-branch targets: functions other objects
+	// call and address-taken ones (addressTaken).
+	indirect map[string]bool
 	// flush: the module buffers standard output, so the exits the
 	// encoders make (overflow, arena exhaustion) call hi%flush first.
 	flush bool
 }
 
 func (m *Module) env() moduleEnv {
-	env := moduleEnv{heap: m.Heap, profileBytes: m.profileBytes, freestanding: m.Freestanding, cpu: m.CPU,
-		rf: regFileOf(m), sigs: m.signatures(), exports: make(map[string]bool, len(m.Exports)), flush: m.flushesOutput()}
-	for _, name := range m.Exports {
-		env.exports[name] = true
-	}
+	env := moduleEnv{heap: m.Heap, profileBytes: m.profileBytes, freestanding: m.Freestanding, threadAreas: m.CRuntime, cpu: m.CPU,
+		rf: regFileOf(m), sigs: m.signatures(), indirect: addressTaken(m), flush: m.flushesOutput()}
 	return env
 }
 
 // Equal reports whether s and o are the same calling convention.
 func (s Signature) Equal(o Signature) bool {
-	return s.Result == o.Result && slices.Equal(s.Params, o.Params)
+	return s.Result == o.Result && slices.Equal(s.Params, o.Params) && s.C.equal(o.C)
 }
 
 // paramClass is the class of parameter i (ClassInt out of range).
@@ -421,7 +541,9 @@ func (fn *Function) paramClass(i uint64) Class {
 }
 
 // Signature is fn's calling convention.
-func (fn *Function) Signature() Signature { return Signature{Params: fn.Params, Result: fn.Result} }
+func (fn *Function) Signature() Signature {
+	return Signature{Params: fn.Params, Result: fn.Result, C: fn.C}
+}
 
 // signatures maps every function of m and every external one it calls to
 // its signature.
@@ -479,6 +601,8 @@ type Report struct {
 	ValidationHash        string
 	RegistersUsed         int
 	LoadsEliminated       int // memopt: redundant loads and forwarded stores
+	AllocsEliminated      int // sroa: non-escaping blocks scalar-replaced or dead, allocation deleted
+	FrameBlocks           int // bpf-stack: eBPF allocations placed in their function's stack frame
 	RegionResets          int // region-arena: arenas reset at region exit
 	ArraysFreed           int // lifetime-place: frees at last linear reads
 	ExceptionJoins        int // exn-to-join: throws lowered to cold exits
@@ -513,8 +637,8 @@ type Report struct {
 	PipelineRounds        int // total outer optimization rounds executed
 	PipelineCycles        int // fixpoint loops stopped deterministically on state-hash cycle
 	PipelineBudgetHits    int // fixpoint loops stopped by round budget
-	InlineSearchEvals     int // branch-and-bound evaluations across inlining components
-	InlineBudgetHits      int // inlining components that exhausted their evaluation budget
+	InlineSearchEvals     int // search nodes across inlining plans
+	InlineBudgetHits      int // inlining plans that exhausted their search budget unproved
 	SuperoptCandidates    int // superoptimizer candidate evaluations
 	SuperoptBudgetHits    int // superoptimizer windows that hit candidate budget
 	MemWalkBudgetHits     int // memory-SSA queries that hit step budget
@@ -532,11 +656,16 @@ type Report struct {
 	Validation []PassValidation
 	// MachineProved lists the functions whose encoded machine code the
 	// lifter proved equal to their allocated MIR (machine-value-graph);
-	// MachineDecoded those only decoded and structure-checked.
-	MachineProved, MachineDecoded []string
+	// MachineDecoded those only decoded and structure-checked, each with
+	// the reason the lift or the proof did not succeed.
+	MachineProved  []string
+	MachineDecoded []MachineGap
 	// ruleClaims are the proved e-graph unions of the pass running now,
 	// collected into its validation record (validation.go).
 	ruleClaims []ruleClaim
+	// calls are the call summaries the provers model calls by
+	// (callsummary.go), nil before Optimize computes them.
+	calls callSummaries
 	// symbolic caches symbolicOutcome by function text hash for the
 	// translation validation of this report's stages; Merge drops it.
 	symbolic map[hash.Hash]symbolicPair
@@ -579,6 +708,8 @@ func (r *Report) Merge(other Report) {
 		r.ValidationHash = other.ValidationHash
 	}
 	r.LoadsEliminated += other.LoadsEliminated
+	r.AllocsEliminated += other.AllocsEliminated
+	r.FrameBlocks += other.FrameBlocks
 	r.RegionResets += other.RegionResets
 	r.ArraysFreed += other.ArraysFreed
 	r.ExceptionJoins += other.ExceptionJoins
@@ -646,6 +777,10 @@ func (c Cond) Inverse() (Cond, bool) {
 		return CondLe, true
 	case CondGe:
 		return CondLt, true
+	case CondTestZ:
+		return CondTestNZ, true
+	case CondTestNZ:
+		return CondTestZ, true
 	}
 	return c, false
 }
@@ -682,6 +817,10 @@ func (c Cond) Holds(a, b uint64) bool {
 		return int64(a) > int64(b)
 	case CondGe:
 		return int64(a) >= int64(b)
+	case CondTestZ:
+		return a&b == 0
+	case CondTestNZ:
+		return a&b != 0
 	}
 	return false
 }

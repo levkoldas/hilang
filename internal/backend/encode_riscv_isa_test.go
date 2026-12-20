@@ -235,6 +235,59 @@ func TestRiscv64Branches(t *testing.T) {
 	}
 }
 
+func TestRiscv64RelaxesBranches(t *testing.T) {
+	for _, tc := range []struct {
+		count int
+		value uint64
+		width int
+	}{
+		{1021, 1, 4},
+		{1023, 1, 8},
+		{1 << 16, 0x123456789abcdef0, 12},
+	} {
+		pad := make([]Inst, tc.count)
+		for i := range pad {
+			pad[i] = Inst{Op: OpMov, Dst: rvA1, A: riscvImm(tc.value)}
+		}
+		m := &Module{Target: RISCV64, Functions: []Function{{Name: "loop", Blocks: []Block{
+			{Label: "head", Term: Term{Kind: TermIf, Cmp: CondNZ, A: rvA0, Then: "exit", Else: "body"}},
+			{Label: "body", Insts: pad, Term: Term{Kind: TermIf, Cmp: CondNZ, A: rvA1, Then: "head", Else: "exit"}},
+			{Label: "exit", Term: Term{Kind: TermReturn, Value: rvA0}},
+		}}}}
+		code, maps, _, _, _, err := encodeRiscv64Module(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fm := maps[0]
+		head, body, exit := fm.BlockStarts[0], fm.BlockStarts[1], fm.BlockStarts[2]
+		if body-head != tc.width {
+			t.Fatalf("%d moves: branch width %d, want %d", tc.count, body-head, tc.width)
+		}
+		for _, edge := range [][2]int{{head, exit}, {exit - tc.width, head}} {
+			at, target := edge[0], edge[1]
+			var decoder machineDecoder
+			ins, err := decoder.decodeRiscv(code, at, at+tc.width)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.width == 4 {
+				if !ins[0].hasTo || ins[0].target != target || rvF3(ins[0].rv.Enc) != riscvF3BNE {
+					t.Fatalf("wrong short branch at %d: %v", at, ins[0].rv)
+				}
+				continue
+			}
+			if !ins[0].hasTo || ins[0].target != at+tc.width || rvF3(ins[0].rv.Enc) != riscvF3BEQ || !ins[1].jump || ins[1].target != target {
+				t.Fatalf("wrong long branch at %d: %v, %v, target %d", at, ins[0].rv, ins[1].rv, ins[1].target)
+			}
+			l := riscvLifter{fm: fm, rf: &riscvRegFile}
+			term, err := l.block(ins[1:], "")
+			if err != nil || term.Kind != TermBranch || term.Then != liftLabel(target) {
+				t.Fatalf("jump at %d: %v, %v", at+4, term, err)
+			}
+		}
+	}
+}
+
 func TestRiscv64CallRelocation(t *testing.T) {
 	m := &Module{
 		Entry: "main",

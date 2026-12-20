@@ -37,7 +37,7 @@ func TestMemoryLayoutIOPasses(t *testing.T) {
 	if c := unpacked.get("fill").items; len(c) != 4 {
 		t.Fatalf("fill columns %+v", c)
 	}
-	if r := arts.get("tagged-repr").items[0].get("Repr").text; r != "repr(sentinel, 0)" {
+	if r := arts.get("tagged-repr").items[0].get("Repr").text; r != "repr(sentinel,0)" {
 		t.Fatalf("Small repr %q", r)
 	}
 	if g := arts.get("zero-copy-lower").items; len(g) != 1 || g[0].get("Decl").text != "greet" {

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=7 message="flight: alt never crosses 1000"
 module example::rt_crossing where
   @[open] import std::rt
 

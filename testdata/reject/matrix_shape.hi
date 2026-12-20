@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-shape line=6 message="main: matrix_mul inner: dimensions 3 ≠ 2"
 module example::matrix_shape where
   // (2 × 3) · (2 × 3) inside the entry: size-type-infer proves the inner
   // dimensions 3 and 2 differ, so the program is rejected before it runs.

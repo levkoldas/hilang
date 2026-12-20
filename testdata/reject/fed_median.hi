@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=13 message="aggregate MedianAgg has no mergeable state: partial aggregates cannot be combined in any"
 module example::fed_median where
   @[open] import std::federated
 

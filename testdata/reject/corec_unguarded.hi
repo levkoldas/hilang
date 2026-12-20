@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-checks line=11 message="skip refers to skip in a call that forces it, outside a constructor guard: the definition"
 /// Rejected by guard-check: `skip` reads its own tail through a match
 /// before producing any constructor, so unfolding it never yields an
 /// element.

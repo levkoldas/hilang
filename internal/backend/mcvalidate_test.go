@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +44,9 @@ func emitMachine(t *testing.T, md core.ModuleData, target Target, opt int) (*Mod
 	}
 	var rep Report
 	if err := Optimize(m, opt, &rep, testEngine(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposeModuleTailCalls(m, &rep); err != nil {
 		t.Fatal(err)
 	}
 	formAndNot(m)
@@ -264,24 +268,178 @@ func TestMachineValueGraphCatchesSwap(t *testing.T) {
 	t.Fatal("no proved function with a register-register sub")
 }
 
-// Every native target and eBPF lifts and proves the entry (the argument
-// parse's byte loads and checked arithmetic, an inlined counted loop and
-// select) and a recursive function's calls, branches and selects. The
-// entry reads n from the command line, so neither folds to a constant.
+// Every native target lifts and proves the entry (the argument parse's
+// byte loads and checked arithmetic, an inlined counted loop and select)
+// and a recursive function's calls, branches and selects. eBPF, whose
+// verifier rejects recursion, proves the same entry over a non-recursive
+// program, every function of it. The entry reads n from the command
+// line, so neither folds to a constant.
 func TestMachineValueGraphProvesEveryTarget(t *testing.T) {
-	src := []byte(`module example::lifted where
-
+	const common = `
   fn sumTo (n : Int) (acc : Int) : Int
     = if n ≤ 0 then acc else sumTo (n -% 1) (acc +% n)
 
   fn pick (a : Int) (b : Int) : Int
     = if a < b then (a +% 5) *% 3 else a -% b
-
+`
+	native := "module example::lifted where\n" + common + `
   fn fib (n : Int) : Int
     = if n < 2 then pick n 3 else fib (n -% 1) +% fib (n -% 2)
 
   fn main (n : Int) : Int
     = pick (sumTo n 0) (fib n)
+`
+	ebpf := "module example::lifted where\n" + common + `
+  fn main (n : Int) : Int
+    = pick (sumTo n 0) (pick n 7 *% n)
+`
+	decode := func(text string) core.ModuleData {
+		src := []byte(text)
+		m, err := core.Elaborate(src, hash.Bytes(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		md, err := core.Decode(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return md
+	}
+	nativeMod, ebpfMod := decode(native), decode(ebpf)
+	rv23, err := ParseCPU(RISCV64, "rva23u64", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target Target
+		cpu    Features
+	}{{X86_64, 0}, {AArch64, 0}, {RISCV64, 0}, {RISCV64, rv23}, {BPF, 0}} {
+		md, want := nativeMod, []string{"main", "fib$body"}
+		if tc.target == BPF {
+			md, want = ebpfMod, []string{"main"}
+		}
+		_, rep, err := Emit(md, hash.Hash{}, Options{Target: tc.target, CPU: tc.cpu, Opt: 2}, testEngine(t))
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.target, tc.cpu, err)
+		}
+		for _, w := range want {
+			if !slices.Contains(rep.MachineProved, w) {
+				t.Errorf("%s %s: %s not proved (proved %v, decoded %v)", tc.target, tc.cpu, w, rep.MachineProved, rep.MachineDecoded)
+			}
+		}
+		if tc.target == BPF && len(rep.MachineDecoded) != 0 {
+			t.Errorf("bpf: functions not machine-proved: %v", rep.MachineDecoded)
+		}
+		verifyClaims(t, &rep)
+	}
+}
+
+// Every function of the benchmark corpus is machine-proved on every
+// target: x86-64, AArch64 and RISC-V at their baseline and with every
+// extension (BMI, AVX2; LSE, CSSC; RVA23), and Wasm32/Wasm64, whose
+// function bodies are lifted from the stack machine. Every claim
+// re-checks.
+func TestMachineValidatesBenchmarkCorpus(t *testing.T) {
+	files, err := filepath.Glob("../../benchmarks/*.hi")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no benchmarks: %v", err)
+	}
+	rv23, err := ParseCPU(RISCV64, "rva23u64", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		target Target
+		cpu    Features
+	}{{X86_64, 0}, {X86_64, archFeatures(X86_64)}, {AArch64, 0}, {AArch64, archFeatures(AArch64)},
+		{RISCV64, 0}, {RISCV64, rv23}, {WASM32, 0}, {WASM32, featureSet(FeatureThreads)}, {WASM64, 0}}
+	for _, file := range files {
+		md := loadTestdata(t, "../benchmarks/"+filepath.Base(file))
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/%s/%s", filepath.Base(file), tc.target, tc.cpu), func(t *testing.T) {
+				t.Parallel()
+				_, rep, err := Emit(md, hash.Hash{}, Options{Target: tc.target, CPU: tc.cpu, Opt: 4}, testEngine(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, gap := range rep.MachineDecoded {
+					t.Errorf("%s not machine-proved: %s", gap.Function, gap.Reason)
+				}
+				if len(rep.MachineProved) == 0 {
+					t.Error("no function machine-proved")
+				}
+				verifyClaims(t, &rep)
+			})
+		}
+	}
+}
+
+// liftTargets are the targets and CPUs the float and atomic lifting tests
+// cover: each native target at its baseline and with every extension
+// (SSE2 and AVX2/BMI; LL/SC and LSE; RV64GC and RVA23), and Wasm.
+func liftTargets(t *testing.T) []struct {
+	target Target
+	cpu    Features
+} {
+	rv23, err := ParseCPU(RISCV64, "rva23u64", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []struct {
+		target Target
+		cpu    Features
+	}{{X86_64, 0}, {X86_64, archFeatures(X86_64)}, {AArch64, 0}, {AArch64, archFeatures(AArch64)},
+		{RISCV64, 0}, {RISCV64, rv23}, {WASM32, 0}, {WASM64, 0}}
+}
+
+// emitProved compiles md and fails unless every function's machine code
+// is proved equal to its allocated MIR and every claim re-checks.
+func emitProved(t *testing.T, md core.ModuleData, target Target, cpu Features) Report {
+	t.Helper()
+	_, rep, err := Emit(md, hash.Hash{}, Options{Target: target, CPU: cpu, Opt: 2}, testEngine(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gap := range rep.MachineDecoded {
+		t.Errorf("%s not machine-proved: %s", gap.Function, gap.Reason)
+	}
+	if len(rep.MachineProved) == 0 {
+		t.Error("no function machine-proved")
+	}
+	verifyClaims(t, &rep)
+	return rep
+}
+
+// The binary64 operations (arithmetic, square root, the IEEE comparisons,
+// both conversions and moves between register files and spill slots)
+// lift on every target: SSE2 (cmpsd masks, the saturating cvttsd2si
+// sequence), AArch64 FP (fcmp + cset, fcvtzs), the D extension (feq/flt/
+// fle, the NaN-masked fcvt.l.d) and Wasm's f64 instructions.
+func TestMachineLiftsFloats(t *testing.T) {
+	md := loadTestdata(t, "floats.hi")
+	for _, tc := range liftTargets(t) {
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			emitProved(t, md, tc.target, tc.cpu)
+		})
+	}
+}
+
+// The atomics lift on every target: x86-64's xchg, lock xadd and lock
+// cmpxchg (and its seq_cst load, a plain mov), AArch64's ldar/stlr with
+// the LL/SC loops or FEAT_LSE ldaddal/casal, RISC-V's fenced ld/sd,
+// amoadd and lr/sc loop, and Wasm's.
+func TestMachineLiftsAtomics(t *testing.T) {
+	src := []byte(`module example::atomics where
+
+  total fn work (s : Shared) (n : Int) : Int
+    = let old = atomic_add s 0 n in
+      let first = atomic_cas s 1 0 (n +% 5) in
+      let stored = atomic_set s 0 (old +% first) in
+      atomic_get s 0 +% atomic_get s 1 +% stored
+
+  total fn main (n : Int) : Int
+    = work (shared_new 2) n
 `)
 	m, err := core.Elaborate(src, hash.Bytes(src))
 	if err != nil {
@@ -291,23 +449,203 @@ func TestMachineValueGraphProvesEveryTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rv23, err := ParseCPU(RISCV64, "rva23u64", nil)
+	for _, tc := range liftTargets(t) {
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			rep := emitProved(t, md, tc.target, tc.cpu)
+			atomics := 0
+			for _, v := range rep.Validation {
+				if v.Pass == stageEncode && len(v.Claims) > 0 && v.Claims[0].Relation == relMachineValueGraph {
+					atomics++
+				}
+			}
+			if atomics == 0 {
+				t.Error("no machine-value-graph claim")
+			}
+		})
+	}
+}
+
+// Changing one floating-point operation in the encoded code breaks the
+// proof: fadd to fsub on AArch64, addsd to subsd on x86-64, fadd.d to
+// fsub.d on RISC-V.
+func TestMachineFloatLiftCatchesWrongOperation(t *testing.T) {
+	md := loadTestdata(t, "floats.hi")
+	for _, target := range []Target{X86_64, AArch64, RISCV64} {
+		m, code, maps := emitLowered(t, md, target, 0)
+		rf := regFileOf(m)
+		starts := indexMachineFunctions(maps)
+		mutated := false
+		for _, fm := range maps {
+			var fn *Function
+			for i := range m.Functions {
+				if m.Functions[i].Name == fm.Name {
+					fn = &m.Functions[i]
+				}
+			}
+			var d machineDecoder
+			prove := func(code []byte) error {
+				insts, err := d.decode(target, code, fm.Start, fm.End)
+				if err != nil {
+					return err
+				}
+				_, _, err = proveLifted(&vg.Graph{}, fn, rf, target, func() (*Function, error) {
+					return liftFunction(target, insts, fm, starts, rf)
+				})
+				return err
+			}
+			if err := prove(code); err != nil {
+				t.Fatalf("%s %s: %v", target, fm.Name, err)
+			}
+			bad := append([]byte(nil), code...)
+			insts, err := d.decode(target, code, fm.Start, fm.End)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, mi := range insts {
+				switch {
+				case target == X86_64 && mi.x86.Op == x86asm.ADDSD:
+					for at := mi.at; at+1 < mi.at+mi.size; at++ {
+						if bad[at] == 0x0f && bad[at+1] == 0x58 {
+							bad[at+1], mutated = 0x5c, true
+							break
+						}
+					}
+				case target == AArch64 && mi.arm.Enc&0xffe0fc00 == 0x1e602800:
+					binary.LittleEndian.PutUint32(bad[mi.at:], mi.arm.Enc|0x1000)
+					mutated = true
+				case target == RISCV64 && mi.rv.Enc&0xfe00707f == 0x02000053:
+					binary.LittleEndian.PutUint32(bad[mi.at:], mi.rv.Enc|0x08000000)
+					mutated = true
+				}
+				if mutated {
+					break
+				}
+			}
+			if mutated {
+				if prove(bad) == nil {
+					t.Errorf("%s %s: the mutated floating-point operation proved", target, fm.Name)
+				}
+				break
+			}
+		}
+		if !mutated {
+			t.Errorf("%s: no floating-point addition to mutate", target)
+		}
+	}
+}
+
+// emitLowered compiles md for target and cpu through Lower, SSA
+// destruction and allocation, as Emit does, and encodes it.
+func emitLowered(t *testing.T, md core.ModuleData, target Target, cpu Features) (*Module, []byte, []FuncMap) {
+	t.Helper()
+	m, rep, err := Lower(md, hash.Hash{}, Options{Target: target, CPU: cpu, Opt: 2}, testEngine(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		target Target
-		cpu    Features
-	}{{X86_64, 0}, {AArch64, 0}, {RISCV64, 0}, {RISCV64, rv23}, {BPF, 0}} {
-		_, rep, err := Emit(md, hash.Hash{}, Options{Target: tc.target, CPU: tc.cpu, Opt: 2}, testEngine(t))
-		if err != nil {
-			t.Fatalf("%s %s: %v", tc.target, tc.cpu, err)
+	if err := lowerFromSSA(m, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Allocate(m, 2); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := EncodeObject(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, obj.Text, obj.Funcs
+}
+
+// spawn and join (clone, the child's stack and arena, the futex wait)
+// lift as their MIR operations on every native target, and Wasm runs the
+// spawned function at the spawn: every function of a threaded program is
+// machine-proved.
+func TestMachineLiftsThreads(t *testing.T) {
+	md := loadTestdata(t, "threads.hi")
+	for _, tc := range liftTargets(t) {
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			emitProved(t, md, tc.target, tc.cpu)
+		})
+	}
+}
+
+// The output lock (hi%lock: compare-and-swaps and the futex wait;
+// hi%unlock: the decrement, store and futex wake) and the writers that
+// hold it lift on every target, wasi-threads' memory.atomic.wait64 and
+// notify included: a program whose threads print is machine-proved.
+func TestMachineLiftsOutputLock(t *testing.T) {
+	md := loadTestdata(t, "threads_print.hi")
+	for _, tc := range liftTargets(t) {
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			emitProved(t, md, tc.target, tc.cpu)
+		})
+	}
+}
+
+// With C code linked (CRuntime) spawn also carves the child's TLS area
+// from its stack mapping, copies the TLS image and clones with
+// CLONE_SETTLS: that sequence lifts as OpSpawn too on every native
+// target, so the threaded program stays machine-proved.
+func TestMachineLiftsThreadAreas(t *testing.T) {
+	md := loadTestdata(t, "threads.hi")
+	for _, tc := range liftTargets(t) {
+		if wasiTarget(tc.target) {
+			continue
 		}
-		for _, want := range []string{"main", "fib$body"} {
-			if !slices.Contains(rep.MachineProved, want) {
-				t.Errorf("%s %s: %s not proved (proved %v, decoded %v)", tc.target, tc.cpu, want, rep.MachineProved, rep.MachineDecoded)
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			_, rep, err := Emit(md, hash.Hash{}, Options{Target: tc.target, CPU: tc.cpu, Opt: 2, CRuntime: true}, testEngine(t))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		verifyClaims(t, &rep)
+			for _, gap := range rep.MachineDecoded {
+				t.Errorf("%s not machine-proved: %s", gap.Function, gap.Reason)
+			}
+			verifyClaims(t, &rep)
+		})
+	}
+}
+
+// Vectorized map, fill and fold loops with broadcast float invariants
+// lift on every target: on x86-64 (SSE2 and AVX2) the code of each
+// OpVector is the encoder's over its allocated operands.
+func TestMachineLiftsVectorLoops(t *testing.T) {
+	src := []byte(`module t::fvec where
+  total fn ramp (1 a : Array Float) (n : Int) (i : Int) : Array Float
+    ensures len(result) = len(a)
+    decreases n - i
+    = if i ≥ n then a else ramp (array_set a i (float_of_int i * 0.25 - 3.0)) n (i + 1)
+
+  total fn scale (xs : Array Float) (n : Int) (1 d : Array Float) (i : Int) : Array Float
+    requires 0 ≤ i ∧ n ≤ len(xs) ∧ n ≤ len(d)
+    ensures len(result) = len(d)
+    decreases n - i
+    = if n ≤ i then d else scale xs n (array_set d i (array_get xs i * 3.0 + 1.0)) (i + 1)
+
+  total fn main (n : Int) : Int
+    = let a = ramp (array_new n 0.0) n 0 in let s = scale a n (array_new n 0.0) 0 in float_bits (array_get s (n - 1))
+`)
+	m, err := core.Elaborate(src, hash.Bytes(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := core.Decode(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range liftTargets(t) {
+		t.Run(fmt.Sprintf("%s/%s", tc.target, tc.cpu), func(t *testing.T) {
+			t.Parallel()
+			_, rep, err := Emit(md, hash.Hash{}, Options{Target: tc.target, CPU: tc.cpu, Opt: 4}, testEngine(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, gap := range rep.MachineDecoded {
+				t.Errorf("%s not machine-proved: %s", gap.Function, gap.Reason)
+			}
+			verifyClaims(t, &rep)
+		})
 	}
 }

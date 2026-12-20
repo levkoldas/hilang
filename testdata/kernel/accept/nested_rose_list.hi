@@ -1,0 +1,24 @@
+module kernel::nested_rose_list where
+  @[open] import std::list
+
+  // A rose tree nests itself in the List of its children: List's
+  // parameter is strictly positive, so List (Rose a) is an auxiliary
+  // member of Rose's block and its values are finite trees.
+  data Rose (a : Type) where
+    Node : a -> List (Rose a) -> Rose a
+
+  // Structural recursion through the nested occurrence: the children
+  // list is smaller than the node, a child smaller than the list.
+  mutual
+    total fn size (t : Rose a) : Nat
+      = match t with
+        | Node x cs => 1 + sizes cs
+    total fn sizes (cs : List (Rose a)) : Nat
+      = match cs with
+        | Nil => 0
+        | Cons c rest => size c + sizes rest
+  end
+
+  total fn leaf (x : a) : Rose a = Node x Nil
+
+  fn main : Nat = size (Node 1 (Cons (leaf 2) (Cons (Node 3 (Cons (leaf 4) Nil)) Nil)))

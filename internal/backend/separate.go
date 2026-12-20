@@ -19,8 +19,8 @@ import "hilang/internal/core"
 // function a module reaches, including generic and higher-order ones, is
 // compiled into the module's own object as a local symbol.
 const (
-	ModifierExport = "export"
-	ModifierExtern = "extern"
+	ModifierExport = core.ModifierExport
+	ModifierExtern = core.ModifierExtern
 )
 
 // separateDecls are md's exported and external functions.
@@ -43,6 +43,19 @@ func separateDecls(md core.ModuleData) (exports, externs map[string]bool) {
 		}
 	}
 	return exports, externs
+}
+
+// EffectRoot is the entry core.LowerEffects lowers md's effects from: ""
+// for a separately compiled library, whose exported functions are the
+// roots, else the program's entry; false when md has neither.
+func EffectRoot(md core.ModuleData) (string, bool) {
+	if exports, _ := separateDecls(md); len(exports) > 0 {
+		return "", true
+	}
+	if entry := EntryOf(md); entry != nil {
+		return entry.Name, true
+	}
+	return "", false
 }
 
 // exportName is the symbol of the exported function name of module.

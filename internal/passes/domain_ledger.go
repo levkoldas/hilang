@@ -2,19 +2,17 @@ package passes
 
 import (
 	"hilang/internal/domains"
-	"hilang/internal/domains/dist"
 	"hilang/internal/domains/ledger"
 )
 
 var ledgerDomain = domainTable{
 	location: "internal/domains/ledger",
-	effects:  []string{"Ledger", "Session", "Replicated", "std::stm::Stm", "Stm"},
+	effects:  []string{"Ledger", "Session", "std::stm::Stm", "Stm"},
 	passes: map[string]domainPass{
 		"ledger-check":                 {class: Check, run: ledgerCheck},
 		"asset-linear-check":           {class: Check, run: assetLinearCheck},
 		"mpst-check":                   {class: Check, run: mpstCheck},
 		"deterministic-parallel-check": {class: Check, run: deterministicCheck},
-		"consensus-check":              {class: Check, run: consensusCheck},
 		"stm-lower":                    {class: Transform, run: stmLower},
 	},
 }
@@ -72,31 +70,6 @@ func deterministicCheck(v *domains.View) (domainOutcome, bool, error) {
 			return domainOutcome{}, true, err
 		}
 		record = append(record, map[string]any{"decl": p.Decl, "result": map[string]any{"tasks": len(p.Tasks), "pairs": pairs}})
-	}
-	return domainOutcome{artifact: record}, true, nil
-}
-
-// consensusCheck checks consensus<Protocol> clusters with the §50.2
-// model: the fault arithmetic, agreement in every reachable state and
-// progress.
-func consensusCheck(v *domains.View) (domainOutcome, bool, error) {
-	ms, err := distModels(v, true)
-	if err != nil || len(ms) == 0 {
-		return domainOutcome{}, err != nil, err
-	}
-	record := make([]any, 0, len(ms))
-	for _, m := range ms {
-		if err := m.CheckFaultModel(); err != nil {
-			return domainOutcome{}, true, err
-		}
-		n, err := m.Explore(dist.DefaultBounds)
-		if err != nil {
-			return domainOutcome{}, true, err
-		}
-		if err := m.CheckLiveness(dist.DefaultBounds); err != nil {
-			return domainOutcome{}, true, err
-		}
-		record = append(record, map[string]any{"decl": m.Decl, "result": map[string]any{"safety_states": n, "liveness": true}})
 	}
 	return domainOutcome{artifact: record}, true, nil
 }

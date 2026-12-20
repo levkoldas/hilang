@@ -227,16 +227,25 @@ const (
 	FormNot
 	FormTrue
 	FormFalse
+	FormForall
+	FormExists
 )
 
 // Formula is a proposition in the Presburger/BV/ADT fragment understood by
 // the refinement kernel. Text preserves the source spelling for diagnostics.
+//
+// A quantifier (FormForall, FormExists) binds Var over the integers in
+// [Left, Right] — Left nil is unbounded below, Right nil unbounded above —
+// with body Args[0]. Var is %d for a quantifier at nesting depth d, so the
+// variables bound along any path are distinct and never captured
+// (quantifier.go).
 type Formula struct {
 	Kind  LogicOp
 	Comp  CompOp
 	Left  *LinExpr
 	Right *LinExpr
 	Args  []*Formula
+	Var   string
 	Text  string
 	Span  ir.Span
 }
@@ -262,6 +271,21 @@ func (f *Formula) String() string {
 		return "true"
 	case FormFalse:
 		return "false"
+	case FormForall, FormExists:
+		if f.Text != "" {
+			return f.Text
+		}
+		q, lo, hi := "∀", "-∞", "∞"
+		if f.Kind == FormExists {
+			q = "∃"
+		}
+		if f.Left != nil {
+			lo = f.Left.String()
+		}
+		if f.Right != nil {
+			hi = f.Right.String()
+		}
+		return "(" + q + " " + f.Var + " ∈ [" + lo + ", " + hi + "], " + f.Args[0].String() + ")"
 	default:
 		if f.Text != "" {
 			return f.Text
@@ -321,13 +345,23 @@ const (
 	PSimp
 	PRewrite
 	PExact
-	PTactic
+	// PDecrease is a function's termination proof: one proof per
+	// decrease goal of its recursive calls, in order (decrease.go).
+	PDecrease
+	// PHave instantiates a law (Tactic: a theorem, a class law, or an
+	// induction hypothesis of a generalized induction) at the arguments
+	// Formula records (the application atom law(a₁,…,aₙ)) and checks
+	// Args[0] with the instance as a hypothesis (lawful.go).
+	PHave
+	// PIntro proves a universal ∀ v ∈ [lo, hi], φ by Args[0], a proof of
+	// φ at the fresh variable Tactic names under lo ≤ Tactic ≤ hi.
+	PIntro
 )
 
 func (k ProofKind) String() string {
 	names := [...]string{
 		"refl", "sym", "trans", "congr", "assumption", "smt_cert",
-		"induction", "simp", "rewrite", "exact", "tactic",
+		"induction", "simp", "rewrite", "exact", "decrease", "have", "intro",
 	}
 	if int(k) < len(names) {
 		return names[k]
@@ -369,8 +403,8 @@ func (c *Certificate) Hash() hash.Hash {
 // Proof is a kernel proof term (see proofcheck.go). Goal records the
 // proposition a subproof claims, which the kernel checks against the goal
 // it derives; Formula is a cited hypothesis or the name a rewrite step
-// uses; Tactic is a rewrite step's kind, an induction's variable, or the
-// tactic a PTactic record names. Every certificate is replayed.
+// uses; Tactic is a rewrite step's kind or an induction's variable.
+// Every certificate is replayed.
 type Proof struct {
 	Kind    ProofKind
 	Goal    string
@@ -552,6 +586,14 @@ func (t *Term) String() string {
 	case KIf:
 		return "if " + t.Args[0].String() + " then " + t.Args[1].String() + " else " + t.Args[2].String()
 	case KPi, KSigma:
+		if t.Kind == KSigma && len(t.Binds) == 1 && !namedBinder(t.Binds[0].Name) && t.Binds[0].Mult == ir.Unrestricted {
+			// A non-dependent product: A ** B (right-associative).
+			first := t.Binds[0].Type.String()
+			if k := t.Binds[0].Type.Kind; k == KSigma || k == KPi || k == KSum {
+				first = "(" + first + ")"
+			}
+			return first + " ** " + t.Args[0].String()
+		}
 		parts := make([]string, 0, len(t.Binds))
 		for _, b := range t.Binds {
 			parts = append(parts, multString(b.Mult)+" "+b.Name+":"+b.Type.String())
@@ -604,6 +646,15 @@ func (t *Term) String() string {
 		return "Prop"
 	case KSProp:
 		return "SProp"
+	case KCap:
+		return capString(t)
+	case KSess:
+		if t.Text == "" {
+			return "sess " + t.Name
+		}
+		if s, err := sessionFromTerm(t, nil); err == nil {
+			return s.String()
+		}
 	case KSum:
 		if len(t.Args) == 2 {
 			return "(" + t.Args[0].String() + " + " + t.Args[1].String() + ")"

@@ -7,11 +7,12 @@ import (
 	"strings"
 	"unicode"
 
+	"hilang/internal/core/track"
 	"hilang/internal/ir"
 	"hilang/internal/syntax"
 )
 
-// Structures, classes and instances (IMPLEMENTABLE-SPEC.md §2.11,
+// Structures, classes and instances (specification.md §1.2,
 // choices.md C3).
 //
 // `structure S (params) where f₁ : T₁ … fₙ : Tₙ` is the single-constructor
@@ -125,11 +126,11 @@ func structureOf(k *kenv, ty *Term) (*dataInfo, *ctorInfo, *Term) {
 	if st == nil || st.Kind != KCon {
 		return nil, nil, nil
 	}
-	info := k.data[st.Name]
+	info := k.data.At(st.Name)
 	if info == nil || !info.structure || len(info.ctors) != 1 {
 		return nil, nil, nil
 	}
-	return info, k.ctorInfo[info.ctors[0]], st
+	return info, k.ctorInfo.At(info.ctors[0]), st
 }
 
 // projectionOf identifies a projection S.f: the structure, its
@@ -139,11 +140,11 @@ func projectionOf(k *kenv, name string) (*dataInfo, *ctorInfo, int, bool) {
 	if i <= 0 || k == nil {
 		return nil, nil, 0, false
 	}
-	info := k.data[name[:i]]
+	info := k.data.At(name[:i])
 	if info == nil || !info.structure || len(info.ctors) != 1 {
 		return nil, nil, 0, false
 	}
-	ci := k.ctorInfo[info.ctors[0]]
+	ci := k.ctorInfo.At(info.ctors[0])
 	if ci == nil {
 		return nil, nil, 0, false
 	}
@@ -291,15 +292,15 @@ func isCanonicalProjection(info *dataInfo, ci *ctorInfo, i int, d *Decl) bool {
 
 // checkProjections requires every structure's projections, in their
 // generated form.
-func checkProjections(k *kenv, decls map[string]*Decl) error {
-	for _, info := range k.data {
+func checkProjections(k *kenv, decls *track.Table[*Decl]) error {
+	for _, info := range k.data.All() {
 		if !info.structure || len(info.ctors) != 1 {
 			continue
 		}
-		ci := k.ctorInfo[info.ctors[0]]
+		ci := k.ctorInfo.At(info.ctors[0])
 		for i, f := range ci.fields {
 			name := info.name + "." + f.Name
-			d := decls[name]
+			d := decls.At(name)
 			if d == nil || !isCanonicalProjection(info, ci, i, d) {
 				return fmt.Errorf("core: structure %s needs its projection %s in the generated form", info.name, name)
 			}
@@ -336,7 +337,7 @@ func (e *elaborator) qualified(k *kenv, x *syntax.Expr) (string, bool) {
 	if _, ok := k.globalType(e.canon(name)); ok {
 		return name, true
 	}
-	if findOperation(e.effects, name) != nil {
+	if findOperation(e.kernel.effects, name) != nil {
 		return name, true
 	}
 	return "", false
@@ -410,24 +411,19 @@ func (e *elaborator) elabField(k *kenv, x *syntax.Expr, want *Term) (*Term, erro
 		return out, nil
 	}
 	out := e.node(KProj, x.Span)
-	switch x.Name {
-	case "fst":
-		out.Value = 1
-	case "snd":
-		out.Value = 2
-	default:
-		n, err := strconv.ParseUint(x.Name, 10, 32)
-		if err != nil || n == 0 {
-			return nil, typeError(x.Span, "%s has no field %s: its type %s is not a structure", exprText(x.Value), x.Name, inner.Type)
-		}
-		out.Value = n
-	}
 	out.Args = []*Term{inner}
-	ty := whnfType(k, unwrapComputation(inner.Type))
-	if ty == nil || ty.Kind != KCon || uint64(len(ty.Args)) < out.Value || len(ty.Args) < 2 {
-		return nil, typeError(x.Span, "%s.%s projects a value of type %s, which has no component %d", exprText(x.Value), x.Name, inner.Type, out.Value)
+	sigma := whnfType(k, unwrapComputation(inner.Type))
+	first, second, ok := pairTypes(sigma, &Term{Kind: KProj, Value: 1, Args: []*Term{inner}, Span: x.Span})
+	switch {
+	case ok && x.Name == "1":
+		out.Value, out.Type = 1, first
+	case ok && x.Name == "2":
+		out.Value, out.Type = 2, second
+	case ok:
+		return nil, typeError(x.Span, "%s.%s projects a pair of type %s, whose components are .1 and .2", exprText(x.Value), x.Name, inner.Type)
+	default:
+		return nil, typeError(x.Span, "%s has no field %s: its type %s is neither a structure nor a pair", exprText(x.Value), x.Name, inner.Type)
 	}
-	out.Type = ty.Args[out.Value-1]
 	out.Effect, out.Grade = inner.Effect, inner.Grade
 	return out, nil
 }
@@ -916,9 +912,13 @@ func (e *elaborator) elabInstance(sd *syntax.Decl) ([]Decl, error) {
 		}
 		value.Args = append(value.Args, ref)
 	}
+	var proofs []*Field
+	for _, law := range info.laws {
+		proofs = append(proofs, &Field{Name: inst.name + "." + lawShortName(info.name, law), Span: sd.Span})
+	}
 	out = append(out, Decl{Kind: "fn", Name: inst.name, Modifiers: []string{"instance"},
 		Params: inst.params, Result: inst.head, Effect: Row{Closed: true}, Grade: gradeZero(),
-		Body: value, Span: sd.Span})
+		Body: value, Fields: proofs, Span: sd.Span})
 	return out, nil
 }
 
@@ -1021,7 +1021,7 @@ func isImplicitPi(t *Term) bool {
 // instanceFields reads the fields of a known instance: an application of
 // an instance declaration (whose body is the class constructor applied to
 // the fields), or a superclass projection of one.
-func instanceFields(k *kenv, defs map[string]*Decl, self *Term, depth int) ([]*Term, bool) {
+func instanceFields(k *kenv, defs *track.Table[*Decl], self *Term, depth int) ([]*Term, bool) {
 	if self == nil || depth > maxInstanceDepth {
 		return nil, false
 	}
@@ -1039,7 +1039,7 @@ func instanceFields(k *kenv, defs map[string]*Decl, self *Term, depth int) ([]*T
 		}
 		return instanceFields(k, defs, fields[i], depth+1)
 	}
-	d := defs[head.Name]
+	d := defs.At(head.Name)
 	if d == nil || !slices.Contains(d.Modifiers, "instance") || len(args) != len(d.Params) || d.Body == nil {
 		return nil, false
 	}
@@ -1047,7 +1047,7 @@ func instanceFields(k *kenv, defs map[string]*Decl, self *Term, depth int) ([]*T
 	if body.Kind != KApp || len(body.Args) == 0 || body.Args[0].Kind != KVar {
 		return nil, false
 	}
-	ci := k.ctorInfo[body.Args[0].Name]
+	ci := k.ctorInfo.At(body.Args[0].Name)
 	if ci == nil || !ci.data.class || len(body.Args) != 1+len(ci.params)+len(ci.fields) {
 		return nil, false
 	}
@@ -1065,7 +1065,7 @@ func instanceFields(k *kenv, defs map[string]*Decl, self *Term, depth int) ([]*T
 // projectInstance reduces a method (or superclass) projection of a known
 // instance, C.f params inst rest…, to the instance's field applied to
 // rest…: the call the method stands for.
-func projectInstance(k *kenv, defs map[string]*Decl, t *Term) (*Term, bool) {
+func projectInstance(k *kenv, defs *track.Table[*Decl], t *Term) (*Term, bool) {
 	if t == nil || t.Kind != KApp || len(t.Args) == 0 || t.Args[0].Kind != KVar {
 		return nil, false
 	}
@@ -1136,4 +1136,313 @@ func (e *elaborator) registerLinked(md ModuleData, ren map[string]string) error 
 		}
 	}
 	return nil
+}
+
+// --- Laws. ---
+
+// registerLaws elaborates a class's laws, `@[law] theorem name binders :
+// φ` in its body: each the theorem C.name, without a proof, over the
+// class's parameters (erased), the instance [self : C params] and the
+// law's binders, whose statement applies the methods to self (lawful.go).
+func (e *elaborator) registerLaws(sd *syntax.Decl) error {
+	info := e.data[sd.Name]
+	ci := e.ctorInfo[info.ctors[0]]
+	self := selfName(info, ci)
+	var params []*Binding
+	var args []*Term
+	for _, b := range info.tele {
+		nb := *b
+		nb.Implicit, nb.Mult = true, ir.Erased
+		params = append(params, &nb)
+		args = append(args, &Term{Kind: KVar, Name: b.Name, Type: b.Type})
+	}
+	params = append(params, &Binding{Name: self, Mult: ir.Unrestricted, Type: &Term{Kind: KCon, Name: sd.Name, Args: args}, Instance: true, Span: sd.Span})
+	k := e.bindAll(e.env(), params)
+	var names []string
+	for i := range sd.Where {
+		w := &sd.Where[i]
+		if w.Kind != syntax.DeclTheorem || w.Proof != nil || len(w.Attributes) != 1 || len(w.Attributes[0].Args) != 1 ||
+			!HasSyntaxAttr(w.Attributes, "law") {
+			return typeError(w.Span, "a law of class %s is written `@[law] theorem name binders : statement`, without a proof", sd.Name)
+		}
+		name := sd.Name + "." + w.Name
+		if _, clash := e.globals[name]; clash || slices.Contains(names, name) {
+			return typeError(w.Span, "the law %s clashes with another declaration", name)
+		}
+		if slices.ContainsFunc(w.Binders, func(b syntax.Binder) bool { return b.Name == self }) {
+			return typeError(w.Span, "law %s binds %s, the name of its class's instance", name, self)
+		}
+		binds, lk, err := e.declBinders(w, k)
+		if err != nil {
+			return err
+		}
+		result, err := e.elabType(w.Result, lk, map[string]bool{})
+		if err != nil {
+			return err
+		}
+		d := &Decl{Kind: "theorem", Name: name, Modifiers: []string{modClassLaw}, Params: append(slices.Clip(params), binds...), Result: result, Span: w.Span}
+		if _, ok := theoremGoal(d); !ok {
+			return typeError(w.Span, "law %s does not state a proposition of the refinement logic", name)
+		}
+		e.globals[name] = signatureOf(d)
+		e.decls[name] = d
+		names = append(names, name)
+	}
+	info.laws = names
+	return nil
+}
+
+// classLawDecls are a class's data declaration listing its laws, and the
+// laws.
+func (e *elaborator) classLawDecls(d *Decl) []Decl {
+	info := e.data[d.Name]
+	var out []Decl
+	for _, name := range info.laws {
+		d.Fields = append(d.Fields, &Field{Name: name, Span: e.decls[name].Span})
+		out = append(out, *e.decls[name])
+	}
+	return out
+}
+
+// elabInstanceLaws proves each law of an instance's class at the
+// instance, after the instance: by the instance's `theorem name := proof`
+// for it, else automatically. A law not proved is an error at the
+// instance (or at its proof).
+func (e *elaborator) elabInstanceLaws(sd *syntax.Decl) error {
+	inst := e.instanceOf[sd]
+	info := e.data[inst.class]
+	idecl := e.decls[inst.name]
+	given := map[string]*syntax.Decl{}
+	for i := range sd.Where {
+		w := &sd.Where[i]
+		if !slices.Contains(info.laws, inst.class+"."+w.Name) {
+			return typeError(w.Span, "%s is not a law of %s", w.Name, inst.class)
+		}
+		if given[w.Name] != nil {
+			return typeError(w.Span, "instance %s proves %s twice", inst.name, w.Name)
+		}
+		given[w.Name] = w
+	}
+	for _, lawName := range info.laws {
+		law := e.decls[lawName]
+		_, n, err := classOfLaw(e.env(), law)
+		if err != nil {
+			return typeError(sd.Span, "%v", err)
+		}
+		params, result, err := instanceLaw(info, n, law, idecl)
+		if err != nil {
+			return typeError(sd.Span, "%v", err)
+		}
+		short := lawShortName(info.name, lawName)
+		d := Decl{Kind: "theorem", Name: inst.name + "." + short, Modifiers: []string{modInstanceLaw}, Params: params, Result: result, Span: sd.Span}
+		w := given[short]
+		if w != nil {
+			d.Span = w.Span
+		}
+		goal, ok := theoremGoal(&d)
+		if !ok {
+			return typeError(d.Span, "law %s does not state a proposition at %s", lawName, inst.name)
+		}
+		e.budget, e.solvers = 0, nil
+		env := e.proofEnv()
+		c := declContext(&d)
+		var proof *Proof
+		switch {
+		case w == nil:
+			proof, err = e.tacticProver(env).prove(goal, c, nil)
+		case w.Proof.Kind == syntax.ProofTerm && w.Proof.Term != nil:
+			proof, err = e.proofTerm(goal, c, w.Proof.Term)
+		default:
+			proof, err = e.tacticProver(env).prove(goal, c, e.canonTactics(w.Proof.Tactics))
+		}
+		if err == nil {
+			proof.Goal = goal.String()
+			d.Proof = proof
+			err = env.checkTheorem(&d)
+		}
+		if err != nil {
+			return typeError(d.Span, "instance %s does not satisfy the law %s (%s): %v", inst.name, short, goal, err)
+		}
+		if err := e.admit(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// completeMethods gives each method a formula applies without its
+// instance (le x y, mempty) the instance of its class in scope k.
+func (e *elaborator) completeMethods(f *Formula, k *kenv) (*Formula, error) {
+	if k == nil {
+		return f, nil
+	}
+	complete := func(head string, args []*LinExpr) (*LinExpr, error) {
+		info, ci, i, ok := projectionOf(k, head)
+		if !ok || !info.class || ci.fields[i].Instance || len(args) != explicitArity(ci.fields[i].Type) {
+			return nil, nil
+		}
+		inst, err := scopeInstance(k, info.name)
+		if err != nil {
+			return nil, fmt.Errorf("method %s: %v", head, err)
+		}
+		return linAtom(appKey(head, append([]*LinExpr{inst}, args...))), nil
+	}
+	return mapFormulaApps(f, complete)
+}
+
+// explicitArity counts a type's explicit arguments.
+func explicitArity(ty *Term) int {
+	n := 0
+	for {
+		b, rest, ok := piHead(unwrapComputation(ty))
+		if !ok {
+			return n
+		}
+		if !b.Implicit {
+			n++
+		}
+		ty = rest
+	}
+}
+
+// scopeInstance is the instance of class in scope k: a binding of the
+// class, or a superclass projection of a binding of another class; more
+// than one is ambiguous.
+func scopeInstance(k *kenv, class string) (*LinExpr, error) {
+	var found []string
+	var search func(atom string, ty *Term, budget int)
+	search = func(atom string, ty *Term, budget int) {
+		info, ci, st := structureOf(k, ty)
+		if info == nil || !info.class || budget <= 0 {
+			return
+		}
+		if info.name == class {
+			if !slices.Contains(found, atom) {
+				found = append(found, atom)
+			}
+			return
+		}
+		var params []*Term
+		for _, p := range info.params {
+			params = append(params, st.Args[p])
+		}
+		self := &Term{Kind: KVar, Name: atom, Type: st}
+		for i, f := range ci.fields {
+			if f.Instance {
+				super := projectionApp(k, info, ci, i, params, self)
+				search(appKey(ci.data.name+"."+f.Name, []*LinExpr{linAtom(atom)}), super.Type, budget-1)
+			}
+		}
+	}
+	for i := len(k.bindings) - 1; i >= 0; i-- {
+		search(k.bindings[i].Name, k.bindings[i].Type, maxInstanceDepth)
+	}
+	switch len(found) {
+	case 0:
+		return nil, fmt.Errorf("no instance of %s is in scope; apply the method to one", class)
+	case 1:
+		return linAtom(found[0]), nil
+	}
+	return nil, fmt.Errorf("instances %s of %s are in scope; apply the method to one", strings.Join(found, ", "), class)
+}
+
+// mapFormulaApps rebuilds a formula's atoms bottom-up, replacing each
+// application (or name) for which fn returns a value.
+func mapFormulaApps(f *Formula, fn func(head string, args []*LinExpr) (*LinExpr, error)) (*Formula, error) {
+	if f == nil {
+		return nil, nil
+	}
+	var mapKey func(key string) (*LinExpr, bool, error)
+	mapLin := func(l *LinExpr) (*LinExpr, bool, error) {
+		if l == nil {
+			return nil, false, nil
+		}
+		out := &LinExpr{Const: l.Const, Terms: l.Terms}
+		changed := false
+		for k, c := range l.Coeff {
+			r, ch, err := mapKey(k)
+			if err != nil {
+				return nil, false, err
+			}
+			changed = changed || ch
+			if err := addLinChecked(out, r, c); err != nil {
+				return nil, false, err
+			}
+		}
+		if !changed {
+			return l, false, nil
+		}
+		return out, true, nil
+	}
+	mapKey = func(key string) (*LinExpr, bool, error) {
+		if fs := monomialFactors(key); len(fs) > 1 {
+			out, changed := linConstant(1), false
+			for _, x := range fs {
+				r, ch, err := mapKey(x)
+				if err != nil {
+					return nil, false, err
+				}
+				changed = changed || ch
+				if out, err = mulLin(out, r); err != nil {
+					return nil, false, err
+				}
+			}
+			if !changed {
+				return linAtom(key), false, nil
+			}
+			return out, true, nil
+		}
+		head, texts, isApp := splitApp(key)
+		if !isApp {
+			head = key
+		}
+		args := make([]*LinExpr, len(texts))
+		changed := false
+		for i, t := range texts {
+			l, err := parseLinText(t)
+			if err != nil {
+				return nil, false, err
+			}
+			r, ch, err := mapLin(l)
+			if err != nil {
+				return nil, false, err
+			}
+			args[i], changed = r, changed || ch
+		}
+		r, err := fn(head, args)
+		if err != nil {
+			return nil, false, err
+		}
+		switch {
+		case r != nil:
+			return r, true, nil
+		case changed:
+			return linAtom(appKey(head, args)), true, nil
+		}
+		return linAtom(key), false, nil
+	}
+	c := *f
+	var changed bool
+	var err error
+	var ch bool
+	if c.Left, ch, err = mapLin(f.Left); err != nil {
+		return nil, err
+	}
+	changed = changed || ch
+	if c.Right, ch, err = mapLin(f.Right); err != nil {
+		return nil, err
+	}
+	changed = changed || ch
+	if changed {
+		c.Text = "" // the source spelling no longer matches
+	}
+	if len(f.Args) > 0 {
+		c.Args = make([]*Formula, len(f.Args))
+		for i, a := range f.Args {
+			if c.Args[i], err = mapFormulaApps(a, fn); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return &c, nil
 }

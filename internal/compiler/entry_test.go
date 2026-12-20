@@ -269,6 +269,84 @@ func TestArgvIntegerParameters(t *testing.T) {
 	})
 }
 
+// The refinements of Int and Nat parameters are checked on the parsed
+// arguments: one that does not hold exits 64, whatever the value, and a
+// refinement may name another parameter.
+func TestArgvRefinedParameters(t *testing.T) {
+	t.Parallel()
+	src := []byte(`module example::refined where
+  fn main (a : {v : Int | v ≥ 0 - 5 ∧ v ≤ 9}) (b : {w : Nat | w + a ≤ 10}) : Int = a * 10 + b
+`)
+	runEntry(t, "refined.hi", src, []entryRun{
+		{exit: 0},
+		{args: []string{"3", "4"}, exit: 34},
+		{args: []string{"-5", "15"}, exit: 221}, // −35 mod 256
+		{args: []string{"10"}, exit: 64},
+		{args: []string{"-6"}, exit: 64},
+		{args: []string{"3", "8"}, exit: 64},
+		{args: []string{"9223372036854775807"}, exit: 64},
+	})
+}
+
+// A refinement is decided exactly, beyond the range of a word: 3·x
+// exceeds MaxInt from x = 3074457345618258603 on. The body is constant
+// once the refinement is assumed (x > 0 holds), yet the argument is still
+// parsed and checked.
+func TestArgvRefinementIsExact(t *testing.T) {
+	t.Parallel()
+	src := []byte(`module example::exact where
+  fn main (x : {v : Int | 3 * v > 9223372036854775807}) : Int = if x > 0 then 7 else 8
+`)
+	runEntry(t, "exact.hi", src, []entryRun{
+		{args: []string{"3074457345618258603"}, exit: 7},
+		{args: []string{"9223372036854775807"}, exit: 7},
+		{args: []string{"3074457345618258602"}, exit: 64},
+		{args: []string{"-3074457345618258603"}, exit: 64},
+	})
+}
+
+// An entry whose result is a constant still parses its arguments: a
+// malformed one or a negative Nat exits 64 at every optimization level.
+func TestArgvParsedForConstantEntry(t *testing.T) {
+	t.Parallel()
+	src := []byte(`module example::constant where
+  fn main (a : Int) (b : Nat) : Int = 7
+`)
+	runEntry(t, "constant.hi", src, []entryRun{
+		{exit: 7},
+		{args: []string{"3", "4"}, exit: 7},
+		{args: []string{"x"}, exit: 64},
+		{args: []string{"3", "-1"}, exit: 64},
+		{args: []string{"99999999999999999999"}, exit: 74},
+	})
+}
+
+// A result whose word is an address (boxed data) exits 0 on every target;
+// an enumeration exits with its tag. Without a main, the entry is the
+// first function the entry ABI admits: not `first`, which takes a P.
+func TestEntryResultStatus(t *testing.T) {
+	t.Parallel()
+	boxed := []byte(`module example::boxed where
+  data P where
+    MkP : Int -> Int -> P
+
+  total fn first (p : P) : Int = match p with
+    | MkP a b => a
+
+  total fn pair : P = MkP 41 42
+`)
+	runEntry(t, "boxed.hi", boxed, []entryRun{{exit: 0}})
+	enum := []byte(`module example::enum where
+  data C where
+    R : C
+    G : C
+    B : C
+
+  total fn main (n : Int) : C = if n > 0 then B else G
+`)
+	runEntry(t, "enum.hi", enum, []entryRun{{exit: 1}, {args: []string{"1"}, exit: 2}})
+}
+
 // A handler of Io replaces the default one: nothing reaches the
 // descriptors.
 func TestIOHandlerReplacesDefault(t *testing.T) {
@@ -318,7 +396,7 @@ func TestEntryRejectsUnsupportedParameter(t *testing.T) {
   fn main (b : Bool) : Int = if b then 1 else 0
 `)
 	_, _, err := Compile(src, Options{Target: "x86_64-unknown-linux-gnu", TargetCPU: "x86-64", Emit: "elf", Solver: "z3"})
-	if err == nil || !strings.HasPrefix(err.Error(), "E.ENTRY: ") || !strings.Contains(err.Error(), "an entry takes Int or Nat arguments, or one Array String or List String") {
+	if err == nil || !strings.HasPrefix(err.Error(), "E.ENTRY: ") || !strings.Contains(err.Error(), "an entry takes Int or Nat arguments, refined or not, or one Array String or List String") {
 		t.Fatalf("error %v", err)
 	}
 }

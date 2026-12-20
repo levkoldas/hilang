@@ -36,7 +36,7 @@ func Metamorphic(v *domains.View) ([]Checked, error) {
 	cons, nilName := listCtors(v)
 	var out []Checked
 	for _, d := range v.Attributed("metamorphic") {
-		rels := attrArgs(d, "metamorphic")
+		rels, _ := d.Attr("metamorphic")
 		if len(d.Params) != 1 || !isIntList(d.Params[0].Type) {
 			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[metamorphic] applies to a function of one List Int", d.Name)
 		}
@@ -137,15 +137,6 @@ func Metamorphic(v *domains.View) ([]Checked, error) {
 		out = append(out, c)
 	}
 	return out, nil
-}
-
-func attrArgs(d *core.Decl, name string) []string {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return domains.AttributeArgs(a)
-		}
-	}
-	return nil
 }
 
 func isIntList(t *core.Term) bool {

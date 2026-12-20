@@ -18,11 +18,12 @@ var protocolDomain = domainTable{
 			return map[string]any{"roles": pr.Roles, "actions": uint64(len(pr.Actions))}, pr.Typecheck()
 		})},
 		"dy-adversary-check": {class: Check, run: eachProtocol(func(pr protocol.Protocol) (any, error) {
-			return map[string]any{"secrets": uint64(len(pr.Secrets))}, pr.CheckSecrecyAndAuthentication()
+			a, err := pr.CheckSecrecyAndAuthentication()
+			return map[string]any{"secrets": uint64(len(pr.Secrets)), "sessions": a.Sessions, "states": a.Runs}, err
 		})},
 		"ifc-secret-proof": {class: Check, run: eachProtocol(func(pr protocol.Protocol) (any, error) {
-			names, err := pr.CheckNoLeak()
-			return map[string]any{"protected": names}, err
+			names, a, err := pr.CheckNoLeak()
+			return map[string]any{"protected": names, "states": a.Runs}, err
 		})},
 		"equiv-by-typing": {class: Check, run: eachProtocol(func(pr protocol.Protocol) (any, error) {
 			n, err := pr.CheckBranchEquivalence()
@@ -36,7 +37,8 @@ var protocolDomain = domainTable{
 			return map[string]any{"implementations": uint64(n)}, err
 		})},
 		"fs-pcs-verify": {class: Check, run: eachProtocol(func(pr protocol.Protocol) (any, error) {
-			return map[string]any{"forward_secret": true}, pr.CheckForwardSecrecy()
+			a, err := pr.CheckForwardSecrecy()
+			return map[string]any{"sessions": a.Sessions, "states": a.Runs}, err
 		})},
 		"tamarin-proverif-bridge": {class: Artifact, run: proverifModels},
 	},
@@ -62,7 +64,7 @@ func eachProtocol(fn func(protocol.Protocol) (any, error)) domainRun {
 }
 
 // proverifModels renders every protocol for ProVerif, each checked by
-// protocol.CheckProVerif.
+// protocol.CheckProVerif and, when ProVerif is installed, by ProVerif.
 func proverifModels(v *domains.View) (domainOutcome, bool, error) {
 	ps, err := protocol.Extract(v)
 	if err != nil || len(ps) == 0 {
@@ -70,13 +72,25 @@ func proverifModels(v *domains.View) (domainOutcome, bool, error) {
 	}
 	record := make([]any, 0, len(ps))
 	for _, pr := range ps {
-		pv := pr.ProVerif()
-		if err := protocol.CheckProVerif(pv); err != nil {
+		pv, ext, err := proverifModel(pr)
+		if err != nil {
 			return domainOutcome{}, true, err
 		}
-		record = append(record, map[string]any{"decl": pr.Name, "result": map[string]any{"proverif": pv}})
+		record = append(record, map[string]any{"decl": pr.Name, "result": map[string]any{"proverif": pv, "external": ext.Record()}})
 	}
 	return domainOutcome{artifact: record}, true, nil
+}
+
+func proverifModel(pr protocol.Protocol) (string, domains.External, error) {
+	pv, err := pr.ProVerif()
+	if err != nil {
+		return "", domains.External{}, err
+	}
+	if err := protocol.CheckProVerif(pv); err != nil {
+		return "", domains.External{}, err
+	}
+	ext, err := protocol.RunProVerif(pr.Decl, pv)
+	return pv, ext, err
 }
 
 // emitProVerif writes the module's single protocol as a ProVerif model.
@@ -88,8 +102,8 @@ func emitProVerif(v *domains.View) ([]byte, error) {
 	if err := single("proverif", "protocol", len(ps)); err != nil {
 		return nil, err
 	}
-	pv := ps[0].ProVerif()
-	if err := protocol.CheckProVerif(pv); err != nil {
+	pv, _, err := proverifModel(ps[0])
+	if err != nil {
 		return nil, fmt.Errorf("--emit proverif: %w", err)
 	}
 	return []byte(pv), nil

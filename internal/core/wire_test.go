@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"math/rand/v2"
+	"reflect"
+	"strconv"
 	"testing"
 
 	"hilang/internal/cbor"
@@ -301,6 +304,9 @@ func TestCOREWireCompatibility(t *testing.T) {
 		Kind: FormAtom, Comp: CompGe,
 		Left:  &LinExpr{Const: -1 << 32, Coeff: map[string]int64{"a": -2, "b": 1 << 40, "long": -30}},
 		Right: &LinExpr{Const: 1 << 40},
+	}, {
+		Kind: FormForall, Var: "%0", Left: &LinExpr{}, Right: &LinExpr{Const: -1, Coeff: map[string]int64{"n": 1}},
+		Args: []*Formula{{Kind: FormAtom, Comp: CompLe, Left: &LinExpr{Coeff: map[string]int64{"%0": 1}}, Right: &LinExpr{Coeff: map[string]int64{"n": 1}}}},
 	}}}
 	md := ModuleData{
 		Version: 1, Module: "wire::edge", ProofsErased: 256,
@@ -314,14 +320,393 @@ func TestCOREWireCompatibility(t *testing.T) {
 		Obligations:  []Obligation{{ID: 1, Kind: "requires", Formula: form, Discharged: true, Assumptions: []string{"x"}, CertHash: cert.Hash()}},
 		Diagnostics:  []Diagnostic{{Code: "WARN", Message: "wire"}},
 	}
-	// Captured from the original map encoder: includes nil binding and
-	// formula entries, signed coefficients, and a nested proof byte string.
-	const wireDigest = "a7a52a43647739216bf1ae4a22e4e2b2515454b46bc357fffc7ef86d147312c5"
+	// Pins the canonical encoding. Revised for formula records carrying
+	// their quantifier variable ("var", choices.md C8) and for a nil
+	// binding encoded as null (it was an empty map, which decoded to a
+	// non-nil binding and so did not round-trip). Includes nil binding and
+	// formula entries, signed coefficients, a quantifier, and a nested
+	// proof byte string.
+	const wireDigest = "44a8bd3b67aed144ea2df5723a76f2736477d784caa23b6d35bef2d23663a572"
 	if got := fmt.Sprintf("%x", sha256.Sum256(Encode(md))); got != wireDigest {
 		t.Fatalf("CORE payload digest %s, want %s", got, wireDigest)
 	}
 	const certAddress = "186bfe70fe82fe6e418812d064e0cf192907c93573aa8f16f6b08d84aaaec7fe"
 	if got := cert.Hash().String(); got != certAddress {
 		t.Fatalf("certificate address %s, want %s", got, certAddress)
+	}
+}
+
+// wireGen generates CORE trees in the decoder's canonical form: empty
+// slices are nil, coefficient maps are non-nil.
+type wireGen struct {
+	r     *rand.Rand
+	depth int
+}
+
+func (g *wireGen) text() string {
+	return [...]string{"", "x", "Nat.succ", "∀ i < n", "%0", "a long name with spaces"}[g.r.IntN(6)]
+}
+
+func (g *wireGen) texts() []string {
+	var out []string
+	for range g.r.IntN(3) {
+		out = append(out, g.text())
+	}
+	return out
+}
+
+func (g *wireGen) hash() hash.Hash {
+	if g.r.IntN(2) == 0 {
+		return hash.Hash{}
+	}
+	return hash.Bytes([]byte(g.text()))
+}
+
+func (g *wireGen) span() ir.Span {
+	if g.r.IntN(3) != 0 {
+		return ir.Span{}
+	}
+	return ir.Span{File: g.hash(), Lo: g.r.Uint32N(1 << 30), Hi: g.r.Uint32()}
+}
+
+func (g *wireGen) uint() uint64 {
+	switch g.r.IntN(3) {
+	case 0:
+		return 0
+	case 1:
+		return g.r.Uint64N(30)
+	}
+	return g.r.Uint64()
+}
+
+func (g *wireGen) deeper() bool { return g.depth < 3 && g.r.IntN(3) == 0 }
+
+func (g *wireGen) term() *Term {
+	if !g.deeper() {
+		return nil
+	}
+	return g.termOf(TermKind(g.r.IntN(int(KMult) + 1)))
+}
+
+func (g *wireGen) termOf(kind TermKind) *Term {
+	g.depth++
+	defer func() { g.depth-- }()
+	t := &Term{
+		ID: ir.NodeID(g.uint()), Span: g.span(), Kind: kind, Name: g.text(), Text: g.text(),
+		Value: g.uint(), Mult: ir.Mult(g.r.IntN(3)), Universe: g.r.Uint32N(4),
+		Type: g.term(), Effect: g.row(), Grade: *g.grade(), Formula: g.formula(),
+		Pattern: g.pattern(), Proof: g.proof(),
+	}
+	for range g.r.IntN(3) {
+		t.Args = append(t.Args, g.term())
+	}
+	t.Binds = g.bindings()
+	for range g.r.IntN(2) {
+		t.Cases = append(t.Cases, &Case{Pattern: g.pattern(), Body: g.term(), Span: g.span()})
+	}
+	return t
+}
+
+func (g *wireGen) bindings() []*Binding {
+	var out []*Binding
+	for range g.r.IntN(3) {
+		if g.r.IntN(5) == 0 {
+			out = append(out, nil)
+			continue
+		}
+		out = append(out, &Binding{Name: g.text(), Mult: ir.Mult(g.r.IntN(3)), Type: g.term(),
+			Implicit: g.r.IntN(2) == 0, Instance: g.r.IntN(2) == 0, Span: g.span()})
+	}
+	return out
+}
+
+func (g *wireGen) row() Row {
+	return Row{Labels: g.texts(), Tail: g.text(), Closed: g.r.IntN(2) == 0}
+}
+
+func (g *wireGen) grade() *Grade {
+	gr := &Grade{Op: ir.GradeOp(g.r.IntN(int(ir.GVar) + 1)), Value: g.uint(), Name: g.text(), Text: g.text()}
+	if g.deeper() {
+		g.depth++
+		for range g.r.IntN(3) {
+			gr.Args = append(gr.Args, g.grade())
+		}
+		g.depth--
+	}
+	return gr
+}
+
+func (g *wireGen) pattern() *Pattern {
+	if !g.deeper() {
+		return nil
+	}
+	g.depth++
+	defer func() { g.depth-- }()
+	p := &Pattern{Kind: PatternKind(g.r.IntN(int(PatInr) + 1)), Name: g.text(), Lit: g.text(), Implicit: g.r.IntN(3), Span: g.span()}
+	for range g.r.IntN(3) {
+		p.Args = append(p.Args, g.pattern())
+	}
+	return p
+}
+
+func (g *wireGen) linExpr() *LinExpr {
+	if g.r.IntN(4) == 0 {
+		return nil
+	}
+	l := &LinExpr{Const: int64(g.uint()), Coeff: map[string]int64{}}
+	// More than eight keys exercises the encoder's spilled key sort.
+	n := g.r.IntN(3)
+	if g.r.IntN(8) == 0 {
+		n = 12
+	}
+	for i := range n {
+		l.Coeff[g.text()+strconv.Itoa(i)] = int64(g.uint())
+	}
+	if g.deeper() {
+		g.depth++
+		for range g.r.IntN(2) {
+			l.Terms = append(l.Terms, g.term())
+		}
+		g.depth--
+	}
+	return l
+}
+
+func (g *wireGen) formula() *Formula {
+	if !g.deeper() {
+		return nil
+	}
+	return g.formulaOf(LogicOp(g.r.IntN(int(FormExists) + 1)))
+}
+
+func (g *wireGen) formulaOf(kind LogicOp) *Formula {
+	g.depth++
+	defer func() { g.depth-- }()
+	f := &Formula{Kind: kind, Comp: CompOp(g.r.IntN(int(CompGt) + 1)), Left: g.linExpr(), Right: g.linExpr(),
+		Var: g.text(), Text: g.text(), Span: g.span()}
+	for range g.r.IntN(3) {
+		f.Args = append(f.Args, g.formula())
+	}
+	return f
+}
+
+func (g *wireGen) certificate() *Certificate {
+	if g.r.IntN(2) == 0 {
+		return nil
+	}
+	c := &Certificate{Version: g.uint(), Source: g.hash(), Goal: g.hash(), Solver: g.text(), Checker: g.text(), EnvDigest: g.hash()}
+	if n := g.r.IntN(4); n > 0 {
+		c.Proof = make([]byte, n)
+		for i := range c.Proof {
+			c.Proof[i] = byte(g.r.IntN(256))
+		}
+	}
+	return c
+}
+
+func (g *wireGen) proof() *Proof {
+	if !g.deeper() {
+		return nil
+	}
+	return g.proofOf(ProofKind(g.r.IntN(int(PDecrease) + 1)))
+}
+
+func (g *wireGen) proofOf(kind ProofKind) *Proof {
+	g.depth++
+	defer func() { g.depth-- }()
+	p := &Proof{Kind: kind, Goal: g.text(), Formula: g.text(), Tactic: g.text(), Cert: g.certificate(), Span: g.span()}
+	for range g.r.IntN(3) {
+		p.Args = append(p.Args, g.proof())
+	}
+	return p
+}
+
+func (g *wireGen) decl(body *Term) Decl {
+	d := Decl{
+		Kind: g.text(), Name: g.text(), Modifiers: g.texts(), Params: g.bindings(), Result: g.term(),
+		Effect: g.row(), Grade: *g.grade(), Body: body, Proof: g.proof(), Attributes: g.texts(),
+		Metric: g.term(), DecreaseProof: g.proof(), ProofBudget: g.uint(), Solver: g.text(), Span: g.span(),
+	}
+	for range g.r.IntN(2) {
+		d.Contracts = append(d.Contracts, &Contract{Kind: g.text(), Text: g.text(), Formula: g.formula(), Term: g.term(), Values: g.texts(), Span: g.span()})
+		if g.r.IntN(2) == 0 {
+			d.Contracts[len(d.Contracts)-1].Grade = g.grade()
+		}
+	}
+	for range g.r.IntN(2) {
+		d.Ops = append(d.Ops, &Op{Name: g.text(), Type: g.term(), Span: g.span()})
+		d.Ctors = append(d.Ctors, &Ctor{Name: g.text(), Type: g.term(), Span: g.span()})
+		d.Fields = append(d.Fields, &Field{Name: g.text(), Type: g.term(), Span: g.span()})
+	}
+	for range g.r.IntN(2) {
+		c := &Clause{Name: g.text(), Body: g.term(), Span: g.span()}
+		for range g.r.IntN(3) {
+			c.Patterns = append(c.Patterns, g.pattern())
+		}
+		d.Clauses = append(d.Clauses, c)
+	}
+	if g.r.IntN(3) == 0 {
+		d.LawLHS, d.LawRHS = g.termOf(KApp), g.termOf(KVar)
+	}
+	return d
+}
+
+// module covers every term kind, connective and proof kind at least once
+// (each at the root of a declaration body, contract or proof).
+func (g *wireGen) module() ModuleData {
+	md := ModuleData{Version: g.uint(), Module: g.text(), Source: g.hash(), ProofsErased: g.uint()}
+	for range g.r.IntN(3) {
+		md.Spans = append(md.Spans, g.span())
+	}
+	for k := range KMult + 1 {
+		md.Decls = append(md.Decls, g.decl(g.termOf(k)))
+	}
+	for k := range FormExists + 1 {
+		md.Obligations = append(md.Obligations, Obligation{ID: g.uint(), Kind: g.text(), Goal: g.text(), Assumptions: g.texts(),
+			Formula: g.formulaOf(k), Span: g.span(), CertHash: g.hash(), Discharged: g.r.IntN(2) == 0, Solver: g.text()})
+	}
+	for k := range PDecrease + 1 {
+		md.Decls[int(k)%len(md.Decls)].Proof = g.proofOf(k)
+	}
+	for range g.r.IntN(3) {
+		if c := g.certificate(); c != nil {
+			md.Certificates = append(md.Certificates, *c)
+		}
+	}
+	for range g.r.IntN(3) {
+		md.Diagnostics = append(md.Diagnostics, Diagnostic{Code: g.text(), Span: g.span(), Message: g.text()})
+	}
+	return md
+}
+
+// The CORE encoding is canonical over every node kind: encoding is
+// deterministic, decoding inverts it exactly, and re-encoding a decoded
+// tree reproduces the payload byte for byte.
+func TestWireRoundTripAllNodeKinds(t *testing.T) {
+	g := &wireGen{r: rand.New(rand.NewPCG(1, 2))}
+	for i := range 16 {
+		md := g.module()
+		data := Encode(md)
+		if again := Encode(md); !bytes.Equal(again, data) {
+			t.Fatalf("module %d: encoding is not deterministic", i)
+		}
+		got, err := DecodeData(data)
+		if err != nil {
+			t.Fatalf("module %d: %v", i, err)
+		}
+		if diff := wireDiff("module", reflect.ValueOf(got), reflect.ValueOf(md)); diff != "" {
+			t.Fatalf("module %d: decode(encode(x)) differs from x at %s", i, diff)
+		}
+		if again := Encode(got); !bytes.Equal(again, data) {
+			t.Fatalf("module %d: re-encoding a decoded module changed its bytes", i)
+		}
+	}
+}
+
+// wireDiff is the path of the first difference between a and b, or "".
+func wireDiff(path string, a, b reflect.Value) string {
+	switch a.Kind() {
+	case reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			if a.IsNil() != b.IsNil() {
+				return fmt.Sprintf("%s: nil %v vs %v", path, a.IsNil(), b.IsNil())
+			}
+			return ""
+		}
+		return wireDiff(path, a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if d := wireDiff(path+"."+a.Type().Field(i).Name, a.Field(i), b.Field(i)); d != "" {
+				return d
+			}
+		}
+		return ""
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return fmt.Sprintf("%s: len %d (nil %v) vs %d (nil %v)", path, a.Len(), a.IsNil(), b.Len(), b.IsNil())
+		}
+		for i := range a.Len() {
+			if d := wireDiff(fmt.Sprintf("%s[%d]", path, i), a.Index(i), b.Index(i)); d != "" {
+				return d
+			}
+		}
+		return ""
+	}
+	if !reflect.DeepEqual(a.Interface(), b.Interface()) {
+		return fmt.Sprintf("%s: %v vs %v", path, a.Interface(), b.Interface())
+	}
+	return ""
+}
+
+// A Decoder decodes only the declarations whose encoding changed: moved,
+// kept and duplicated declarations share the last program's trees, and
+// every decode equals a fresh one, whatever happens to earlier payloads.
+func TestDecoderSharesUnchangedDeclarations(t *testing.T) {
+	g := &wireGen{r: rand.New(rand.NewPCG(3, 4))}
+	var md ModuleData
+	md.Version, md.Module = 1, "incremental"
+	for k := range 8 {
+		md.Decls = append(md.Decls, g.decl(g.termOf(TermKind(k))))
+		md.Decls[k].Name = "d" + strconv.Itoa(k)
+	}
+	var d Decoder
+	first := Encode(md)
+	prev, err := d.Decode(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Change d1, drop d3, insert a new declaration first, swap d6 and d7,
+	// and repeat d0 at the end.
+	next := md
+	next.Decls = nil
+	next.Decls = append(next.Decls, g.decl(g.termOf(KLam)))
+	changed := md.Decls[1]
+	changed.Body = g.termOf(KIf)
+	next.Decls = append(next.Decls, md.Decls[0], changed, md.Decls[2], md.Decls[4], md.Decls[5], md.Decls[7], md.Decls[6], md.Decls[0])
+	shared := map[int]int{1: 0, 3: 2, 4: 4, 5: 5, 6: 7, 7: 6, 8: 0} // position in next → position in md
+	data := Encode(next)
+	want, err := DecodeData(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := wireDiff("module", reflect.ValueOf(*got), reflect.ValueOf(want)); diff != "" {
+		t.Fatalf("incremental decode differs from a fresh one at %s", diff)
+	}
+	for i := range got.Decls {
+		k, ok := shared[i]
+		if reuse := ok && got.Decls[i].Body == prev.Decls[k].Body; reuse != ok {
+			t.Errorf("declaration %d (%s): shared %v, want %v", i, got.Decls[i].Name, !ok, ok)
+		}
+	}
+	// The decoder owns what it compares against: renaming d4 in the
+	// payload it saw, then decoding the renamed program, decodes d4 again.
+	at := bytes.Index(data, []byte("\x62d4"))
+	if at < 0 {
+		t.Fatal("no name d4 in the payload")
+	}
+	data[at+1] = 'e'
+	again := bytes.Clone(data)
+	want, err = DecodeData(again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err = d.Decode(again); err != nil {
+		t.Fatal(err)
+	}
+	if diff := wireDiff("module", reflect.ValueOf(*got), reflect.ValueOf(want)); diff != "" {
+		t.Fatalf("decode after the payloads changed differs from a fresh one at %s", diff)
+	}
+	// A changed declaration that is not valid CBOR is rejected, and the
+	// decoder still decodes the program it last accepted.
+	bad := bytes.Clone(again)
+	if _, err := d.Decode(bad[:len(bad)-1]); err == nil {
+		t.Fatal("accepted a truncated declaration")
+	}
+	if got, err = d.Decode(again); err != nil || !MatchesEncoding(*got, again) {
+		t.Fatalf("decoder lost its program after a rejected payload: %v", err)
 	}
 }

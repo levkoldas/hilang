@@ -21,7 +21,7 @@ import (
 // optimization pipeline are content-addressed queries of a query.Engine,
 // so a persistent store carries their results across compilations. Every
 // key input is the content address of a blob in the engine's store (the
-// canonical function text, the law set, the target, the pure callees...),
+// canonical function text, the law set, the target, the mergeable callees...),
 // so a value is determined by its key.
 const (
 	qEGraph   = "backend.EGraph"
@@ -31,10 +31,10 @@ const (
 	qOptimize = "backend.Optimize"
 
 	egBuildVersion   = 2
-	egRuleVersion    = 4 // bumped whenever a rewrite rule changes
-	egExtractVersion = 2
-	cfgVersion       = 5
-	optimizeVersion  = 5
+	egRuleVersion    = 5 // bumped whenever a rewrite rule or its proof changes
+	egExtractVersion = 3
+	cfgVersion       = 6
+	optimizeVersion  = 7
 )
 
 // RegisterQueries registers the backend's queries on e; Emit requires them.
@@ -64,12 +64,16 @@ func putFunction(s *query.Store, fn *Function) (hash.Hash, error) {
 // targetBlob identifies the target and CPU.
 func targetBlob(t Target, cpu Features) []byte { return []byte(string(t) + "\n" + cpu.String()) }
 
-// pureBlob lists the pure callees of fn, sorted.
-func pureBlob(fn *Function, pure map[string]bool) []byte {
+// mergeableBlob lists, sorted, the callees of fn whose calls the elaborator
+// may merge by target and arguments: removable ones whose call summary is a
+// value of the arguments alone. A call that allocates returns a fresh block
+// each time, and one that reads memory may read it changed in between, so
+// neither is a function of its arguments.
+func mergeableBlob(fn *Function, pure map[string]bool, calls callSummaries) []byte {
 	names := map[string]bool{}
 	for bi := range fn.Blocks {
 		for _, inst := range fn.Blocks[bi].Insts {
-			if inst.Op == OpCall && pure[inst.Target] {
+			if s := calls[inst.Target]; inst.Op == OpCall && pure[inst.Target] && s.value && !s.reads {
 				names[inst.Target] = true
 			}
 		}
@@ -98,7 +102,7 @@ func readInput(c *query.Context, k query.Key, i int) ([]byte, error) {
 }
 
 // computeEGraph builds the e-graph of a function: inputs are the function
-// text, the law set, the target and the pure callees.
+// text, the law set, the target and the mergeable callees.
 func computeEGraph(c *query.Context, k query.Key) (query.Result, error) {
 	var in [4][]byte
 	for i := range in {
@@ -252,7 +256,7 @@ func computeSaturate(c *query.Context, k query.Key) (query.Result, error) {
 // computeExtract extracts the cheapest form of a saturated e-graph and
 // elaborates it into a function. Its value is a flag (elaboration
 // succeeded), the values reused and hoisted, the claims certifying the
-// extraction (extractionClaims over the needed classes, or every class
+// extraction (extractionClaims over proofClasses, or every class
 // when elaboration fails), then the function text.
 func computeExtract(c *query.Context, k query.Key) (query.Result, error) {
 	b, err := readInput(c, k, 0)
@@ -278,7 +282,7 @@ func computeExtract(c *query.Context, k query.Key) (query.Result, error) {
 		w.b = e.fn.appendText(w.b)
 		return query.Result{Value: w.b}, nil
 	}
-	claims := e.extractionClaims(e.needed)
+	claims := e.extractionClaims(e.proofClasses())
 	simplifyPhis(e.fn)
 	w.u(1)
 	w.u(uint64(e.reused))
@@ -305,7 +309,7 @@ func optimizeAegraph(fn *Function, m *Module, pure map[string]bool, rep *Report,
 	}
 	inputs := make([]hash.Hash, 1, 4)
 	inputs[0] = text
-	for _, b := range [][]byte{encodeLaws(m.Laws), targetBlob(m.Target, m.CPU), pureBlob(fn, pure)} {
+	for _, b := range [][]byte{encodeLaws(m.Laws), targetBlob(m.Target, m.CPU), mergeableBlob(fn, pure, rep.calls)} {
 		h, err := put(s, b)
 		if err != nil {
 			return false, err
@@ -643,6 +647,7 @@ type optimizeEnv struct {
 	pure      map[string]bool
 	sums      map[string]*modRef
 	classes   map[string]callClass
+	calls     callSummaries
 	engine    *query.Engine
 	positions positionMap
 }
@@ -742,6 +747,10 @@ func (k *optimizeKeys) contextDigest(fn *Function, env *optimizeEnv) hash.Hash {
 		} else {
 			wire = append(wire, "none"...)
 		}
+		if s, ok := env.calls[name]; ok {
+			wire = append(wire, " calls="...)
+			wire = append(wire, s.String()...)
+		}
 		wire = append(wire, '\n')
 	}
 	clear(k.seen)
@@ -763,7 +772,7 @@ func computeOptimize(c *query.Context, k query.Key) (query.Result, error) {
 	if err != nil {
 		return query.Result{}, err
 	}
-	delta := &Report{}
+	delta := &Report{calls: env.calls}
 	if err := optimizeFunction(fn, env.m, env.pure, env.sums, env.classes, delta, env.engine); err != nil {
 		return query.Result{}, err
 	}

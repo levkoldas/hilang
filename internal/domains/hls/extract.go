@@ -24,19 +24,24 @@ const (
 func DefaultUnits() map[string]Unit {
 	return map[string]Unit{
 		"add": {1, 1}, "sub": {1, 1}, "mul": {1, 2}, "and": {1, 1}, "or": {1, 1}, "xor": {1, 1},
+		"compare": {1, 1}, "select": {1, 1},
 	}
 }
 
-// classes maps the data-flow operators to unit classes.
-var classes = map[string]string{
+// operations maps the data-flow operators to datapath operations (ops.go):
+// Bool values are words 0 and 1, so ∧ and ∨ are the bitwise and and or.
+var operations = map[string]string{
 	"+": "add", core.PrimAddWrap: "add", "-": "sub", core.PrimSubWrap: "sub", "*": "mul", core.PrimMulWrap: "mul",
-	"&": "and", "|": "or", "^": "xor",
+	"&": "and", "|": "or", "^": "xor", "∧": "and", "&&": "and", "∨": "or", "||": "or",
+	"<": "lt", "≤": "le", "<=": "le", ">": "gt", "≥": "ge", ">=": "ge",
+	"=": "eq", "==": "eq", "≡": "eq", "≠": "ne", "!=": "ne",
 }
 
 // Extract reads the designs of the view's functions marked attr (HLS or
-// HW). A construct with no fixed-latency unit is reported at its span
+// HW): arithmetic, logic, comparisons and conditionals (multiplexers). A
+// construct with no fixed-latency unit is reported at its span
 // (time-affine-typecheck): division and remainder (variable latency,
-// trapping), comparisons, conditionals, calls and array builtins.
+// trapping), calls and array builtins.
 func Extract(v *domains.View, attr string) ([]Design, error) {
 	var out []Design
 	for _, d := range v.Attributed(attr) {
@@ -55,6 +60,8 @@ func isInt(t *core.Term) bool {
 	}
 	return t != nil && t.Kind == core.KCon && (t.Name == "Int" || t.Name == "Nat")
 }
+
+func isBool(t *core.Term) bool { return t != nil && t.Kind == core.KCon && t.Name == "Bool" }
 
 func extract(v *domains.View, d *core.Decl, attr string) (Design, error) {
 	des := Design{Decl: d.Name, Span: d.Span, Units: DefaultUnits(), Consts: map[string]uint64{},
@@ -84,23 +91,30 @@ func extract(v *domains.View, d *core.Decl, attr string) (Design, error) {
 		if _, ok := name[id]; ok {
 			continue
 		}
-		if n.Kind == dfg.Const && isInt(n.Type) {
+		if n.Kind == dfg.Const && (isInt(n.Type) || isBool(n.Type)) {
 			lit := "64'd" + strconv.FormatUint(uint64(n.Value), 10)
 			des.Consts[lit] = uint64(n.Value)
 			name[id] = lit
 			continue
 		}
-		class, ok := classes[n.Op]
-		if n.Kind != dfg.Prim || !ok || len(n.Args) != 2 {
+		op, ok := operations[n.Op]
+		if n.Kind == dfg.Select {
+			op, ok = "mux", true
+		}
+		if n.Kind != dfg.Prim && n.Kind != dfg.Select || !ok || len(n.Args) != arity(op) {
 			what := n.Kind.String()
 			if n.Op != "" {
 				what += " " + n.Op
 			}
-			return Design{}, domains.Diagnostic(DiagCode, n.Span, "%s: %s has no fixed-latency unit: a datapath uses +, -, *, &, | and ^ on Int", d.Name, what)
+			return Design{}, domains.Diagnostic(DiagCode, n.Span, "%s: %s has no fixed-latency unit: a datapath uses +, -, *, &, |, ^, comparisons, ∧, ∨ and conditionals on Int", d.Name, what)
 		}
 		nm := "n" + strconv.Itoa(id)
 		des.index[nm] = len(des.Nodes)
-		des.Nodes = append(des.Nodes, Node{Name: nm, Class: class, Args: []string{name[n.Args[0]], name[n.Args[1]]}})
+		args := make([]string, len(n.Args))
+		for i, a := range n.Args {
+			args[i] = name[a]
+		}
+		des.Nodes = append(des.Nodes, Node{Name: nm, Op: op, Args: args})
 		des.Spans[nm] = n.Span
 		name[id] = nm
 	}
@@ -112,47 +126,39 @@ func extract(v *domains.View, d *core.Decl, attr string) (Design, error) {
 }
 
 // attributes reads the budgets, units and labels of a design.
+// The registry gives @[hw] and @[fsm] no arguments and @[hls] at most
+// (latency, area, units).
 func (des *Design) attributes(v *domains.View, d *core.Decl, attr string) error {
-	for _, a := range d.Attributes {
-		args := domains.AttributeArgs(a)
-		switch domains.AttributeName(a) {
-		case "secret":
-			for _, x := range args {
-				if x == "result" {
-					des.HighResult = true
-					continue
-				}
-				if !hasParam(d, x) {
-					return domains.Diagnostic(DiagCode, d.Span, "%s: @[secret(%s)] names no parameter", d.Name, x)
-				}
-				des.High[x] = true
+	for _, args := range d.AttrEach("secret") {
+		for _, x := range args {
+			if x == "result" {
+				des.HighResult = true
+				continue
 			}
-		case attr:
-			if attr != HLS && len(args) > 0 {
-				return domains.Diagnostic(DiagCode, d.Span, "%s: @[%s] takes no arguments", d.Name, attr)
+			if !hasParam(d, x) {
+				return domains.Diagnostic(DiagCode, d.Span, "%s: @[secret(%s)] names no parameter", d.Name, x)
 			}
-			if len(args) > 3 {
-				return domains.Diagnostic(DiagCode, d.Span, "%s: @[hls(latency, area, units)] takes at most three arguments", d.Name)
+			des.High[x] = true
+		}
+	}
+	args, _ := d.Attr(attr)
+	for i, x := range args {
+		if i == 2 {
+			units, err := unitsOf(v, d, x)
+			if err != nil {
+				return err
 			}
-			for i, x := range args {
-				if i == 2 {
-					units, err := unitsOf(v, d, x)
-					if err != nil {
-						return err
-					}
-					des.Units = units
-					continue
-				}
-				n, err := strconv.Atoi(x)
-				if err != nil || n < 1 {
-					return domains.Diagnostic(DiagCode, d.Span, "%s: the %s budget %q is not a positive integer", d.Name, [2]string{"latency", "area"}[i], x)
-				}
-				if i == 0 {
-					des.Latency = n
-				} else {
-					des.Area = n
-				}
-			}
+			des.Units = units
+			continue
+		}
+		n, err := strconv.Atoi(x)
+		if err != nil || n < 1 {
+			return domains.Diagnostic(DiagCode, d.Span, "%s: the %s budget %q is not a positive integer", d.Name, [2]string{"latency", "area"}[i], x)
+		}
+		if i == 0 {
+			des.Latency = n
+		} else {
+			des.Area = n
 		}
 	}
 	return nil
@@ -168,7 +174,8 @@ func hasParam(d *core.Decl, name string) bool {
 }
 
 // unitsOf evaluates the global name to a std::hw.Units value: per class,
-// the count and latency of its units (logic covers &, | and ^).
+// the count and latency of its units (logic covers &, | and ^, compare the
+// comparisons and select the multiplexers).
 func unitsOf(v *domains.View, d *core.Decl, name string) (map[string]Unit, error) {
 	bad := func(format string, args ...any) error {
 		return domains.Diagnostic(DiagCode, d.Span, "%s: units %s: "+format, append([]any{d.Name, name}, args...)...)
@@ -182,7 +189,8 @@ func unitsOf(v *domains.View, d *core.Decl, name string) (map[string]Unit, error
 		return nil, bad("not a constant")
 	}
 	out := map[string]Unit{}
-	for field, cls := range map[string][]string{"add": {"add"}, "sub": {"sub"}, "mul": {"mul"}, "logic": {"and", "or", "xor"}} {
+	for field, cls := range map[string][]string{"add": {"add"}, "sub": {"sub"}, "mul": {"mul"}, "logic": {"and", "or", "xor"},
+		"compare": {"compare"}, "select": {"select"}} {
 		u, ok := v.Field(val, field)
 		if !ok {
 			return nil, bad("not a std::hw.Units value")

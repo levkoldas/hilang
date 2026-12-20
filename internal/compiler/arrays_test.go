@@ -65,6 +65,13 @@ var executionCases = []executionCase{
 	// popcount, clz, ctz, and-not and variable shifts: instructions or
 	// shift-and-mask expansions depending on the target CPU.
 	{"bitcount.hi", 47, "", nil},
+	// Pairs and sums as values across calls: a polymorphic swap, a triple,
+	// nested pair patterns, a sum of pairs and a pair inside a sum.
+	{"pairs.hi", 117, "", nil},
+	// Dependent pairs; an erased length witness leaves just the vector.
+	{"sigma.hi", 46, "", nil},
+	// A sum's payload returned through state and exception effects.
+	{"search.hi", 42, "", nil},
 }
 
 // runExecutable runs cmd in a fresh directory holding tc's files (qemu also

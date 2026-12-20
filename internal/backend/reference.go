@@ -1,13 +1,16 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"hilang/internal/core"
 	"hilang/internal/hash"
@@ -25,12 +28,12 @@ import (
 // the builtins' expansions (lowerBuiltin, lowerIo, channelOp, power's
 // checked binary exponentiation), the expansion of whole-matrix
 // expressions (tensor.go: a let-bound expression used once is fused into
-// its use, the tree is rewritten by the matrix-ring identities, each one
-// a tensor-rule claim of the function, and lowered to fused loops; its
+// its use, the tree is rewritten by the matrix-ring identities,
+// its result a tensor-equal claim of the function, and lowered to fused loops; its
 // leaves are lowered here), the program exit (programExit: the pending
 // standard output first) and the emission primitives of the builder
 // (blocks, registers, instructions). The entry
-// wrapper's argument parsing (choices.md C12) and the runtime functions
+// wrapper's argument parsing (choices.md C18) and the runtime functions
 // (reference_runtime.go) have reference forms of their own.
 //
 // recordBuild proves each built function equal to its reference lowering
@@ -45,17 +48,19 @@ type refLowerer struct {
 	b       *builder
 	byName  map[string]*core.Decl
 	workers map[string]string
-	tuples  map[int][]Value
 }
 
 // refLowerFunction is the reference lowering of declaration d into the
 // function name.
 func refLowerFunction(d *core.Decl, name string, byName map[string]*core.Decl, workers map[string]string, facts Facts, layout *dataLayout, target Target) (*Function, error) {
+	if fn, ok := bpfMapFunction(d, name, facts); ok {
+		return fn, nil
+	}
 	b := newBuilder(name, d.Params, facts)
 	b.fn.Result = classOf(d.Result)
 	b.target = target
 	b.data = layout
-	r := &refLowerer{b: b, byName: byName, workers: workers, tuples: map[int][]Value{}}
+	r := &refLowerer{b: b, byName: byName, workers: workers}
 	result, err := r.term(d.Body, 0)
 	if err != nil {
 		return nil, err
@@ -117,14 +122,14 @@ func (r *refLowerer) term(t *core.Term, depth int) (Value, error) {
 		// and false 0, a float its IEEE-754 bits, a string the address
 		// of its constant.
 		switch t.Name {
-		case "int", "nat":
+		case "int", "nat", "char":
 			return immValue(t.Value), nil
 		case "bool":
 			if strings.EqualFold(t.Text, "true") || (t.Text == "" && t.Value != 0) {
 				return immValue(1), nil
 			}
 			return immValue(0), nil
-		case "string", "char":
+		case "string":
 			return b.stringLiteral(t.Text), nil
 		case "float":
 			f, err := strconv.ParseFloat(strings.ReplaceAll(t.Text, "_", ""), 64)
@@ -149,37 +154,25 @@ func (r *refLowerer) term(t *core.Term, depth int) (Value, error) {
 			return dst, nil
 		}
 		return Value{}, fmt.Errorf("backend: unbound variable %q", t.Name)
-	case core.KUnit, core.KInl, core.KTick, core.KAssume:
-		// Unit, a left injection, a tick and an assumption are 0.
+	case core.KUnit, core.KAssume:
+		// Unit and an assumption are 0.
 		return immValue(0), nil
-	case core.KInr:
-		return immValue(1), nil
-	case core.KProd:
-		// A tuple is its components; as a word it is its first one.
+	case core.KProd, core.KInl, core.KInr:
+		// A pair or an injection is built like the data it is (data.go).
 		parts, err := r.terms(t.Args, depth)
 		if err != nil {
 			return Value{}, err
 		}
-		handle, first := b.newVReg(), immValue(0)
-		if len(parts) > 0 {
-			first = parts[0]
-		}
-		b.copyTo(handle, first)
-		r.tuples[handle.ID] = parts
-		return handle, nil
+		return b.construct(structuralCtor(t.Kind), parts)
 	case core.KProj:
-		if len(t.Args) != 1 || t.Value < 1 {
+		if len(t.Args) != 1 || (t.Value != 1 && t.Value != 2) {
 			return Value{}, fmt.Errorf("backend: malformed projection")
 		}
 		inner, err := r.term(t.Args[0], depth+1)
 		if err != nil {
 			return Value{}, err
 		}
-		parts := r.tuples[inner.ID]
-		if inner.Kind != VReg || int(t.Value) > len(parts) {
-			return Value{}, fmt.Errorf("backend: projection %d outside tuple", t.Value)
-		}
-		return parts[t.Value-1], nil
+		return b.field(pairCtor, inner, int(t.Value-1)), nil
 	case core.KBorrow:
 		// The borrowed name is a 0 capability around the body.
 		if len(t.Args) != 1 || len(t.Binds) == 0 || t.Binds[0] == nil {
@@ -187,18 +180,23 @@ func (r *refLowerer) term(t *core.Term, depth int) (Value, error) {
 		}
 		return r.bind(t.Binds[0].Name, immValue(0), t.Args[0], depth)
 	case core.KNewRegion:
-		// A region marks the arena; its exit releases what the body
-		// allocated unless the result may hold it.
+		// A region marks the arena; its exit reclaims what the body
+		// allocated (regionExit: a reset, or an evacuation). A region
+		// that keeps its memory (regionKeeps) takes no mark.
 		if len(t.Args) != 1 || len(t.Binds) == 0 || t.Binds[0] == nil {
 			return Value{}, fmt.Errorf("backend: malformed region")
 		}
-		mark := b.newVReg()
-		b.emit(OpRegionEnter, mark, Value{}, Value{})
-		result, err := r.bind(t.Binds[0].Name, immValue(0), t.Args[0], depth)
-		if err == nil && !mayHoldMemory(t.Args[0].Type) {
-			b.emit(OpRegionExit, Value{}, mark, Value{})
+		keeps := b.regionKeeps(t.Args[0].Type)
+		var mark Value
+		if !keeps {
+			mark = b.newVReg()
+			b.emit(OpRegionEnter, mark, Value{}, Value{})
 		}
-		return result, err
+		result, err := r.bind(t.Binds[0].Name, immValue(0), t.Args[0], depth)
+		if err != nil || keeps {
+			return result, err
+		}
+		return b.regionExit(mark, result, t.Args[0].Type), nil
 	case core.KDrop:
 		if len(t.Args) != 1 {
 			return Value{}, fmt.Errorf("backend: malformed drop")
@@ -207,8 +205,9 @@ func (r *refLowerer) term(t *core.Term, depth int) (Value, error) {
 			return Value{}, err
 		}
 		return immValue(0), nil
-	case core.KProof, core.KCast, core.KGradeAnn:
-		// Erased wrappers: the wrapped term, or 0 for a bare proof.
+	case core.KProof, core.KCast, core.KGradeAnn, core.KTick:
+		// Erased wrappers (a tick is a cost annotation): the wrapped
+		// term, or 0 for a bare proof.
 		if len(t.Args) >= 1 {
 			return r.term(t.Args[0], depth+1)
 		}
@@ -377,7 +376,9 @@ func (r *refLowerer) match(t *core.Term, scrut Value, depth int) (Value, error) 
 			b.restorePatternBindings(mark)
 			return Value{}, err
 		}
+		cells := b.enterArm(t, c, scrut)
 		v, err := r.term(c.Body, depth+1)
+		b.leaveArm(cells)
 		b.restorePatternBindings(mark)
 		if err != nil {
 			return Value{}, err
@@ -413,7 +414,7 @@ func (r *refLowerer) app(t *core.Term, depth int) (Value, error) {
 	}
 	switch {
 	case b.data.byCtor[name] != nil && r.byName[name] == nil:
-		return b.construct(name, args)
+		return b.constructAt(t, name, args)
 	case builtin && name == "spawn":
 		// The thread runs the worker of apply%1.
 		worker := r.workers[spawnTarget]
@@ -429,10 +430,15 @@ func (r *refLowerer) app(t *core.Term, depth int) (Value, error) {
 		return task, nil
 	case builtin:
 		return b.lowerBuiltin(name, args)
+	case name == core.CallIndirectBuiltin:
+		return b.lowerCallIndirect(t.Args[0], args)
 	}
 	callee := r.workers[name]
 	if callee == "" {
 		return Value{}, fmt.Errorf("backend: call to unknown function %q", name)
+	}
+	if args, err = b.closureABIArgs(name, args, r.workers); err != nil {
+		return Value{}, err
 	}
 	dst := b.newVReg()
 	b.emitCall(dst, callee, args)
@@ -455,6 +461,9 @@ func (r *refLowerer) perform(t *core.Term, depth int) (Value, error) {
 			}
 			return b.channelOp(label, args)
 		}
+	}
+	if core.OperationEffect(t.Name) == "Bpf" {
+		return b.lowerBpf(t, func(a *core.Term) (Value, error) { return r.term(a, depth+1) })
 	}
 	if core.OperationEffect(t.Name) == "Io" {
 		args, err := r.terms(t.Args, depth)
@@ -483,28 +492,29 @@ func (r *refLowerer) perform(t *core.Term, depth int) (Value, error) {
 	return immValue(0), nil
 }
 
-// refEntryWrapper is the reference program entry of choices.md C12: it
-// parses the Int and Nat arguments (refArgument), copies an Array String
-// or List String of the arguments into the arena, calls the worker and
-// exits with the status its result gives. A known constant result is the
-// status itself, and an entry whose body is its one Int parameter exits
-// with that argument.
+// refEntryWrapper is the reference program entry of choices.md C18: it
+// parses the Int and Nat arguments (refArgument) and checks their
+// refinements (checkArguments), copies an Array String or List String of
+// the arguments into the arena, calls the worker and exits with the
+// status its result gives. Arguments are parsed and checked first on
+// every path: then a known constant result is the status itself (0 for
+// a result that is not a status word), and an entry whose body is its
+// one Int parameter exits with that argument.
 func refEntryWrapper(d *core.Decl, shape EntryShape, worker string, facts Facts, layout *dataLayout, target Target) (Function, error) {
 	b := newBuilder(d.Name, nil, facts)
 	b.data = layout
-	if facts.Constant != nil && shape.Result != "result" {
-		b.current().Term = Term{Kind: TermExit, Value: immValue(*facts.Constant)}
-		return *b.fn, nil
-	}
 	var args []Value
 	switch {
 	case target == BPF && shape.Args != "":
-		return Function{}, fmt.Errorf("backend: eBPF programs receive a context pointer, not command-line arguments")
+		return Function{}, limitf(CapArgv, "backend: eBPF programs receive a context pointer, not command-line arguments")
 	case target == BPF:
 		// No argument vector: every argument is absent.
 		for range shape.Ints {
 			args = append(args, immValue(0))
 		}
+		args = append(args, b.bpfContextArgs(shape)...)
+	case shape.Context != "":
+		return Function{}, fmt.Errorf("backend: entry %s takes the context of an eBPF program (%s); it runs only on bpfel-unknown-none", d.Name, shape.Context)
 	case len(shape.Ints) > 0 || shape.Args != "":
 		argv := b.newVReg()
 		b.emit(OpArgv, argv, Value{}, Value{})
@@ -522,6 +532,10 @@ func refEntryWrapper(d *core.Decl, shape EntryShape, worker string, facts Facts,
 			args = append(args, list)
 		}
 	}
+	b.checkArguments(shape, args)
+	if b.constantExit(shape) {
+		return *b.fn, nil
+	}
 	if len(shape.Ints) == 1 && d.Body != nil && d.Body.Kind == core.KVar && d.Params[0] != nil && d.Body.Name == d.Params[0].Name {
 		b.programExit(args[0])
 		return *b.fn, nil
@@ -529,7 +543,7 @@ func refEntryWrapper(d *core.Decl, shape EntryShape, worker string, facts Facts,
 	result := b.newVReg()
 	b.emitCall(result, worker, args)
 	switch shape.Result {
-	case "unit":
+	case "zero":
 		b.programExit(immValue(0))
 	case "result":
 		failed := b.addBlock("entry_error")
@@ -556,7 +570,7 @@ func refEntryWrapper(d *core.Decl, shape EntryShape, worker string, facts Facts,
 
 // refArgument is command-line argument i+1 as Int (nat false) or Nat, read
 // from the argument block argv (word 0 argc, word k+1 the address of
-// argument k's NUL-terminated text), as choices.md C12 states it:
+// argument k's NUL-terminated text), as choices.md C18 states it:
 //
 //   - absent (argc ≤ i+1): 0;
 //   - otherwise an optional '-' then at least one decimal digit, else exit
@@ -646,7 +660,7 @@ func provedByReference(ref, fn *Function) bool {
 	if ref.Hash() == fn.Hash() {
 		return true
 	}
-	_, ok := valueGraphProof(ref, fn)
+	_, ok := valueGraphProof(ref, fn, nil)
 	return ok
 }
 
@@ -776,42 +790,98 @@ func decodeBuildPayload(p []byte) (buildInputs, []string, error) {
 // checkBuildPayload re-checks a reference-lowering claim: it builds the
 // reference lowering of the payload's CORE module, binds the CORE and target
 // function digests to (beforeHash, afterHash), and proves every function text
-// of the payload equal to the reference function of its name.
+// of the payload equal to the reference function of its name. Every
+// function of a build claims the same payload, so the payload-wide part is
+// done once per payload (builtPayloads).
 func checkBuildPayload(beforeHash, afterHash hash.Hash, payload []byte) error {
+	b := builtPayloadOf(payload)
+	b.once.Do(func() { b.core, b.fns, b.err = checkBuiltFunctions(payload) })
+	if b.err != nil {
+		return b.err
+	}
+	if beforeHash != (hash.Hash{}) && b.core != beforeHash {
+		return fmt.Errorf("backend: reference lowering: CORE bytes do not match claim digest")
+	}
+	if afterHash != (hash.Hash{}) && !b.fns[afterHash] {
+		return fmt.Errorf("backend: reference lowering: claimed function digest not present in payload")
+	}
+	return nil
+}
+
+// builtPayloads holds the outcome of checkBuiltFunctions per payload, for
+// the payloads of the latest builds. A payload is looked up by a seeded
+// non-cryptographic hash and matched byte for byte against the copy kept
+// with its outcome: a build's many claims of one large payload cost one
+// fast pass over it each, not a cryptographic digest.
+var builtPayloads struct {
+	sync.Mutex
+	seed maphash.Seed
+	m    map[uint64][]*builtPayload
+	n    int
+}
+
+type builtPayload struct {
+	payload []byte // a copy of the checked bytes
+	once    sync.Once
+	core    hash.Hash          // digest of the CORE bytes
+	fns     map[hash.Hash]bool // digests of the proved function texts
+	err     error
+}
+
+func builtPayloadOf(payload []byte) *builtPayload {
+	builtPayloads.Lock()
+	defer builtPayloads.Unlock()
+	if builtPayloads.m == nil {
+		builtPayloads.seed = maphash.MakeSeed()
+	}
+	key := maphash.Bytes(builtPayloads.seed, payload)
+	for _, b := range builtPayloads.m[key] {
+		if bytes.Equal(b.payload, payload) {
+			return b
+		}
+	}
+	if builtPayloads.n >= 16 {
+		builtPayloads.m, builtPayloads.n = nil, 0
+	}
+	if builtPayloads.m == nil {
+		builtPayloads.m = map[uint64][]*builtPayload{}
+	}
+	b := &builtPayload{payload: bytes.Clone(payload)}
+	builtPayloads.m[key] = append(builtPayloads.m[key], b)
+	builtPayloads.n++
+	return b
+}
+
+// checkBuiltFunctions builds the reference lowering of the payload's CORE
+// module and proves every function text of the payload equal to its
+// reference function. It returns the CORE digest and the texts' digests.
+func checkBuiltFunctions(payload []byte) (hash.Hash, map[hash.Hash]bool, error) {
 	in, texts, err := decodeBuildPayload(payload)
 	if err != nil {
-		return err
-	}
-	if beforeHash != (hash.Hash{}) && hash.Bytes(in.core) != beforeHash {
-		return fmt.Errorf("backend: reference lowering: CORE bytes do not match claim digest")
+		return hash.Hash{}, nil, err
 	}
 	ref, _, err := referenceModule(in)
 	if err != nil {
-		return fmt.Errorf("backend: reference lowering: %w", err)
+		return hash.Hash{}, nil, fmt.Errorf("backend: reference lowering: %w", err)
 	}
 	refs := make(map[string]*Function, len(ref.Functions))
 	for i := range ref.Functions {
 		refs[ref.Functions[i].Name] = &ref.Functions[i]
 	}
-	matchedAfter := afterHash == (hash.Hash{})
+	fns := make(map[hash.Hash]bool, len(texts))
 	for _, text := range texts {
 		fn, err := ParseFunction(text)
 		if err != nil {
-			return err
-		}
-		if fn.Hash() == afterHash {
-			matchedAfter = true
+			return hash.Hash{}, nil, err
 		}
 		r := refs[fn.Name]
 		if r == nil {
-			return fmt.Errorf("backend: %s has no reference lowering", fn.Name)
+			return hash.Hash{}, nil, fmt.Errorf("backend: %s has no reference lowering", fn.Name)
 		}
 		if !provedByReference(r, fn) {
-			return fmt.Errorf("backend: %s is not proved equal to its reference lowering", fn.Name)
+			return hash.Hash{}, nil, fmt.Errorf("backend: %s is not proved equal to its reference lowering", fn.Name)
 		}
+		fns[fn.Hash()] = true
 	}
-	if !matchedAfter {
-		return fmt.Errorf("backend: reference lowering: claimed function digest not present in payload")
-	}
-	return nil
+	return hash.Bytes(in.core), fns, nil
 }

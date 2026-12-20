@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-shape line=7 message="product: matrix_mul inner: dimensions 3 ≠ 2"
 module example::shape_mismatch where
   // (2 × 3) · (2 × 3): the inner dimensions 3 and 2 differ.
   total fn product : Matrix ! {alloc}

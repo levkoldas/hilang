@@ -1,23 +1,73 @@
-/// Standard input, output and error.
+/// Standard input, output and error, and the native effect `Io` behind
+/// them and behind std::os (files, directories, the command line, the
+/// environment, clocks and the exit status).
 ///
 /// `Io` is a native effect: an operation no handler handles is performed
-/// by the program's default handler at the entry, which writes and reads
-/// with direct system calls (Linux write/read, WASI fd_write/fd_read).
-/// Standard output is buffered in one static buffer, written with one
-/// system call when full and at exit; standard error is not buffered, and
-/// a read from standard input writes the pending output first. A failed
-/// write or read exits with status 77. A handler of `Io` (to capture
-/// output in a test, say) replaces the default one where it is installed.
+/// by the program's default handler at the entry, which makes direct
+/// system calls (Linux on x86-64, AArch64 and RISC-V; WASI preview1 on
+/// wasm32 and wasm64, where paths are relative to the first preopened
+/// directory). Freestanding and eBPF programs have no operating system:
+/// a program performing an operation other than `write`, `writeInt`,
+/// `writeChar` and `exit` is rejected when compiled for them. Standard
+/// output is buffered in one static buffer, written with one system call
+/// when full and at exit; standard error is not buffered, and a read
+/// from standard input writes the pending output first. A failed
+/// `write`, `writeInt`, `writeChar`, `read`, `readAll` or `readDir`
+/// exits with status 77; std::os reports the other operations' failures
+/// as an `IoError`. A handler of `Io` (to capture output in a test, say)
+/// replaces the default one where it is installed.
 module std::io where
   @[open] import std::list
 
-  /// write fd s writes the bytes of s to descriptor fd; writeInt fd n its
-  /// decimal digits; read fd n reads at most n bytes ("" at end of file);
-  /// readAll fd reads to end of file; poll fd waits, busy-polling (never
-  /// sleeping in the kernel), until fd is readable, at end of file or
-  /// failed (the `@[poll]` lowering of a read, poll-vs-intr; on targets
-  /// without polling it returns at once and the read blocks).
-  @[native] effect Io { write : Int -> String -> (); writeInt : Int -> Int -> (); read : Int -> Int -> String; readAll : Int -> String; poll : Int -> () }
+  /// The operations. write fd s writes the bytes of s to descriptor fd;
+  /// writeInt fd n its decimal digits; writeChar fd c the UTF-8 encoding
+  /// of c; read fd n reads at most n bytes ("" at end of file); readAll fd
+  /// reads to end of file; poll fd waits, busy-polling (never sleeping in
+  /// the kernel), until fd is readable, at end of file or failed (the
+  /// `@[poll]` lowering of a read, poll-vs-intr; on targets without
+  /// polling it returns at once and the read blocks). writeInt and
+  /// writeChar format in a static scratch buffer: they allocate nothing.
+  ///
+  /// The others return a negated error code (std::os's `IoError` codes,
+  /// the Linux errno numbers on every target) on failure: open path mode
+  /// opens path for reading (mode 0), for writing, created or truncated (1),
+  /// for appending, created when missing (2), or as a directory (3) and
+  /// returns the descriptor; close fd closes it (0); put fd s writes all
+  /// of s (0); stat path field is the size in bytes (field 0), the kind
+  /// (1: 0 a file, 1 a directory, 2 anything else) or the modification
+  /// time in nanoseconds since the epoch (2) of path, following
+  /// symbolic links; unlink path dir removes a file (dir 0) or an empty
+  /// directory (dir 1); rename from to renames, replacing to; mkdir path
+  /// creates a directory. readDir fd is the names in the open directory
+  /// fd, without "." and "..", each followed by a NUL byte. args () is
+  /// the command-line arguments, the program name first, and environ ()
+  /// the environment's NAME=value entries, each followed by a NUL byte.
+  /// clock c is the time of clock c in nanoseconds (0: since the epoch,
+  /// 1: monotonic, from an unspecified start); sleep ns suspends the
+  /// program for at least ns nanoseconds; exit status writes the pending
+  /// output and ends the program with that status (its low 8 bits on
+  /// Linux).
+  @[native] effect Io {
+    write : Int -> String -> ();
+    writeInt : Int -> Int -> ();
+    writeChar : Int -> Char -> ();
+    read : Int -> Int -> String;
+    readAll : Int -> String;
+    poll : Int -> ();
+    open : String -> Int -> Int;
+    close : Int -> Int;
+    put : Int -> String -> Int;
+    stat : String -> Int -> Int;
+    unlink : String -> Int -> Int;
+    rename : String -> String -> Int;
+    mkdir : String -> Int;
+    readDir : Int -> String;
+    args : () -> String;
+    environ : () -> String;
+    clock : Int -> Int;
+    sleep : Int -> ();
+    exit : Int -> ()
+  }
 
   /// Values with a textual form: `display fd x` writes the text of x to
   /// descriptor fd. Instances are resolved during elaboration and every
@@ -37,6 +87,10 @@ module std::io where
 
   instance displayBool : Display Bool where
     display fd b = perform Io.write(fd, if b then "true" else "false")
+
+  /// The UTF-8 encoding of the character.
+  instance displayChar : Display Char where
+    display fd c = perform Io.writeChar(fd, c)
 
   /// `[x₁, x₂, …]`.
   instance displayList [d : Display a] : Display (List a) where
@@ -69,3 +123,4 @@ module std::io where
 
   /// Reads standard input to its end.
   fn readAllStdin : String ! {Io} = perform Io.readAll(0)
+

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -12,6 +13,14 @@ const (
 	x86ExitThread    = 60
 	genericExitGroup = 94 // AArch64 and RISC-V
 	genericExit      = 93
+	// clone and futex on AArch64 and RISC-V (the LLVM path's AArch64
+	// runtime spawns and joins with them).
+	genericClone = 220
+	genericFutex = 98
+	// arch_prctl(ARCH_SET_FS, base): the LLVM path's x86-64 runtime
+	// points the main thread's FS base at its arena record.
+	x86ArchPrctl = 158
+	archSetFS    = 0x1002
 )
 
 // System calls (OpSys Target). Results are negative on failure; the
@@ -31,10 +40,133 @@ const (
 	// poll(pollfd address, timespec address): ppoll of one descriptor
 	// with that timeout and no signal mask → the number ready.
 	sysPoll = "poll"
+	// append(path address, path bytes) → fd: write-only at the end,
+	// created when missing (mode 0644); opendir(path address, path
+	// bytes) → fd of a directory, failing for anything else.
+	sysAppend  = "append"
+	sysOpenDir = "opendir"
+	// unlink, rmdir and mkdir(path address, path bytes) → 0: remove a
+	// file, remove an empty directory, create a directory (mode 0777).
+	sysUnlink = "unlink"
+	sysRmdir  = "rmdir"
+	sysMkdir  = "mkdir"
+	// rename(old address, old bytes, new address, new bytes) → 0,
+	// replacing new.
+	sysRename = "rename"
+
+	// Linux only (the builder emits the WASI kinds below on Wasm).
+	//
+	// statx(path address, path bytes, buffer) → 0: struct statx (256
+	// bytes) of path, following symbolic links, at buffer.
+	sysStatx = "statx"
+	// getdents(fd, buffer, bytes) → bytes of struct linux_dirent64
+	// records at buffer, 0 at the end of the directory.
+	sysGetdents = "getdents"
+	// clock_gettime(clock, buffer) → 0: struct timespec {seconds,
+	// nanoseconds} at buffer.
+	sysClockGettime = "clock_gettime"
+	// nanosleep(buffer) → 0: sleeps for the timespec at buffer; −EINTR
+	// with the remaining time written back there.
+	sysNanosleep = "nanosleep"
+	// futex_wait(word address, expected) → 0: sleeps while the word's
+	// low 32 bits hold expected (FUTEX_WAIT_PRIVATE, no timeout), else
+	// −EAGAIN; futex_wake(word address) → the number woken: wakes one
+	// thread waiting on the word (FUTEX_WAKE_PRIVATE). wasi-threads has
+	// them as memory.atomic.wait64 and memory.atomic.notify.
+	sysFutexWait = "futex_wait"
+	sysFutexWake = "futex_wake"
+
+	// WASI only.
+	//
+	// filestat(path address, path bytes, buffer) → 0: path_filestat_get,
+	// the filestat (64 bytes) of path, following symbolic links.
+	sysFilestat = "path_filestat_get"
+	// readdir(fd, buffer, bytes, cookie, used address) → 0: fd_readdir,
+	// dirent records from cookie on at buffer and the bytes used at the
+	// used address (32 bits).
+	sysReaddir = "fd_readdir"
+	// clock_time_get(clock, buffer) → 0: the time in nanoseconds (64
+	// bits) at buffer.
+	sysClockTimeGet = "clock_time_get"
+	// poll_oneoff(subscription address, event address, count address)
+	// → 0: waits for the one subscription (48 bytes), writing its event
+	// (32 bytes) and the event count (32 bits).
+	sysPollOneoff = "poll_oneoff"
+	// args_sizes_get and environ_sizes_get(count address, bytes address)
+	// → 0: the number of entries and the bytes of their text (32 bits
+	// each); args_get and environ_get(pointers, text, pointer bytes, text
+	// bytes) → 0: the entries' addresses and their NUL-terminated text.
+	sysArgsSizesGet    = wasiArgsSizes
+	sysArgsGet         = wasiArgs
+	sysEnvironSizesGet = "environ_sizes_get"
+	sysEnvironGet      = "environ_get"
 )
 
 // sysArity is the argument count of each system call.
-var sysArity = map[string]int{sysWrite: 3, sysRead: 3, sysOpen: 2, sysClose: 1, sysCreate: 2, sysMbind: 3, sysPoll: 2}
+var sysArity = map[string]int{sysWrite: 3, sysRead: 3, sysOpen: 2, sysClose: 1, sysCreate: 2, sysMbind: 3, sysPoll: 2,
+	sysAppend: 2, sysOpenDir: 2, sysUnlink: 2, sysRmdir: 2, sysMkdir: 2, sysRename: 4,
+	sysStatx: 3, sysGetdents: 3, sysClockGettime: 2, sysNanosleep: 1,
+	sysFutexWait: 2, sysFutexWake: 1,
+	sysFilestat: 3, sysReaddir: 5, sysClockTimeGet: 2, sysPollOneoff: 3,
+	sysArgsSizesGet: 2, sysArgsGet: 4, sysEnvironSizesGet: 2, sysEnvironGet: 4}
+
+// sysWrites lists the operands of a system call that are addresses of
+// memory the call writes.
+func sysWrites(inst *Inst) []Value {
+	switch inst.Target {
+	case sysRead, sysGetdents, sysClockGettime, sysClockTimeGet:
+		return inst.Args[1:2]
+	case sysPoll, sysNanosleep:
+		return inst.Args[0:1]
+	case sysStatx, sysFilestat:
+		return inst.Args[2:3]
+	case sysReaddir:
+		return []Value{inst.Args[1], inst.Args[4]}
+	case sysPollOneoff:
+		return inst.Args[1:3]
+	case sysArgsSizesGet, sysArgsGet, sysEnvironSizesGet, sysEnvironGet:
+		return inst.Args[0:2]
+	}
+	return nil
+}
+
+// sysBuffers lists, for system call name on argument values args, the
+// arguments that are addresses of memory the call reads or writes and
+// the (address, bytes) ranges of memory it reads, in order: what the call
+// observes of such an argument is the bytes it reads, not the address.
+// A futex word and the range mbind moves are addresses the call acts on
+// as such.
+func sysBuffers(name string, args []uint64) (addrs []int, reads [][2]uint64) {
+	if len(args) < sysArity[name] {
+		return nil, nil
+	}
+	switch name {
+	case sysWrite:
+		return []int{1}, [][2]uint64{{args[1], args[2]}}
+	case sysRead, sysGetdents, sysClockGettime, sysClockTimeGet:
+		return []int{1}, nil
+	case sysOpen, sysCreate, sysAppend, sysOpenDir, sysUnlink, sysRmdir, sysMkdir:
+		return []int{0}, [][2]uint64{{args[0], args[1]}}
+	case sysRename:
+		return []int{0, 2}, [][2]uint64{{args[0], args[1]}, {args[2], args[3]}}
+	case sysStatx, sysFilestat:
+		return []int{0, 2}, [][2]uint64{{args[0], args[1]}}
+	case sysMbind:
+		return []int{2}, [][2]uint64{{args[2], 8}}
+	case sysPoll:
+		// struct pollfd (8 bytes) and struct timespec (16 bytes).
+		return []int{0, 1}, [][2]uint64{{args[0], 8}, {args[1], 16}}
+	case sysNanosleep:
+		return []int{0}, [][2]uint64{{args[0], 16}}
+	case sysReaddir:
+		return []int{1, 4}, nil
+	case sysPollOneoff:
+		return []int{0, 1, 2}, [][2]uint64{{args[0], 48}}
+	case sysArgsSizesGet, sysArgsGet, sysEnvironSizesGet, sysEnvironGet:
+		return []int{0, 1}, nil
+	}
+	return nil, nil
+}
 
 // linuxSys is a Linux system call: its number and its register arguments,
 // where a constant replaces an operand: Linux has no plain open on AArch64
@@ -58,11 +190,23 @@ const atFDCWD = ^uint64(99) // -100
 var linuxNumbers = map[string][2]uint64{
 	sysWrite: {1, 64}, sysRead: {0, 63}, sysOpen: {257, 56}, sysClose: {3, 57}, sysCreate: {257, 56},
 	sysMbind: {237, 235}, sysPoll: {271, 73},
+	sysAppend: {257, 56}, sysOpenDir: {257, 56}, sysUnlink: {263, 35}, sysRmdir: {263, 35}, sysMkdir: {258, 34},
+	sysRename: {316, 276}, sysStatx: {332, 291}, sysGetdents: {217, 61}, sysClockGettime: {228, 113},
+	sysNanosleep: {35, 101},
+	sysFutexWait: {202, 98}, sysFutexWake: {202, 98},
 }
 
 const (
 	oCreateFlags = 0x241 // O_WRONLY | O_CREAT | O_TRUNC
+	oAppendFlags = 0x441 // O_WRONLY | O_CREAT | O_APPEND
 	createMode   = 0o644
+	mkdirMode    = 0o777
+	// O_DIRECTORY: AArch64 numbers it apart from x86-64 and RISC-V.
+	oDirectory        = 0x10000
+	oDirectoryAArch64 = 0x4000
+	atRemoveDir       = 0x200
+	// statx's mask: STATX_BASIC_STATS.
+	statxBasic = 0x7ff
 	// mbind's mode and flags, and its node-mask length in bits plus
 	// the one the kernel drops (as libnuma passes it).
 	mpolPreferred = 1
@@ -71,6 +215,9 @@ const (
 	// ppoll's descriptor count and signal-set size (unused: no mask).
 	pollOne        = 1
 	pollSigsetSize = 8
+	// futex operations on a process-private word.
+	futexWaitPrivate = 128
+	futexWakePrivate = 129
 )
 
 func linuxSyscall(kind string, target Target) (linuxSys, error) {
@@ -96,8 +243,50 @@ func linuxSyscall(kind string, target Target) (linuxSys, error) {
 		args = []sysArg{op(0), op(1), constant(mpolPreferred), op(2), constant(mbindMaxNode), constant(mpolMFMove)}
 	case sysPoll:
 		args = []sysArg{op(0), constant(pollOne), op(1), constant(0), constant(pollSigsetSize)}
+	case sysAppend:
+		args = []sysArg{constant(atFDCWD), op(0), constant(oAppendFlags), constant(createMode)}
+	case sysOpenDir:
+		flags := uint64(oDirectory)
+		if target == AArch64 {
+			flags = oDirectoryAArch64
+		}
+		args = []sysArg{constant(atFDCWD), op(0), constant(flags), constant(0)}
+	case sysUnlink:
+		args = []sysArg{constant(atFDCWD), op(0), constant(0)}
+	case sysRmdir:
+		args = []sysArg{constant(atFDCWD), op(0), constant(atRemoveDir)}
+	case sysMkdir:
+		args = []sysArg{constant(atFDCWD), op(0), constant(mkdirMode)}
+	case sysRename:
+		// renameat2 with no flags: RISC-V has no renameat.
+		args = []sysArg{constant(atFDCWD), op(0), constant(atFDCWD), op(2), constant(0)}
+	case sysStatx:
+		args = []sysArg{constant(atFDCWD), op(0), constant(0), constant(statxBasic), op(2)}
+	case sysClockGettime:
+		args = []sysArg{op(0), op(1)}
+	case sysNanosleep:
+		args = []sysArg{op(0), op(0)}
+	case sysFutexWait:
+		args = []sysArg{op(0), constant(futexWaitPrivate), op(1), constant(0)}
+	case sysFutexWake:
+		args = []sysArg{op(0), constant(futexWakePrivate), constant(1)}
 	}
 	return linuxSys{number, args}, nil
+}
+
+// sysOperands lists the OpSys operands call passes to the kernel, in
+// order: an operand the call does not pass (statx's and rename's path
+// lengths, the paths being NUL-terminated) is none of the system call's
+// semantics.
+func sysOperands(call linuxSys) []int {
+	var out []int
+	for _, a := range call.args {
+		if a.operand >= 0 && !slices.Contains(out, a.operand) {
+			out = append(out, a.operand)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // x86SysRegs are the Linux x86-64 system call argument registers.
@@ -260,15 +449,16 @@ type wasiImport struct {
 	params []byte // value types; every function returns an i32 errno
 }
 
-// wasiImports lists the imports in module order.
-var wasiImports = []wasiImport{
+// wasiImports lists the imports in module order: the hand-placed calls,
+// then those wasiCall makes from their parameter lists.
+var wasiImports = append([]wasiImport{
 	{sysWrite, "fd_write", []byte{0x7f, 0x7f, 0x7f, 0x7f}},
 	{sysRead, "fd_read", []byte{0x7f, 0x7f, 0x7f, 0x7f}},
 	{sysOpen, "path_open", []byte{0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f}},
 	{sysClose, "fd_close", []byte{0x7f}},
 	{wasiArgsSizes, "args_sizes_get", []byte{0x7f, 0x7f}},
 	{wasiArgs, "args_get", []byte{0x7f, 0x7f}},
-}
+}, wasiCallImports()...)
 
 // The argument vector's WASI functions (OpArgv) share the import
 // table with the system calls under these kinds.
@@ -278,9 +468,10 @@ const (
 )
 
 // wasiImportFor maps a system call kind to the WASI function behind it
-// (create shares path_open with open).
+// (create, append and opendir share path_open with open).
 func wasiImportFor(kind string) string {
-	if kind == sysCreate {
+	switch kind {
+	case sysCreate, sysAppend, sysOpenDir:
 		return sysOpen
 	}
 	return kind
@@ -318,9 +509,15 @@ const (
 // memories with memory.copy (to the window before write and open, back
 // after a successful read), the window growing to fit.
 func (e *wasmEncoder) sys(inst Inst) error {
+	if inst.Target == sysFutexWait || inst.Target == sysFutexWake {
+		return e.futex(inst)
+	}
 	index, ok := e.sysImports[wasiImportFor(inst.Target)]
 	if !ok {
 		return fmt.Errorf("unknown system call %q", inst.Target)
+	}
+	if params, generic := wasiCalls[inst.Target]; generic {
+		return e.wasiCall(inst, params, index)
 	}
 	push32 := func(v Value) error {
 		if err := e.push(v); err != nil {
@@ -423,7 +620,7 @@ func (e *wasmEncoder) sys(inst Inst) error {
 		scratch()
 		e.emit(0x41, 0x08, 0x6a)
 		result = 8
-	case sysOpen, sysCreate:
+	case sysOpen, sysCreate, sysAppend, sysOpenDir:
 		if err := window(0, true); err != nil {
 			return err
 		}
@@ -434,14 +631,19 @@ func (e *wasmEncoder) sys(inst Inst) error {
 		if err := length(0); err != nil {
 			return err
 		}
-		oflags, rights := uint64(0), uint64(wasiRightsRead)
-		if inst.Target == sysCreate {
+		oflags, rights, fdflags := uint64(0), uint64(wasiRightsRead), uint64(0)
+		switch inst.Target {
+		case sysCreate:
 			oflags, rights = wasiCreateTrunc, wasiRightsWrite
+		case sysAppend:
+			oflags, rights, fdflags = wasiCreate, wasiRightsWrite, wasiFdAppend
+		case sysOpenDir:
+			oflags, rights = wasiDirectory, wasiRightsReaddir
 		}
 		e.emit(0x41, byte(oflags)) // oflags
 		e.iconst(rights)
 		e.iconst(rights)
-		e.emit(0x41, 0x00) // fdflags
+		e.emit(0x41, byte(fdflags))
 		scratch()
 		e.emit(0x41, 0x08, 0x6a) // the opened fd at scratch + 8
 		result = 8
@@ -452,26 +654,13 @@ func (e *wasmEncoder) sys(inst Inst) error {
 	}
 	e.emit(0x10)
 	e.uleb(uint64(index))
-	copyBack := e.memory64 && inst.Target == sysRead
-	if inst.Dst.Kind == NoValue && !copyBack {
-		e.emit(0x1a) // drop the errno
-		return nil
-	}
-	if inst.Dst.Kind == NoValue {
+	// The copy back reads the buffer operand, so it runs before Dst is
+	// written: Dst may share its local with an operand that dies here.
+	if e.memory64 && inst.Target == sysRead {
+		c := uint64(e.i32Locals + 1)
+		e.emit(0x22) // local.tee c: the errno
+		e.uleb(c)
 		e.emit(0x45, 0x04, 0x40) // i32.eqz; if: the read succeeded
-	} else {
-		e.emit(0xad) // i64.extend_i32_u
-		if err := e.localSet(inst.Dst); err != nil {
-			return err
-		}
-		if copyBack {
-			if err := e.localGet(inst.Dst); err != nil {
-				return err
-			}
-			e.emit(0x50, 0x04, 0x40) // i64.eqz; if: the read succeeded
-		}
-	}
-	if copyBack {
 		if err := e.push(inst.Args[1]); err != nil {
 			return err
 		}
@@ -480,10 +669,16 @@ func (e *wasmEncoder) sys(inst Inst) error {
 		e.emit(0x28) // i32.load: the bytes read
 		memarg(2, 8)
 		e.emit(0xfc, 0x0a, 0x00, wasiWindow) // memory.copy heap ← window
-		e.emit(0x0b)                         // end
+		e.emit(0x0b, 0x20)                   // end; local.get c
+		e.uleb(c)
 	}
 	if inst.Dst.Kind == NoValue {
+		e.emit(0x1a) // drop the errno
 		return nil
+	}
+	e.emit(0xad) // i64.extend_i32_u
+	if err := e.localSet(inst.Dst); err != nil {
+		return err
 	}
 	negErrno := func() error {
 		e.iconst(0)
@@ -509,6 +704,36 @@ func (e *wasmEncoder) sys(inst Inst) error {
 		return err
 	}
 	e.emit(0x50, 0x1b) // i64.eqz; select
+	return e.localSet(inst.Dst)
+}
+
+// futex waits on or wakes a word of the shared memory of a wasi-threads
+// module: memory.atomic.wait64(word, expected, no timeout), whose result
+// is 0 (woken), 1 (not expected) or 2 (timed out), or
+// memory.atomic.notify(word, 1), the number woken.
+func (e *wasmEncoder) futex(inst Inst) error {
+	if !e.threads {
+		return fmt.Errorf("%s without threads", inst.Target)
+	}
+	if err := e.push(inst.Args[0]); err != nil {
+		return err
+	}
+	e.emit(0xa7) // i32.wrap_i64
+	if inst.Target == sysFutexWait {
+		if err := e.push(inst.Args[1]); err != nil {
+			return err
+		}
+		e.iconst(^uint64(0))
+		e.emit(0xfe, 0x02, 0x03, 0x00) // memory.atomic.wait64
+	} else {
+		e.emit(0x41, 0x01)             // i32.const 1
+		e.emit(0xfe, 0x00, 0x02, 0x00) // memory.atomic.notify
+	}
+	if inst.Dst.Kind == NoValue {
+		e.emit(0x1a) // drop
+		return nil
+	}
+	e.emit(0xad) // i64.extend_i32_u
 	return e.localSet(inst.Dst)
 }
 
@@ -710,3 +935,54 @@ var riscvStackGuardBytes = sync.OnceValue(func() []byte {
 
 // threadAltStack gives a spawned thread its own alternate signal stack.
 func (e *riscvEncoder) threadAltStack() { e.mapAltStack() }
+
+// kernelArgs lists the operands of inst (an OpSys) its Linux form on
+// target passes to the kernel (sysOperands), and whether that drops any:
+// the machine code computes nothing else. A call without a Linux form
+// keeps its operands.
+func kernelArgs(inst *Inst, target Target) ([]Value, bool) {
+	call, err := linuxSyscall(inst.Target, target)
+	if err != nil {
+		return inst.Args, false
+	}
+	ops := sysOperands(call)
+	if len(ops) == len(inst.Args) {
+		return inst.Args, false
+	}
+	args := make([]Value, len(ops))
+	for j, i := range ops {
+		args[j] = inst.Args[i]
+	}
+	return args, true
+}
+
+// kernelReference is fn as its Linux machine code on target makes its
+// system calls, each with the operands the kernel reads alone
+// (kernelArgs): the path lengths of open, statx, rename and the like are
+// none of the call's semantics there, the paths being NUL-terminated. It
+// is fn itself when no call drops an operand.
+func kernelReference(fn *Function, target Target) *Function {
+	out := fn
+	for bi := range fn.Blocks {
+		for ii := range fn.Blocks[bi].Insts {
+			inst := &fn.Blocks[bi].Insts[ii]
+			if inst.Op != OpSys {
+				continue
+			}
+			args, dropped := kernelArgs(inst, target)
+			if !dropped {
+				continue
+			}
+			if out == fn {
+				c := *fn
+				c.Blocks = slices.Clone(fn.Blocks)
+				out = &c
+			}
+			if &out.Blocks[bi].Insts[0] == &fn.Blocks[bi].Insts[0] {
+				out.Blocks[bi].Insts = slices.Clone(fn.Blocks[bi].Insts)
+			}
+			out.Blocks[bi].Insts[ii].Args = args
+		}
+	}
+	return out
+}

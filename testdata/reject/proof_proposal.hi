@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-proof line=5 message="double_twice: the proposed script \"refl\" is not admitted: core: refl does not prove"
 module example::proof_proposal where
   total fn double (n : Int) : Int = n + n
 

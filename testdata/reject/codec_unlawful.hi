@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-codec line=10 message="instance reversedCodec of Codec has no proved round-trip law: a theorem"
 /// A codec without its round-trip law: codec-law-check rejects the
 /// instance.
 module example::codec_unlawful where

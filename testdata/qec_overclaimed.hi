@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quantum line=12 message="two inequivalent single-qubit errors share a syndrome"
 module example::qec_overclaimed where
   @[open] import std::quantum
 

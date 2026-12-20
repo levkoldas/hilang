@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -397,9 +396,9 @@ func (pr Protocol) Typecheck() error {
 	return nil
 }
 
-// attackerKnowledge is everything public plus everything sent, plus the
-// compromised long-term keys when compromised is set.
-func (pr Protocol) attackerKnowledge(compromised bool) *Knowledge {
+// attackerKnowledge is the passive attacker's: every public name, plus
+// everything sent outside the given branch (−1: everything).
+func (pr Protocol) attackerKnowledge(branch int) *Knowledge {
 	names := map[string]bool{}
 	var terms []*Term
 	for _, a := range pr.Actions {
@@ -409,7 +408,7 @@ func (pr Protocol) attackerKnowledge(compromised bool) *Knowledge {
 		for _, t := range a.Terms {
 			atoms(t, names)
 		}
-		if a.Op == "send" {
+		if a.Op == "send" && !slices.ContainsFunc(a.Guards, func(g domains.Guard) bool { return g.Branch == branch }) {
 			terms = append(terms, a.Terms...)
 		}
 	}
@@ -422,52 +421,30 @@ func (pr Protocol) attackerKnowledge(compromised bool) *Knowledge {
 	}
 	sort.Strings(sorted)
 	for _, n := range sorted {
-		secretName := pr.Fresh[n] || pr.LongTerm[n]
-		if !secretName || compromised && pr.LongTerm[n] {
+		if !pr.Fresh[n] && !pr.LongTerm[n] {
 			terms = append(terms, &Term{Name: n})
 		}
 	}
 	return NewKnowledge(append(terms, pr.Known...))
 }
 
-// CheckSecrecyAndAuthentication proves the claims against the Dolev–Yao
-// attacker who controls the network ("dy-adversary-check"): no secret is
-// derivable, and every end(e, t) is preceded by a distinct begin(e, t)
+// CheckSecrecyAndAuthentication proves the claims against the active
+// Dolev–Yao attacker who controls the network ("dy-adversary-check"): in no
+// interleaving of the bounded sessions does the attacker derive a session's
+// secret, and every end(e, t) is preceded by a distinct begin(e, t)
 // (injective agreement).
-func (pr Protocol) CheckSecrecyAndAuthentication() error {
-	k := pr.attackerKnowledge(false)
-	for _, s := range pr.Secrets {
-		if k.Derives(s) {
-			return domains.Diagnostic(DiagCode, s.Span, "%s: the attacker derives secret %s", pr.Decl, s)
-		}
-	}
-	begun := map[string]int{}
-	for _, a := range pr.Actions {
-		if a.Impl {
-			continue
-		}
-		key := ""
-		if len(a.Terms) == 2 {
-			key = a.Terms[0].String() + "|" + a.Terms[1].String()
-		}
-		switch a.Op {
-		case "begin":
-			begun[key]++
-		case "end":
-			if begun[key] == 0 {
-				return domains.Diagnostic(DiagCode, a.Span, "%s: end %s(%s) without a matching begin", pr.Decl, a.Terms[0], a.Terms[1])
-			}
-			begun[key]--
-		}
-	}
-	return nil
+func (pr Protocol) CheckSecrecyAndAuthentication() (Analysis, error) {
+	return pr.prove(Secrecy | Agreement)
 }
 
-// CheckNoLeak proves information-flow secrecy ("ifc-secret-proof"): every
-// fresh and long-term name labeled secret by its declaration stays
-// underivable, as do declared secrets.
-func (pr Protocol) CheckNoLeak() ([]string, error) {
-	k := pr.attackerKnowledge(false)
+// CheckNoLeak proves information-flow secrecy ("ifc-secret-proof"): no
+// fresh or long-term name, all labeled secret by their declaration, and no
+// claimed secret ever flows to the active attacker.
+func (pr Protocol) CheckNoLeak() ([]string, Analysis, error) {
+	a, err := pr.prove(Names | Secrecy)
+	if err != nil {
+		return nil, a, err
+	}
 	var protected []string
 	for _, set := range []map[string]bool{pr.Fresh, pr.LongTerm} {
 		for n := range set {
@@ -475,17 +452,18 @@ func (pr Protocol) CheckNoLeak() ([]string, error) {
 		}
 	}
 	sort.Strings(protected)
-	for _, n := range protected {
-		if k.Derives(&Term{Name: n}) {
-			return nil, domains.Diagnostic(DiagCode, pr.NameSpans[n], "%s: secret-labeled %s flows to the attacker", pr.Decl, n)
-		}
+	return protected, a, nil
+}
+
+func (pr Protocol) prove(goals Goal) (Analysis, error) {
+	a, err := pr.Analyze(goals)
+	if err != nil {
+		return a, err
 	}
-	for _, s := range pr.Secrets {
-		if k.Derives(s) {
-			return nil, domains.Diagnostic(DiagCode, s.Span, "%s: secret %s flows to the attacker", pr.Decl, s)
-		}
+	if a.Attack != nil {
+		return a, a.Attack.Diagnostic(pr.Decl)
 	}
-	return protected, nil
+	return a, nil
 }
 
 // shape abstracts a message for indistinguishability: public atoms stay,
@@ -515,7 +493,6 @@ func shape(t *Term, k *Knowledge) string {
 // equal shapes, where ciphertexts under keys the attacker lacks share one
 // type (Cortier et al., "A type system for privacy properties", CCS 2017).
 func (pr Protocol) CheckBranchEquivalence() (int, error) {
-	k := pr.attackerKnowledge(false)
 	arms := map[int]map[int][]string{}
 	for _, a := range pr.Actions {
 		if a.Op != "send" || len(a.Guards) == 0 || a.Impl {
@@ -525,6 +502,9 @@ func (pr Protocol) CheckBranchEquivalence() (int, error) {
 		if arms[g.Branch] == nil {
 			arms[g.Branch] = map[int][]string{}
 		}
+		// The attacker observes one arm: what the branch sends is not
+		// known in advance.
+		k := pr.attackerKnowledge(g.Branch)
 		arms[g.Branch][g.Arm] = append(arms[g.Branch][g.Arm], shape(a.Terms[0], k))
 	}
 	for b := range len(pr.Branches) {
@@ -537,241 +517,13 @@ func (pr Protocol) CheckBranchEquivalence() (int, error) {
 	return len(pr.Branches), nil
 }
 
-// ProVerif renders the model in the applied pi calculus accepted by
-// ProVerif ("tamarin-proverif-bridge"): one process per role over the
-// public channel c, sends as out, receives as in, authentication events,
-// a secrecy query per claim. Every message is a bitstring; fresh names
-// and long-term keys are private free names; flattened Diffie–Hellman
-// exponents are written as nested exp.
-func (pr Protocol) ProVerif() string {
-	var b strings.Builder
-	b.WriteString("free c: channel.\n" +
-		"fun enc(bitstring, bitstring): bitstring.\nreduc forall k: bitstring, m: bitstring; dec(k, enc(k, m)) = m.\n" +
-		"fun pk(bitstring): bitstring.\nfun aenc(bitstring, bitstring): bitstring.\n" +
-		"reduc forall k: bitstring, m: bitstring; adec(k, aenc(pk(k), m)) = m.\n" +
-		"fun h(bitstring): bitstring.\nfun pair(bitstring, bitstring): bitstring.\n" +
-		"reduc forall x: bitstring, y: bitstring; fst(pair(x, y)) = x.\nreduc forall x: bitstring, y: bitstring; snd(pair(x, y)) = y.\n" +
-		"fun exp(bitstring, bitstring): bitstring.\nconst g: bitstring.\n" +
-		"equation forall x: bitstring, y: bitstring; exp(exp(g, x), y) = exp(exp(g, y), x).\n")
-	public := map[string]bool{}
-	for _, a := range pr.Actions {
-		if !a.Impl {
-			for _, t := range a.Terms[len(a.Terms)-1:] {
-				atoms(t, public)
-			}
-		}
-	}
-	for _, t := range append(slices.Clone(pr.Known), pr.Secrets...) {
-		atoms(t, public)
-	}
-	names := slices.Sorted(maps.Keys(public))
-	for _, n := range names {
-		switch {
-		case n == "g":
-		case pr.Fresh[n] || pr.LongTerm[n]:
-			fmt.Fprintf(&b, "free %s: bitstring [private].\n", n)
-		default:
-			fmt.Fprintf(&b, "free %s: bitstring.\n", n)
-		}
-	}
-	events := map[string]bool{}
-	for _, a := range pr.Actions {
-		if (a.Op == "begin" || a.Op == "end") && !a.Impl {
-			events[a.Op+"_"+a.Terms[0].Name] = true
-		}
-	}
-	for _, e := range slices.Sorted(maps.Keys(events)) {
-		fmt.Fprintf(&b, "event %s(bitstring).\n", e)
-	}
-	for _, s := range pr.Secrets {
-		fmt.Fprintf(&b, "query attacker(%s).\n", proverifTerm(s))
-	}
-	for _, r := range pr.Roles {
-		fmt.Fprintf(&b, "let %s =\n", r)
-		recv := 0
-		for _, a := range pr.Actions {
-			if a.Role != r || a.Impl || len(a.Guards) > 0 {
-				continue
-			}
-			switch a.Op {
-			case "send":
-				fmt.Fprintf(&b, "  out(c, %s);\n", proverifTerm(a.Terms[0]))
-			case "recv":
-				fmt.Fprintf(&b, "  in(c, x%d: bitstring);\n", recv)
-				recv++
-			case "begin", "end":
-				fmt.Fprintf(&b, "  event %s_%s(%s);\n", a.Op, a.Terms[0].Name, proverifTerm(a.Terms[1]))
-			}
-		}
-		b.WriteString("  0.\n")
-	}
-	b.WriteString("process\n")
-	for i, r := range pr.Roles {
-		if i > 0 {
-			b.WriteString(" | ")
-		}
-		fmt.Fprintf(&b, "!%s", r)
-	}
-	b.WriteString("\n")
-	return b.String()
-}
-
-// proverifTerm writes a term, a flattened exponent as nested exp.
-func proverifTerm(t *Term) string {
-	if t.Fn == "" {
-		return t.Name
-	}
-	if t.Fn == "exp" && len(t.Args) > 2 {
-		inner := &Term{Fn: "exp", Args: t.Args[:len(t.Args)-1]}
-		return "exp(" + proverifTerm(inner) + ", " + proverifTerm(t.Args[len(t.Args)-1]) + ")"
-	}
-	parts := make([]string, len(t.Args))
-	for i, a := range t.Args {
-		parts[i] = proverifTerm(a)
-	}
-	return t.Fn + "(" + strings.Join(parts, ", ") + ")"
-}
-
-// CheckProVerif validates a model ProVerif renders: every declaration and
-// process line has its shape, every name a term uses is declared (or
-// bound by an earlier in), functions are applied to their arity, the
-// queried and sent terms included, and every role the process replicates
-// is defined.
-func CheckProVerif(src string) error {
-	arity := map[string]int{}
-	names := map[string]bool{"c": true}
-	events := map[string]bool{}
-	roles := map[string]bool{}
-	var bound map[string]bool
-	var term func(s string) error
-	term = func(s string) error {
-		s = strings.TrimSpace(s)
-		open := strings.IndexByte(s, '(')
-		if open < 0 {
-			if !names[s] && !bound[s] {
-				return fmt.Errorf("proverif: undeclared name %q", s)
-			}
-			return nil
-		}
-		fn := s[:open]
-		if !strings.HasSuffix(s, ")") {
-			return fmt.Errorf("proverif: malformed term %q", s)
-		}
-		args := splitArgs(s[open+1 : len(s)-1])
-		if n, ok := arity[fn]; !ok || n != len(args) {
-			return fmt.Errorf("proverif: %s/%d is not a declared function", fn, len(args))
-		}
-		for _, a := range args {
-			if err := term(a); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	lines := strings.Split(strings.TrimSpace(src), "\n")
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		switch {
-		case strings.HasPrefix(line, "fun "):
-			sig := strings.TrimPrefix(line, "fun ")
-			open, closing := strings.IndexByte(sig, '('), strings.IndexByte(sig, ')')
-			if open < 0 || closing < open {
-				return fmt.Errorf("proverif: malformed %q", line)
-			}
-			arity[sig[:open]] = len(splitArgs(sig[open+1 : closing]))
-		case strings.HasPrefix(line, "reduc "), strings.HasPrefix(line, "equation "):
-			if !strings.HasSuffix(line, ".") || !strings.Contains(line, "=") {
-				return fmt.Errorf("proverif: malformed %q", line)
-			}
-		case strings.HasPrefix(line, "free "), strings.HasPrefix(line, "const "):
-			name, _, ok := strings.Cut(strings.Fields(line)[1], ":")
-			if !ok {
-				return fmt.Errorf("proverif: malformed %q", line)
-			}
-			names[name] = true
-		case strings.HasPrefix(line, "event "):
-			name, _, _ := strings.Cut(strings.TrimPrefix(line, "event "), "(")
-			events[name] = true
-		case strings.HasPrefix(line, "query attacker("):
-			if err := term(strings.TrimSuffix(strings.TrimPrefix(line, "query attacker("), ").")); err != nil {
-				return err
-			}
-		case strings.HasPrefix(line, "let ") && strings.HasSuffix(line, " ="):
-			roles[strings.TrimSuffix(strings.TrimPrefix(line, "let "), " =")] = true
-			bound = map[string]bool{}
-			for i++; i < len(lines) && strings.TrimSpace(lines[i]) != "0."; i++ {
-				step := strings.TrimSuffix(strings.TrimSpace(lines[i]), ";")
-				switch {
-				case strings.HasPrefix(step, "out(c, "):
-					if err := term(strings.TrimSuffix(strings.TrimPrefix(step, "out(c, "), ")")); err != nil {
-						return err
-					}
-				case strings.HasPrefix(step, "in(c, "):
-					v, _, _ := strings.Cut(strings.TrimPrefix(step, "in(c, "), ":")
-					bound[v] = true
-				case strings.HasPrefix(step, "event "):
-					name, arg, _ := strings.Cut(strings.TrimPrefix(step, "event "), "(")
-					if !events[name] {
-						return fmt.Errorf("proverif: undeclared event %s", name)
-					}
-					if err := term(strings.TrimSuffix(arg, ")")); err != nil {
-						return err
-					}
-				default:
-					return fmt.Errorf("proverif: malformed process step %q", step)
-				}
-			}
-			if i == len(lines) {
-				return fmt.Errorf("proverif: unterminated process")
-			}
-			bound = nil
-		case line == "process":
-			if i+1 >= len(lines) {
-				return fmt.Errorf("proverif: no main process")
-			}
-			for _, r := range strings.Split(lines[i+1], "|") {
-				if !roles[strings.TrimPrefix(strings.TrimSpace(r), "!")] {
-					return fmt.Errorf("proverif: the process runs undefined role %q", r)
-				}
-			}
-			i++
-		default:
-			return fmt.Errorf("proverif: unexpected line %q", line)
-		}
-	}
-	return nil
-}
-
-// splitArgs splits a comma-separated argument list at depth 0.
-func splitArgs(s string) []string {
-	var out []string
-	depth, start := 0, 0
-	for i, c := range s {
-		switch c {
-		case '(':
-			depth++
-		case ')':
-			depth--
-		case ',':
-			if depth == 0 {
-				out = append(out, s[start:i])
-				start = i + 1
-			}
-		}
-	}
-	if strings.TrimSpace(s) != "" {
-		out = append(out, s[start:])
-	}
-	return out
-}
-
 // CheckComputationalSoundness discharges the side conditions under which
 // symbolic secrecy implies computational secrecy for IND-CCA encryption
 // (Backes, Pfitzmann & Waidner; Cortier & Warinschi): encryption keys are
 // atomic, keys are never sent where the attacker can read them, and there
 // is no key cycle (k₁ encrypting k₂ … encrypting k₁).
 func (pr Protocol) CheckComputationalSoundness() error {
-	k := pr.attackerKnowledge(false)
+	k := pr.attackerKnowledge(-1)
 	edges := map[string]map[string]bool{}
 	var visit func(t *Term)
 	visit = func(t *Term) {
@@ -907,17 +659,11 @@ func substitute(t *Term, received map[int]*Term) (*Term, error) {
 	return normalize(out), nil
 }
 
-// CheckForwardSecrecy proves forward secrecy ("fs-pcs-verify"): secrets stay
-// underivable even when the attacker additionally learns every long-term
-// key after the sessions (as with ephemeral Diffie–Hellman); recovery after
-// compromise follows from the same check because every session's secrets
-// rest on fresh ephemerals only.
-func (pr Protocol) CheckForwardSecrecy() error {
-	k := pr.attackerKnowledge(true)
-	for _, s := range pr.Secrets {
-		if k.Derives(s) {
-			return domains.Diagnostic(DiagCode, s.Span, "%s: secret %s is lost when long-term keys are compromised", pr.Decl, s)
-		}
-	}
-	return nil
+// CheckForwardSecrecy proves forward secrecy ("fs-pcs-verify"): the
+// secret of every session that has completed stays underivable when the
+// active attacker additionally learns every long-term key afterwards (as
+// with ephemeral Diffie–Hellman), in every interleaving of the bounded
+// sessions.
+func (pr Protocol) CheckForwardSecrecy() (Analysis, error) {
+	return pr.prove(Forward)
 }

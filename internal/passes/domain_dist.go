@@ -3,9 +3,9 @@ package passes
 import (
 	"fmt"
 
+	"hilang/internal/cbor"
 	"hilang/internal/domains"
 	"hilang/internal/domains/dist"
-	"hilang/internal/hash"
 )
 
 var distDomain = domainTable{
@@ -13,11 +13,18 @@ var distDomain = domainTable{
 	effects:  []string{"Distributed", "Replicated"},
 	passes: map[string]domainPass{
 		"fault-model-typecheck": {class: Check, run: distRun(false, func(m dist.Model) (any, error) {
-			return map[string]any{"replicas": m.Replicas, "quorum": m.Quorum, "faults": m.Faults, "fault_model": m.FaultKind}, m.CheckFaultModel()
+			if err := m.CheckFaultModel(); err != nil {
+				return nil, err
+			}
+			return map[string]any{"replicas": m.Replicas, "quorum": m.Quorum, "faults": m.Faults, "fault_model": m.FaultKind,
+				"protocol": m.Protocol != nil}, m.TypecheckProtocol()
 		})},
-		"state-machine-safety": {class: Check, run: distRun(false, func(m dist.Model) (any, error) {
-			n, err := m.Explore(dist.DefaultBounds)
-			return map[string]any{"states": n}, err
+		"state-machine-safety": {class: Check, run: protocolRun(func(m dist.Model) (any, error) {
+			g, err := m.Explore(false)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"states": g.States(), "fault_model": m.FaultKind, "faults": m.Faults}, nil
 		})},
 		"linearizability-proof": {class: Check, run: distRun(false, func(m dist.Model) (any, error) {
 			return map[string]any{"operations": len(m.History)}, m.Linearizable()
@@ -28,25 +35,50 @@ var distDomain = domainTable{
 		"boundary-assumption-check": {class: Check, run: distRun(false, func(m dist.Model) (any, error) {
 			return map[string]any{"assumptions": len(m.Assumes)}, m.CheckBoundary()
 		})},
-		"invariant-synth": {class: Report, run: distReport(func(m dist.Model) (any, error) {
-			inv, err := m.SynthesizeInvariants(dist.DefaultBounds)
-			return map[string]any{"invariants": inv}, err
+		"invariant-synth": {class: Report, run: reported(protocolRun(func(m dist.Model) (any, error) {
+			g, err := m.Explore(false)
+			if err != nil {
+				return nil, err
+			}
+			h, err := m.SynthesizeInvariants(g)
+			dropped := make(map[string]any, len(h.Dropped))
+			for k, v := range h.Dropped {
+				dropped[k] = v
+			}
+			return map[string]any{"invariants": h.Invariants, "dropped": dropped, "states": g.States()}, err
+		}))},
+		"vst-transfer": {class: Check, run: protocolRun(func(m dist.Model) (any, error) {
+			if m.Protocol.Env == "" {
+				return nil, nil
+			}
+			ideal, err := m.Explore(false)
+			if err != nil {
+				return nil, err
+			}
+			real, err := m.Explore(true)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ideal_states": ideal.States(), "realistic_states": real.States(), "network_faults": m.Protocol.EnvActions}, nil
 		})},
-		"vst-transfer": {class: Report, run: distReport(func(m dist.Model) (any, error) {
-			b := dist.DefaultBounds
-			b.Crashes, b.Omissions = m.Faults, 2
-			n, err := m.Explore(b)
-			return map[string]any{"states_under_faults": n}, err
+		"liveness-proof": {class: Check, run: protocolRun(func(m dist.Model) (any, error) {
+			g, err := m.Explore(false)
+			if err != nil {
+				return nil, err
+			}
+			decided, err := m.CheckLiveness(g)
+			return map[string]any{"states": g.States(), "decided_states": decided}, err
 		})},
-		"liveness-proof": {class: Report, run: distReport(func(m dist.Model) (any, error) {
-			return map[string]any{"progress": true}, m.CheckLiveness(dist.DefaultBounds)
-		})},
-		"distributed-extract": {class: Artifact, run: distRun(true, func(m dist.Model) (any, error) {
-			code, err := distCode(m)
-			return map[string]any{"code": code, "digest": hash.Bytes([]byte(code))}, err
+		"distributed-extract": {class: Artifact, run: protocolRun(func(m dist.Model) (any, error) {
+			x, err := distExtract(m)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"decls": x.Decls, "digests": x.Digests, "states": x.States, "fault_model": x.FaultKind,
+				"faults": x.Faults, "system": x.System}, nil
 		})},
 	},
-	emitters: map[string]domainEmitter{"paxos": emitPaxos},
+	emitters: map[string]domainEmitter{"protocol": emitProtocol},
 }
 
 // distModels reads the module's consensus models; configured requires a
@@ -68,6 +100,8 @@ func distModels(v *domains.View, configured bool) ([]dist.Model, error) {
 	return out, nil
 }
 
+// distRun runs fn on every model; a nil result means the model has
+// nothing for the pass.
 func distRun(configured bool, fn func(dist.Model) (any, error)) domainRun {
 	return func(v *domains.View) (domainOutcome, bool, error) {
 		ms, err := distModels(v, configured)
@@ -80,53 +114,63 @@ func distRun(configured bool, fn func(dist.Model) (any, error)) domainRun {
 			if err != nil {
 				return domainOutcome{}, true, err
 			}
-			record = append(record, map[string]any{"decl": m.Decl, "result": r})
+			if r != nil {
+				record = append(record, map[string]any{"decl": m.Decl, "result": r})
+			}
 		}
-		return domainOutcome{artifact: record}, true, nil
+		return domainOutcome{artifact: record}, len(record) > 0, nil
 	}
 }
 
-// distReport runs fn on every configured, well-typed cluster and records
-// the results in the manifest.
-func distReport(fn func(dist.Model) (any, error)) domainRun {
-	run := distRun(true, func(m dist.Model) (any, error) {
+// protocolRun runs fn on every configured model with a protocol whose
+// configuration and fault model check.
+func protocolRun(fn func(dist.Model) (any, error)) domainRun {
+	return distRun(true, func(m dist.Model) (any, error) {
+		if m.Protocol == nil {
+			return nil, nil
+		}
 		if err := m.CheckFaultModel(); err != nil {
 			return nil, err
 		}
 		return fn(m)
 	})
-	return func(v *domains.View) (domainOutcome, bool, error) {
-		out, ok, err := run(v)
-		if ok && err == nil {
-			out.fields = map[string]any{"models": out.artifact}
-		}
-		return out, ok, err
-	}
 }
 
-// distCode extracts a safe protocol's code and validates it.
-func distCode(m dist.Model) (string, error) {
-	if err := m.CheckFaultModel(); err != nil {
-		return "", err
+// distExtract verifies a protocol's safety and liveness and extracts its
+// replica code with the proof.
+func distExtract(m dist.Model) (dist.Extraction, error) {
+	g, err := m.Explore(false)
+	if err != nil {
+		return dist.Extraction{}, err
 	}
-	if _, err := m.Explore(dist.DefaultBounds); err != nil {
-		return "", err
+	if _, err := m.CheckLiveness(g); err != nil {
+		return dist.Extraction{}, err
 	}
-	code := m.Code()
-	return code, dist.ValidateCode(code)
+	return m.ExtractCode(g)
 }
 
-func emitPaxos(v *domains.View) ([]byte, error) {
+func emitProtocol(v *domains.View) ([]byte, error) {
 	ms, err := distModels(v, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := single("paxos", "configured cluster", len(ms)); err != nil {
+	var withProtocol []dist.Model
+	for _, m := range ms {
+		if m.Protocol != nil {
+			withProtocol = append(withProtocol, m)
+		}
+	}
+	if err := single("protocol", "configured protocol", len(withProtocol)); err != nil {
 		return nil, err
 	}
-	code, err := distCode(ms[0])
-	if err != nil {
-		return nil, fmt.Errorf("--emit paxos: %w", err)
+	m := withProtocol[0]
+	if err := m.CheckFaultModel(); err != nil {
+		return nil, fmt.Errorf("--emit protocol: %w", err)
 	}
-	return []byte(code), nil
+	x, err := distExtract(m)
+	if err != nil {
+		return nil, fmt.Errorf("--emit protocol: %w", err)
+	}
+	return cbor.EncodeMaps(map[string]any{"decl": m.Decl, "decls": x.Decls, "digests": x.Digests, "states": x.States,
+		"fault_model": x.FaultKind, "faults": x.Faults, "system": x.System}), nil
 }

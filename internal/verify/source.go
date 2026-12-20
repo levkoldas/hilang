@@ -1,7 +1,6 @@
 package verify
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,20 +11,8 @@ import (
 
 // firstError is the first error diagnostic of a compiler report, located.
 func firstError(diags []string) string {
-	for _, line := range diags {
-		var d struct {
-			Severity, Code, Message string
-			Span                    struct {
-				File      string
-				Line, Col int
-			}
-		}
-		if json.Unmarshal([]byte(line), &d) == nil && d.Severity == "error" {
-			if d.Span.File != "" {
-				return fmt.Sprintf("%s:%d:%d: %s: %s", d.Span.File, d.Span.Line, d.Span.Col, d.Code, d.Message)
-			}
-			return d.Code + ": " + d.Message
-		}
+	if d, ok := firstErrorDiagnostic(diags); ok {
+		return d.String()
 	}
 	return ""
 }
@@ -98,8 +85,9 @@ func literal(v int64) string {
 
 // entryDecl is the declaration the backend runs as the program entry
 // (backend.pickEntry): a function named main, hi_main or @main of at most
-// one parameter, else the first function of one parameter, else the
-// first of none; nil when the module has no function.
+// one parameter, else the first function of one parameter the entry ABI
+// admits (entryAdmits), else the first admitted one of none; nil when the
+// module has no function.
 func entryDecl(f *syntax.File) *syntax.Decl {
 	var fns []*syntax.Decl
 	for i := range f.Decls {
@@ -109,7 +97,7 @@ func entryDecl(f *syntax.File) *syntax.Decl {
 	}
 	for _, want := range []func(*syntax.Decl) bool{
 		func(d *syntax.Decl) bool { return entryNames[d.Name] && len(runtimeBinders(d)) <= 1 },
-		func(d *syntax.Decl) bool { return len(runtimeBinders(d)) == 1 },
+		func(d *syntax.Decl) bool { return len(runtimeBinders(d)) == 1 && entryAdmits(d) },
 		func(d *syntax.Decl) bool { return len(runtimeBinders(d)) == 0 },
 	} {
 		for _, d := range fns {
@@ -122,6 +110,31 @@ func entryDecl(f *syntax.File) *syntax.Decl {
 		return fns[0]
 	}
 	return nil
+}
+
+// entryAdmits reports whether the entry ABI (backend.EntryShapeOf) takes
+// d's runtime parameters: untyped, Int or Nat ones, refined or not, or one
+// Array String or List String.
+func entryAdmits(d *syntax.Decl) bool {
+	binders := runtimeBinders(d)
+	for _, b := range binders {
+		t := b.Type
+		for t != nil && (t.Kind == syntax.TypeRefine || t.Kind == syntax.TypeParen) {
+			if t.Kind == syntax.TypeRefine {
+				t = t.Left
+			} else {
+				t = t.Result
+			}
+		}
+		switch {
+		case t == nil, t.Kind == syntax.TypeName && len(t.Args) == 0 && (t.Name == "Int" || t.Name == "Nat"):
+		case len(binders) == 1 && b.Type.Kind == syntax.TypeName && len(b.Type.Args) == 1 &&
+			(b.Type.Name == "Array" || b.Type.Name == "List") && b.Type.Args[0].Name == "String":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // IsProgram reports whether src has a function the backend can run.
@@ -139,14 +152,4 @@ func runtimeBinders(d *syntax.Decl) []syntax.Binder {
 		}
 	}
 	return out
-}
-
-// hasAttribute reports whether d carries attribute name.
-func hasAttribute(d *syntax.Decl, name string) bool {
-	for _, a := range d.Attributes {
-		if a.Name == name {
-			return true
-		}
-	}
-	return false
 }

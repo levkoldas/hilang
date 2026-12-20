@@ -25,6 +25,22 @@ func TestProveBitIdentityInLoop(t *testing.T) {
 	}
 }
 
+// t ∨ ¬t ∨ 2 for a 0/1 value t is 3: the or chain of a value and its
+// negation keeps the bits of its constant.
+func TestProveOrChainComplementKeepsConstant(t *testing.T) {
+	g := &Graph{}
+	c := func(v uint64) int32 { return g.Add(Node{Op: "const", Imm: v}) }
+	bin := func(op string, a, b int32) int32 { return g.Add(Node{Op: op, Kids: []int32{a, b}}) }
+	b := bin("setlt", g.Add(Node{Op: "param"}), g.Add(Node{Op: "param", Imm: 1}))
+	w := bin("or", bin("or", b, bin("xor", b, c(1))), c(2))
+	if Prove(g, w, c(1), 1<<12) {
+		t.Fatal("t | ¬t | 2 proved equal to 1")
+	}
+	if !Prove(g, w, c(3), 1<<12) {
+		t.Fatal("t | ¬t | 2 not proved equal to 3")
+	}
+}
+
 func TestParallelFingerprintProofsKeepIndependentGraphs(t *testing.T) {
 	for _, mask := range []uint64{1, 3, 0xff, 1 << 63} {
 		t.Run("", func(t *testing.T) {
@@ -311,5 +327,127 @@ func TestTerminatingLoopWorld(t *testing.T) {
 		if got := Prove(g, eta, w0, 1<<16); got != tc.want {
 			t.Errorf("%s: world after the loop proved equal to the world before: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// A choice whose first condition holds is that pair's value: the other
+// pairs' conditions do not hold, so a remaining pair's value is not the
+// choice's. choice(1, x, c, y) with c unknown is x, never y.
+func TestChoiceWithHoldingConditionIsItsValue(t *testing.T) {
+	g := &Graph{}
+	x := g.Add(Node{Op: "param", Imm: 0})
+	y := g.Add(Node{Op: "param", Imm: 1})
+	c := g.Add(Node{Op: "seteq", Kids: []int32{g.Add(Node{Op: "param", Imm: 2}), g.Add(Node{Op: "const", Imm: 7})}})
+	ch := g.Add(Node{Op: "choice", Kids: []int32{g.Add(Node{Op: "const", Imm: 1}), x, c, y}})
+	if !Prove(g, ch, x, 1<<16) {
+		t.Fatal("a choice whose first condition holds not proved equal to its value")
+	}
+	if Prove(g, ch, y, 1<<16) {
+		t.Fatal("a choice whose first condition holds proved equal to another pair's value")
+	}
+}
+
+// A comparison a branch materializes as 1 or 0 is the comparison, and as
+// 0 or 1 its negation, inside a loop (where fingerprints do not reach);
+// a choice on a condition that is not 0/1, or with the arms swapped, is
+// not.
+func TestProveMaterializedComparisonInLoop(t *testing.T) {
+	g := &Graph{}
+	c := func(v uint64) int32 { return g.Add(Node{Op: "const", Imm: v}) }
+	bin := func(op string, a, b int32) int32 { return g.Add(Node{Op: op, Kids: []int32{a, b}}) }
+	y := g.Add(Node{Op: "param", Imm: 1})
+	n := g.Add(Node{Op: "param", Imm: 2})
+	x := g.Placeholder("mu", 1, "")
+	g.Patch(x, []int32{g.Add(Node{Op: "param"}), bin("add", x, y)})
+	exit := bin("setge", x, n)
+	gamma := func(cond, t, f int32) int32 { return g.Add(Node{Op: "gamma", Kids: []int32{cond, t, f}}) }
+	out := func(v int32) int32 {
+		return g.Add(Node{Op: "eta", Imm: 1, Kids: []int32{exit, bin("setne", bin("setlt", x, c(0)), v)}})
+	}
+	lt := bin("setlt", bin("add", x, y), x)
+	a := out(lt)
+	if !Prove(g, a, out(gamma(lt, c(1), c(0))), 1<<16) {
+		t.Fatal("gamma(c, 1, 0) not proved equal to the comparison c")
+	}
+	if !Prove(g, out(bin("xor", lt, c(1))), out(gamma(lt, c(0), c(1))), 1<<16) {
+		t.Fatal("gamma(c, 0, 1) not proved equal to c ⊕ 1")
+	}
+	if Prove(g, a, out(gamma(lt, c(0), c(1))), 1<<16) {
+		t.Fatal("gamma(c, 0, 1) proved equal to c")
+	}
+	sum := bin("add", x, y)
+	if Prove(g, out(sum), out(gamma(sum, c(1), c(0))), 1<<16) {
+		t.Fatal("gamma(s, 1, 0) proved equal to s, which is not 0/1")
+	}
+}
+
+// One program writes each of two exits on its own path; the other joins
+// the two paths and writes a word chosen by a branch on the first exit's
+// condition: choice(c₁ ↦ store(w, b, v₁), c₂ ↦ store(w, b, v₂), c₃ ↦ w)
+// is choice(c₁ ∨ c₂ ↦ store(w, b, gamma(c₁, v₁, v₂)), c₃ ↦ w), in either
+// condition order. Swapping the stored values, or joining exits whose
+// disjunction is another condition, is refused.
+func TestChoiceJoinsDisjointExits(t *testing.T) {
+	g := &Graph{}
+	bin := func(op string, a, b int32) int32 { return g.Add(Node{Op: op, Kids: []int32{a, b}}) }
+	x := g.Add(Node{Op: "param", Imm: 0})
+	base := g.Add(Node{Op: "param", Imm: 1})
+	zero := g.Add(Node{Op: "const", Imm: 0})
+	none := g.Add(Node{Op: "none"})
+	w := g.Add(Node{Op: "world0"})
+	v1, v2 := bin("add", x, g.Add(Node{Op: "const", Imm: 1})), bin("mul", x, g.Add(Node{Op: "const", Imm: 3}))
+	c1, c2, c3 := bin("setlt", x, zero), bin("seteq", x, zero), bin("setlt", zero, x)
+	store := func(v int32) int32 {
+		return g.Add(Node{Op: "proj", Imm: 1, Kids: []int32{g.Add(Node{Op: "store", Kids: []int32{w, base, zero, v, none}})}})
+	}
+	choice := func(kids ...int32) int32 { return g.Add(Node{Op: "choice", Text: "w", Kids: kids}) }
+	gamma := func(c, t, f int32) int32 { return g.Add(Node{Op: "gamma", Kids: []int32{c, t, f}}) }
+	split := choice(c1, store(v1), c2, store(v2), c3, w)
+	for _, tc := range []struct {
+		name   string
+		joined int32
+		want   bool
+	}{
+		{"first condition", choice(bin("or", c1, c2), store(gamma(c1, v1, v2)), c3, w), true},
+		{"second condition", choice(c3, w, bin("or", c2, c1), store(gamma(c2, v2, v1))), true},
+		{"swapped values", choice(bin("or", c1, c2), store(gamma(c1, v2, v1)), c3, w), false},
+		{"other disjunction", choice(bin("or", c1, c3), store(gamma(c1, v1, v2)), c2, w), false},
+	} {
+		if got := Prove(g, split, tc.joined, 1<<16); got != tc.want {
+			t.Errorf("%s: proved %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Past the size cap the term count saturates, but it must never drop:
+// terms first met after the cap whose operands reach a large shared term
+// were sized negative, and references to them drove the count below the
+// cap, into an expression arena too small for the terms (or of negative
+// size). Two equal terms too large to expand are not proved.
+func TestFingerprintProofCountSaturatesMonotonically(t *testing.T) {
+	var terms []fpTerm
+	add := func(op uint8, a, b int32, val uint64) int32 {
+		terms = append(terms, fpTerm{op: op, a: a, b: b, c: -1, val: val})
+		return int32(len(terms) - 1)
+	}
+	big := add(fpAtom, -1, -1, 100)
+	for range 20 {
+		big = add(fpAdd, big, big, 0) // a tree of 2²¹ − 1 nodes
+	}
+	// sum is big + 64, built over the shared big term, then doubled.
+	sum := func() int32 {
+		s := add(fpAdd, big, add(fpConst, -1, -1, 0), 0)
+		for range 64 {
+			s = add(fpAdd, s, add(fpConst, -1, -1, 1), 0)
+		}
+		for range 24 {
+			s = add(fpAdd, s, s, 0)
+		}
+		return s
+	}
+	x, y := sum(), sum()
+	var w fpScratch
+	if w.fpEqual(terms, x, y) {
+		t.Fatal("terms past the size cap expanded and proved")
 	}
 }

@@ -1,0 +1,12 @@
+// expect-error: E.CHECK kernel-code=core-type line=11 message="Chan.send sends on c, whose state ?Int.X receives"
+module kernel::session_arm where
+  // In the More arm the consumer must receive, but it sends.
+  effect Chan { send : Int -> Int; recv : Int -> Int; branch : Cmd }
+  data Cmd where
+    More : Cmd
+    Done : Cmd
+  protocol Feed { producer : μX.⊕{More: !Int.X, Done: end}; consumer : μX.&{More: ?Int.X, Done: end} }
+  partial fn drain (c : sess consumer) (acc : Int) : Int ! {Chan}
+    = match perform branch(c) with
+      | More => let v = perform send(c, acc) in drain c (acc + v)
+      | Done => acc

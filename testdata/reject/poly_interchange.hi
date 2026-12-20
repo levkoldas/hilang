@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-poly line=6 message="wave: interchange reverses a dependence of this access on the write at loop level 0 (for"
 module example::poly_interchange where
   // A[i][j] = A[i−1][j+1] + A[i][j−1]: interchange would read A[i−1][j+1]
   // before it is written.

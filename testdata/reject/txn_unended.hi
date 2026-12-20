@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-txn line=11 message="dangling: transaction 2 never ends"
 module example::txn_unended where
   @[open] import std::transaction
 

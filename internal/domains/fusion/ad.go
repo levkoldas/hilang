@@ -720,7 +720,7 @@ func replaceJVP(md *core.ModuleData, grads map[string]*adFunc) error {
 // isADEffect reports std::ad's effect declaration: the native effect AD
 // with the operations jvp and jvp2.
 func isADEffect(d core.Decl) bool {
-	if d.Kind != "effect" || d.Name != "AD" || !slices.Contains(d.Attributes, "native") || len(d.Ops) != 2 {
+	if d.Kind != "effect" || d.Name != "AD" || !d.HasAttr("native") || len(d.Ops) != 2 {
 		return false
 	}
 	for _, op := range d.Ops {

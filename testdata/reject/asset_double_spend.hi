@@ -1,3 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="linear variable a used more than once"
 module example::asset_double_spend where
   @[open] import std::ledger
 

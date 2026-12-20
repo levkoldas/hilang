@@ -109,12 +109,12 @@ func TestCoverageKeepsConstructorSubpatternsDistinct(t *testing.T) {
 
 func TestProverRejectsFalseGoals(t *testing.T) {
 	for _, g := range []string{"x + 1 = x", "x ≤ 0", "x + y ≤ x", "x = y"} {
-		if _, err := proveFormula(g, nil); err == nil {
+		if _, err := proveFormula(g, nil, proveOpts{mode: decideFull}); err == nil {
 			t.Fatalf("proved the false goal %s", g)
 		}
 	}
 	for _, g := range []string{"(x + y) - y = x", "x + x = 2 * x", "x ≤ x + 1"} {
-		p, err := proveFormula(g, nil)
+		p, err := proveFormula(g, nil, proveOpts{mode: decideFull})
 		if err != nil {
 			t.Fatalf("%s: %v", g, err)
 		}
@@ -122,7 +122,7 @@ func TestProverRejectsFalseGoals(t *testing.T) {
 			t.Fatalf("%s: certificate does not replay: %v", g, err)
 		}
 	}
-	if _, err := proveFormula("y ≥ 0", []string{"y ≥ 5"}); err != nil {
+	if _, err := proveFormula("y ≥ 0", []string{"y ≥ 5"}, proveOpts{mode: decideFull}); err != nil {
 		t.Fatalf("assumption-based goal: %v", err)
 	}
 }
@@ -140,7 +140,7 @@ func TestInternalProofReplaysEveryDisjunct(t *testing.T) {
 		if got := proves(goal, assumptions); got != tc.want {
 			t.Fatalf("%q implies %q: got %t, want %t", tc.premise, goal, got, tc.want)
 		}
-		p, err := proveFormula(goal, assumptions)
+		p, err := proveFormula(goal, assumptions, proveOpts{mode: decideFull})
 		replayed := err == nil && replayCertificate(p, goal, assumptions) == nil
 		if replayed != tc.want {
 			t.Fatalf("wire proof for %q under %q: got %t, want %t", goal, tc.premise, replayed, tc.want)
@@ -148,47 +148,26 @@ func TestInternalProofReplaysEveryDisjunct(t *testing.T) {
 	}
 }
 
-func TestRefutationRowsStayInCertificateOrder(t *testing.T) {
-	assumptions := []string{"(x = 0 ∨ x = 1) ∧ (y = 0 ∨ y = 1)", "z ≠ 0", "a ≥ 0", "b ≥ 0"}
-	cases, err := refutationCases("false", assumptions)
-	if err != nil || len(cases) != 8 {
-		t.Fatalf("got %d cases, err=%v; want eight cases", len(cases), err)
+// Disjunctions are split lazily: ten disjunctive hypotheses (2^10 cases
+// in disjunctive normal form) that the refutation does not need cost
+// nothing, and the certificate replays.
+func TestIrrelevantDisjunctionsAreNotSplit(t *testing.T) {
+	var assumptions []string
+	for i := range 10 {
+		v := "d" + strconv.Itoa(i)
+		assumptions = append(assumptions, "("+v+" = 0 ∨ "+v+" = 1 ∨ "+v+" ≠ 7)")
 	}
-	for i, rows := range cases {
-		x, y, z := int64(i/4), int64(i/2%2), int64(1-2*(i%2))
-		want := []struct {
-			name         string
-			coeff, konst int64
-		}{
-			{"x", 1, -x}, {"x", -1, x}, {"y", 1, -y}, {"y", -1, y},
-			{"z", z, 1}, {"a", -1, 0}, {"b", -1, 0},
-		}
-		if len(rows) != len(want) {
-			t.Fatalf("case %d has %d rows, want %d", i, len(rows), len(want))
-		}
-		for j, w := range want {
-			r := rows[j]
-			if len(r.coef) != 1 || r.coef[w.name] == nil || r.coef[w.name].Int64() != w.coeff || r.c.Int64() != w.konst {
-				t.Fatalf("case %d row %d: got %s, want %d*%s + %d", i, j, r.key(), w.coeff, w.name, w.konst)
-			}
-		}
+	assumptions = append(assumptions, "x ≥ 3", "x + y ≤ 1", "y ≥ 0")
+	p, err := proveFormula("false", assumptions, proveOpts{mode: decideFull})
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestRefutationPreservesDistinctCaseLimits(t *testing.T) {
-	const disj = "(x = 0 ∨ x = 1)"
-	const ne = "x ≠ 0"
-	for _, tc := range []struct {
-		assumptions []string
-		want        string
-	}{
-		{[]string{"false", strings.Repeat(disj+" ∧ ", 6) + disj}, "core: formula has too many disjunctive cases"},
-		{[]string{strings.Repeat(ne+" ∧ ", 6) + ne}, "core: refinement branch limit exceeded"},
-		{[]string{disj, strings.Repeat(ne+" ∧ ", 5) + ne}, "core: goal splits into too many cases"},
-	} {
-		if _, err := refutationCases("false", tc.assumptions); err == nil || err.Error() != tc.want {
-			t.Fatalf("refuting %q: got %v, want %q", tc.assumptions, err, tc.want)
-		}
+	if err := replayCertificate(p, "false", assumptions); err != nil {
+		t.Fatal(err)
+	}
+	// A disjunction the proof needs is split, each case refuted.
+	if !proves("x ≠ 0", []string{"x ≤ -1 ∨ x ≥ 1", "(y = 0 ∨ y = 1)"}) {
+		t.Fatal("did not split the needed disjunction")
 	}
 }
 
@@ -217,7 +196,7 @@ func TestFMEliminationRetainsLongWitness(t *testing.T) {
 		base[i] = bigRow(r)
 	}
 	budget := 8
-	if err := replayTree([]any{uint64(0), pairs}, base, &budget); err != nil {
+	if err := replayTree([]any{uint64(0), pairs}, rstate{rows: base}, &budget); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -226,11 +205,15 @@ func TestFMEliminationRetainsLongWitness(t *testing.T) {
 // the exact integer search behind it still finds the refutation.
 func TestOverflowingEliminationFallsBackToExactSearch(t *testing.T) {
 	assumptions := []string{"9223372036854775807 * x ≤ -1", "2 * x ≥ 0"}
-	cases, err := refutationCases("false", assumptions)
-	if err != nil || len(cases) != 1 {
-		t.Fatalf("cases: %v %v", cases, err)
+	fs, err := refutation("false", assumptions)
+	if err != nil {
+		t.Fatal(err)
 	}
-	small, ok := smallRows(cases[0])
+	s, err := stateOf(fs)
+	if err != nil || len(s.pend) != 0 {
+		t.Fatalf("case: %v %v", s, err)
+	}
+	small, ok := smallRows(s.rows)
 	if !ok {
 		t.Fatal("rows do not fit in int64")
 	}
@@ -238,7 +221,7 @@ func TestOverflowingEliminationFallsBackToExactSearch(t *testing.T) {
 	if _, err := work.refute(small, refinementRowBudget); err == nil || !strings.Contains(err.Error(), "coefficient overflow in elimination") {
 		t.Fatalf("expected overflow before the pivot cancels, got %v", err)
 	}
-	p, err := proveFormula("false", assumptions)
+	p, err := proveFormula("false", assumptions, proveOpts{mode: decideFull})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +247,7 @@ func TestFMProofReplayUsesExactWideSums(t *testing.T) {
 	replay := func() error {
 		proof := cbor.Encode(map[string]any{
 			"version": uint64(certVersion), "goal": goal, "hyps": assumptions,
-			"lemmas": []any{}, "cases": []any{[]any{uint64(0), pairs}},
+			"steps": []any{}, "cong": []any{}, "lemmas": []any{}, "tree": []any{uint64(0), pairs},
 		})
 		return replayCertificate(proof, goal, assumptions)
 	}

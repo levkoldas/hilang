@@ -1,0 +1,52 @@
+module example::pairs where
+  // Pairs and binary sums are values: built in one function, returned,
+  // passed on and taken apart in another. `A ** B` is the product of A
+  // and B; a triple is a pair whose second component is a pair.
+
+  total fn swap (p : Int ** Int) : Int ** Int
+    = (p.2, p.1)
+
+  // Polymorphic over both components.
+  total fn flip {a : Type} {b : Type} (p : a ** b) : b ** a
+    = match p with
+      | (x, y) => (y, x)
+
+  total fn spread (n : Int) : Int ** Int ** Int
+    = (n, n + 1, n + 2)
+
+  total fn digits (t : Int ** Int ** Int) : Int
+    = match t with
+      | (a, b, c) => a + 10 * b + 100 * c
+
+  // Nested pair patterns.
+  total fn det (m : (Int ** Int) ** Int ** Int) : Int
+    = match m with
+      | ((a, b), (c, d)) => a * d - b * c
+
+  // A sum of pairs and its payloads.
+  total fn classify (n : Int) : (Int ** Int) + Int
+    = if n > 3 then inl (n, n * n) else inr (0 - n)
+
+  total fn weigh (s : (Int ** Int) + Int) : Int
+    = match s with
+      | inl (x, y) => x + y
+      | inr z => z
+
+  // Sums nest inside pairs and pairs inside sums.
+  total fn pick (b : Bool) : Int + (Int ** Bool)
+    = if b then inl 7 else inr (9, true)
+
+  total fn unpick (s : Int + (Int ** Bool)) : Int
+    = match s with
+      | inl i => i
+      | inr (j, true) => j * 2
+      | inr (j, false) => j
+
+  total fn main : Int
+    = let p = swap (3, 4) in
+      let q = flip (true, p.1) in
+      let t = digits (spread q.1) in
+      let d = det ((p.1, 2), (1, p.2)) in
+      let m = weigh (classify 5) + weigh (classify 2) in
+      let u = unpick (pick true) + unpick (pick false) in
+      t - 600 + d + m + u

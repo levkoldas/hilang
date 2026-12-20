@@ -1,0 +1,33 @@
+module example::xdp_counter where
+  /// An XDP packet counter: it counts the frames of each IPv4 protocol
+  /// (index 256: frames of another ethertype) in a per-CPU array, the
+  /// frames from each IPv4 source in a hash map, and passes every frame
+  /// but those too short for their headers, which it drops.
+  @[open] import std::bpf
+
+  @[bpf_map(percpu_array, 257)]
+  total fn protocols : ArrayMap Int = declaredArray
+
+  @[bpf_map(hash, 1024)]
+  total fn sources : Map Nat Int = declared
+
+  /// The IPv4 protocol of the frame, 256 for another ethertype, −1 for a
+  /// frame without a whole Ethernet header or IPv4 protocol byte.
+  total fn protocolOf (c : XdpMd) : Int ! {Bpf}
+    = let ethertype = xdpU16 c 12 in
+      if ethertype < 0 then 0 - 1
+      else if ethertype ≠ 2048 then 256
+      else xdpU8 c 23
+
+  /// Counts an IPv4 frame by its source address (bytes 26–29).
+  total fn countSource (c : XdpMd) : Int ! {Bpf}
+    = let source = xdpU32 c 26 in
+      if source < 0 then 0 else add sources source 1
+
+  total fn main (c : XdpMd) : Int ! {Bpf}
+    = let p = protocolOf c in
+      if p < 0 then xdpDrop
+      else
+        let counted = increment protocols p 1 in
+        let sourced = if p = 256 then 0 else countSource c in
+        xdpPass

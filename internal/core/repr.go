@@ -26,47 +26,34 @@ type ReprHint struct {
 }
 
 // ReprOf returns the validated representation hint of a data declaration.
-func ReprOf(d *Decl) (*ReprHint, error) {
-	var hint *ReprHint
-	for _, a := range d.Attributes {
-		args, ok := strings.CutPrefix(a, "repr(")
-		if !ok {
-			if a == "repr" {
-				return nil, typeError(d.Span, "repr needs a representation: sentinel, packed or unboxed")
-			}
-			continue
-		}
-		if hint != nil {
-			return nil, typeError(d.Span, "%s has more than one repr hint", d.Name)
-		}
-		parts := strings.Split(strings.TrimSuffix(args, ")"), ",")
-		h := &ReprHint{Kind: strings.TrimSpace(parts[0])}
-		switch h.Kind {
-		case "sentinel", "packed":
-			if len(parts) != 2 {
-				return nil, typeError(d.Span, "repr(%s, n) takes one integer", h.Kind)
-			}
-			v, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if err != nil {
-				return nil, typeError(d.Span, "repr(%s, n): %v", h.Kind, err)
-			}
-			h.Value = v
-		case "unboxed":
-			if len(parts) != 1 {
-				return nil, typeError(d.Span, "repr(unboxed) takes no arguments")
-			}
-		default:
-			return nil, typeError(d.Span, "unknown representation %q", h.Kind)
-		}
-		hint = h
-	}
-	if hint == nil {
+// The registry admits one repr(sentinel|packed|unboxed, [n]) on a data or
+// structure declaration. Outside admission, its bounds are proved by
+// search (searchingOracle).
+func ReprOf(d *Decl) (*ReprHint, error) { return reprOf(d, searchingOracle()) }
+
+// reprOf is ReprOf with the bounds settled by o.
+func reprOf(d *Decl, o *oracle) (*ReprHint, error) {
+	args, ok := d.Attr("repr")
+	if !ok {
 		return nil, nil
 	}
-	if d.Kind != "data" {
-		return nil, typeError(d.Span, "repr hints apply to data declarations, not %s", d.Kind)
+	hint := &ReprHint{Kind: args[0]}
+	switch hint.Kind {
+	case "sentinel", "packed":
+		if len(args) != 2 {
+			return nil, typeError(d.Span, "repr(%s, n) takes one integer", hint.Kind)
+		}
+		v, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil {
+			return nil, typeError(d.Span, "repr(%s, n): %v", hint.Kind, err)
+		}
+		hint.Value = v
+	case "unboxed":
+		if len(args) != 1 {
+			return nil, typeError(d.Span, "repr(unboxed) takes no arguments")
+		}
 	}
-	if err := checkRepr(d, hint); err != nil {
+	if err := checkRepr(d, hint, o); err != nil {
 		return nil, typeError(d.Span, "repr(%s) of %s: %v", hint.Kind, d.Name, err)
 	}
 	return hint, nil
@@ -106,7 +93,7 @@ func renameFormulaVar(f, from, to string) string {
 	return b.String()
 }
 
-func checkRepr(d *Decl, h *ReprHint) error {
+func checkRepr(d *Decl, h *ReprHint, o *oracle) error {
 	switch h.Kind {
 	case "unboxed":
 		if len(d.Ctors) != 1 {
@@ -142,7 +129,7 @@ func checkRepr(d *Decl, h *ReprHint) error {
 			return fmt.Errorf("the payload is an unrefined Int, so no value is free for the sentinel")
 		}
 		goal := "v ≠ " + strconv.FormatInt(h.Value, 10)
-		if !proves(goal, []string{payload}) {
+		if !o.proves(goal, []string{payload}) {
 			return fmt.Errorf("the refinement %s does not exclude the sentinel %d", payload, h.Value)
 		}
 		return nil
@@ -170,8 +157,8 @@ func checkRepr(d *Decl, h *ReprHint) error {
 				}
 				hi := int64(1) << share
 				switch {
-				case proves("v ≥ 0", []string{phi}) && proves(fmt.Sprintf("v < %d", hi), []string{phi}):
-				case proves(fmt.Sprintf("v ≥ %d", -hi/2), []string{phi}) && proves(fmt.Sprintf("v < %d", hi/2), []string{phi}):
+				case o.proves("v ≥ 0", []string{phi}) && o.proves(fmt.Sprintf("v < %d", hi), []string{phi}):
+				case o.proves(fmt.Sprintf("v ≥ %d", -hi/2), []string{phi}) && o.proves(fmt.Sprintf("v < %d", hi/2), []string{phi}):
 				default:
 					return fmt.Errorf("constructor %s field %d: %s does not bound the value to %d bits", c.Name, i, phi, share)
 				}

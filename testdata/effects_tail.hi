@@ -1,0 +1,23 @@
+module example::effects_tail where
+  @[open] import std::io
+
+  // Recursion 10^7 deep through a tail-resumptive operation, every
+  // recursive call a tail call: the clause runs in place at the perform
+  // (choices.md C17), which leaves the calls in tail position, so it runs
+  // in constant stack at every optimization level and on every target.
+  effect Step { step : Int -> Int }
+
+  handler stepping (d : Int) : Step where
+    op step x => resume k (x + d)
+
+  partial fn walk (n : Int) (acc : Int) : Int ! {Step}
+    = if n = 0 then acc else walk (n - 1) (perform step(acc))
+
+  partial fn ping (n : Int) (acc : Int) : Int ! {Step}
+    = if n = 0 then acc else pong (n - 1) (perform step(acc))
+  partial fn pong (n : Int) (acc : Int) : Int ! {Step}
+    = if n = 0 then acc else ping (n - 1) (acc - 1)
+
+  partial fn main : ()
+    = let u = println (handle stepping 3 with walk 10000000 0) in
+      println (handle stepping 2 with ping 10000001 0)

@@ -46,23 +46,18 @@ type Program struct {
 	Samples map[[2]string]int64
 }
 
-// attrInt reads the one integer argument of attribute name of d.
+// attrInt reads the one natural-number argument of attribute name of d,
+// which must be positive.
 func attrInt(d *core.Decl, name string) (int64, bool, error) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) != name {
-			continue
-		}
-		args := domains.AttributeArgs(a)
-		if len(args) != 1 {
-			return 0, true, domains.Diagnostic(DiagCode, d.Span, "%s: @[%s] takes one integer", d.Name, name)
-		}
-		n, err := strconv.ParseInt(args[0], 10, 64)
-		if err != nil || n <= 0 {
-			return 0, true, domains.Diagnostic(DiagCode, d.Span, "%s: @[%s(%s)] is not a positive integer", d.Name, name, args[0])
-		}
-		return n, true, nil
+	args, ok := d.Attr(name)
+	if !ok {
+		return 0, false, nil
 	}
-	return 0, false, nil
+	n, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, true, domains.Diagnostic(DiagCode, d.Span, "%s: @[%s(%s)] is not a positive integer", d.Name, name, args[0])
+	}
+	return n, true, nil
 }
 
 // platform reads the module's one std::energy Platform constant.

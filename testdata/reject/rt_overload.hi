@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=9 message="flight: log misses its deadline in LO mode (R ≥ 22 > 20)"
 module example::rt_overload where
   @[open] import std::rt
 

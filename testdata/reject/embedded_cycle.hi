@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-embedded line=10 message="loop: y and x read each other in the same instant; a Pre must break the cycle"
 /// Rejected by sync-clock-check: x and y read each other in the same
 /// instant, a cycle no `Pre` breaks.
 module example::embedded_cycle where

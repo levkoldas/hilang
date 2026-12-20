@@ -1,0 +1,195 @@
+/// Hash maps `HashMap k v` over keys of the class `Hash`: open
+/// addressing with linear probing in a power-of-two table at most 7/8
+/// full, removal by backward shift (no tombstones). Each slot's control
+/// word is the key's full hash with its top bit set (0 marks an empty
+/// slot), so a probe compares keys only where the hashes agree and a
+/// rehash never recomputes one. A map is used linearly (its updating
+/// functions take it at multiplicity 1), so every update writes its
+/// arrays in place; lookups borrow it.
+module std::hashmap where
+  @[open] import std::option
+  @[open] import std::list
+  @[open] import std::eq
+  @[open] import std::hash
+
+  /// The control words, keys and values of the slots, and the number of
+  /// bindings; an empty map has no table until its first insertion.
+  data HashMap (k : Type) (v : Type) where
+    HEmpty : HashMap k v
+    HTable : (1 ctrl : Array Int) -> (1 keys : Array k) -> (1 vals : Array v) -> Nat -> HashMap k v
+
+  /// The empty map.
+  total fn empty : HashMap k v = HEmpty
+
+  /// The number of bindings.
+  total fn size (m : HashMap k v) : Nat
+    = match m with
+      | HEmpty => 0
+      | HTable c ks vs n => n
+
+  /// Whether m has no bindings.
+  total fn isEmpty (m : HashMap k v) : Bool = size m = 0
+
+  /// The control word of hash h: never 0.
+  total fn tagOf (h : Int) : Int = h | (-9223372036854775807 - 1)
+
+  /// The slot of key in a table whose control words are ctrl, probing
+  /// from slot i for at most steps slots; −1 when it is absent.
+  total fn findSlot [hk : Hash k] (ctrl : Array Int) (keys : Array k) (key : k) (t : Int) (i : Int) (steps : Nat) : Int
+    decreases steps
+    = if steps = 0 then -1
+      else (let c = array_get ctrl i in
+            if c = 0 then -1
+            else if c = t then (if eq (array_get keys i) key then i else findSlot ctrl keys key t ((i + 1) & (array_len ctrl - 1)) (steps - 1))
+            else findSlot ctrl keys key t ((i + 1) & (array_len ctrl - 1)) (steps - 1))
+
+  /// The value bound to key, if any.
+  total fn lookup [hk : Hash k] (key : k) (m : HashMap k v) : Option v
+    = match m with
+      | HEmpty => None
+      | HTable ctrl keys vals n =>
+          let t = tagOf (hashOf key) in
+          let i = findSlot ctrl keys key t (t & (array_len ctrl - 1)) (array_len ctrl) in
+          if i < 0 then None else Some (array_get vals i)
+
+  /// The value bound to key, or d.
+  total fn lookupOr [hk : Hash k] (d : v) (key : k) (m : HashMap k v) : v
+    = match lookup key m with
+      | None => d
+      | Some x => x
+
+  /// Whether key is bound.
+  total fn member [hk : Hash k] (key : k) (m : HashMap k v) : Bool = isSome (lookup key m)
+
+  /// The table with key bound to val, probing from slot i (at most steps
+  /// slots: the table has a free one).
+  total fn place [hk : Hash k] (1 ctrl : Array Int) (1 keys : Array k) (1 vals : Array v) (n : Nat) (key : k) (val : v) (t : Int) (i : Int) (steps : Nat) : HashMap k v ! {alloc}
+    decreases steps
+    = let c = array_get ctrl i in
+      let next = (i + 1) & (array_len ctrl - 1) in
+      if c = 0 then HTable (array_set ctrl i t) (array_set keys i key) (array_set vals i val) (n + 1)
+      else if c = t then (if eq (array_get keys i) key then HTable ctrl keys (array_set vals i val) n
+        else (if steps = 0 then HTable ctrl keys vals n else place ctrl keys vals n key val t next (steps - 1)))
+      else (if steps = 0 then HTable ctrl keys vals n else place ctrl keys vals n key val t next (steps - 1))
+
+  /// The table with the entry (control word t, key, val) of an old table
+  /// moved into the free slot found from i.
+  total fn moveIn (1 ctrl : Array Int) (1 keys : Array k) (1 vals : Array v) (t : Int) (key : k) (val : v) (i : Int) (steps : Nat) : HashMap k v ! {alloc}
+    decreases steps
+    = if array_get ctrl i = 0 then HTable (array_set ctrl i t) (array_set keys i key) (array_set vals i val) 0
+      else (if steps = 0 then HTable ctrl keys vals 0 else moveIn ctrl keys vals t key val ((i + 1) & (array_len ctrl - 1)) (steps - 1))
+
+  /// The entries of the old table from slot i on moved into the new one.
+  total fn rehashFrom (1 oc : Array Int) (1 ok : Array k) (1 ov : Array v) (i : Nat) (1 m : HashMap k v) : HashMap k v ! {alloc}
+    decreases array_len oc - i
+    = if i ≥ array_len oc then m
+      else (let c = array_get oc i in
+            if c = 0 then rehashFrom oc ok ov (i + 1) m
+            else rehashFrom oc ok ov (i + 1) (moveInto m c (array_get ok i) (array_get ov i)))
+
+  total fn moveInto (1 m : HashMap k v) (t : Int) (key : k) (val : v) : HashMap k v ! {alloc}
+    = match m with
+      | HEmpty => HEmpty
+      | HTable ctrl keys vals n => moveIn ctrl keys vals t key val (t & (array_len ctrl - 1)) (array_len ctrl)
+
+  /// m's bindings in a table of c slots (key and val fill the new arrays).
+  total fn grow (1 m : HashMap k v) (c : Nat) (key : k) (val : v) : HashMap k v ! {alloc}
+    = match m with
+      | HEmpty => HTable (array_new c 0) (array_new c key) (array_new c val) 0
+      | HTable ctrl keys vals n => withCount (rehashFrom ctrl keys vals 0 (HTable (array_new c 0) (array_new c key) (array_new c val) 0)) n
+
+  total fn withCount (1 m : HashMap k v) (n : Nat) : HashMap k v
+    = match m with
+      | HEmpty => HEmpty
+      | HTable ctrl keys vals c => HTable ctrl keys vals n
+
+  /// m with key bound to val (replacing an earlier binding).
+  total fn insert [hk : Hash k] (key : k) (val : v) (1 m : HashMap k v) : HashMap k v ! {alloc}
+    = match m with
+      | HEmpty => placeIn (grow HEmpty 8 key val) key val
+      | HTable ctrl keys vals n =>
+          let c = array_len ctrl in
+          if 8 * (n + 1) > 7 * c then placeIn (grow (HTable ctrl keys vals n) (2 * c) key val) key val
+          else (let t = tagOf (hashOf key) in place ctrl keys vals n key val t (t & (array_len ctrl - 1)) (array_len ctrl))
+
+  total fn placeIn [hk : Hash k] (1 m : HashMap k v) (key : k) (val : v) : HashMap k v ! {alloc}
+    = match m with
+      | HEmpty => HEmpty
+      | HTable ctrl keys vals n => let t = tagOf (hashOf key) in place ctrl keys vals n key val t (t & (array_len ctrl - 1)) (array_len ctrl)
+
+  /// The table with the gap at slot j closed (Knuth's Algorithm R),
+  /// scanning on from slot i: an entry whose home slot lies cyclically in
+  /// (j, i] stays (its probe from home does not cross the gap); any other
+  /// moves into the gap, which moves to its slot. An empty slot ends the
+  /// scan. Moving only adjacent entries would strand an entry displaced
+  /// past one at home.
+  total fn shiftBack (1 ctrl : Array Int) (1 keys : Array k) (1 vals : Array v) (n : Nat) (j : Int) (i : Int) (steps : Nat) : HashMap k v ! {alloc}
+    decreases steps
+    = let mask = array_len ctrl - 1 in
+      let c = array_get ctrl i in
+      let next = (i + 1) & mask in
+      if steps = 0 then HTable (array_set ctrl j 0) keys vals n
+      else if c = 0 then HTable (array_set ctrl j 0) keys vals n
+      else if ((i - (c & mask)) & mask) < ((i - j) & mask) then shiftBack ctrl keys vals n j next (steps - 1)
+      else (let key = array_get keys i in
+            let val = array_get vals i in
+            shiftBack (array_set ctrl j c) (array_set keys j key) (array_set vals j val) n i next (steps - 1))
+
+  /// The table without key's binding, probing from slot i.
+  total fn removeProbe [hk : Hash k] (1 ctrl : Array Int) (1 keys : Array k) (1 vals : Array v) (n : Nat) (key : k) (t : Int) (i : Int) (steps : Nat) : HashMap k v ! {alloc}
+    decreases steps
+    = let c = array_get ctrl i in
+      let next = (i + 1) & (array_len ctrl - 1) in
+      if c = 0 then HTable ctrl keys vals n
+      else if (if c = t then eq (array_get keys i) key else false) then shiftBack ctrl keys vals (if n > 0 then n - 1 else 0) i next (array_len ctrl)
+      else if steps = 0 then HTable ctrl keys vals n
+      else removeProbe ctrl keys vals n key t next (steps - 1)
+
+  /// m without a binding of key.
+  total fn remove [hk : Hash k] (key : k) (1 m : HashMap k v) : HashMap k v ! {alloc}
+    = match m with
+      | HEmpty => HEmpty
+      | HTable ctrl keys vals n => let t = tagOf (hashOf key) in removeProbe ctrl keys vals n key t (t & (array_len ctrl - 1)) (array_len ctrl)
+
+  /// Left fold over the bindings of the slots from i on, in slot order.
+  total fn foldFrom (f : b -> k -> v -> b) (z : b) (ctrl : Array Int) (keys : Array k) (vals : Array v) (i : Nat) : b
+    decreases array_len ctrl - i
+    = if i ≥ array_len ctrl then z
+      else if array_get ctrl i = 0 then foldFrom f z ctrl keys vals (i + 1)
+      else foldFrom f (f z (array_get keys i) (array_get vals i)) ctrl keys vals (i + 1)
+
+  /// Left fold over the bindings, in no particular order.
+  total fn fold (f : b -> k -> v -> b) (z : b) (m : HashMap k v) : b
+    = match m with
+      | HEmpty => z
+      | HTable ctrl keys vals n => foldFrom f z ctrl keys vals 0
+
+  /// A binding as a pair.
+  data Binding (k : Type) (v : Type) where
+    Bind : k -> v -> Binding k v
+
+  total fn consBinding (acc : List (Binding k v)) (key : k) (val : v) : List (Binding k v) = Cons (Bind key val) acc
+  total fn consKey (acc : List k) (key : k) (val : v) : List k = Cons key acc
+  total fn consValue (acc : List v) (key : k) (val : v) : List v = Cons val acc
+
+  /// The bindings, in no particular order.
+  total fn toList (m : HashMap k v) : List (Binding k v) = fold consBinding Nil m
+
+  /// The keys, in no particular order.
+  total fn keys (m : HashMap k v) : List k = fold consKey Nil m
+
+  /// The values, in no particular order.
+  total fn values (m : HashMap k v) : List v = fold consValue Nil m
+
+  /// The map of the bindings of xs (a later binding of a key wins).
+  total fn fromList [hk : Hash k] (xs : List (Binding k v)) : HashMap k v ! {alloc} = insertAll xs HEmpty
+
+  total fn insertAll [hk : Hash k] (xs : List (Binding k v)) (1 m : HashMap k v) : HashMap k v ! {alloc}
+    = match xs with
+      | Nil => m
+      | Cons b rest => (match b with
+                        | Bind key val => insertAll rest (insert key val m))
+
+  // Laws.
+  theorem size_empty : size HEmpty = 0 := by { simp }
+  theorem lookup_empty (key : Int) : lookup hashInt key HEmpty = None := by { simp }

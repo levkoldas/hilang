@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-norms line=10 message="hospital: bob's obligation as doctor to sign-chart by 10 is neither fulfilled nor"
 module example::norms_unfulfilled where
   @[open] import std::norms
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-driver line=18 message="send: in state idle, uart does not accept write DATA 65 (it accepts [write CTRL 1])"
 /// Rejected by device-protocol-check: the idle UART accepts only the
 /// enabling write of 1 to CTRL, and the driver writes the data first.
 module example::driver_protocol where

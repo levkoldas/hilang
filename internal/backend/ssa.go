@@ -40,6 +40,13 @@ func forEachUse(inst *Inst, fn func(*Value)) {
 		}
 		return
 	}
+	if inst.Op == OpCallIndirect {
+		fn(&inst.A) // the code address, then the arguments
+		for i := range inst.Args {
+			fn(&inst.Args[i])
+		}
+		return
+	}
 	if inst.Op == OpCall || inst.Op == OpSys || inst.Op == OpAtomic || inst.Op == OpSpawn || inst.Op == OpJoin {
 		for i := range inst.Args {
 			fn(&inst.Args[i])
@@ -51,6 +58,11 @@ func forEachUse(inst *Inst, fn func(*Value)) {
 	fn(&inst.C)
 	if inst.Op == OpSelect || inst.Op == OpVector {
 		fn(&inst.D)
+	}
+	if inst.Op == OpVector {
+		for i := range inst.Args {
+			fn(&inst.Args[i]) // the broadcast loop invariants
+		}
 	}
 }
 
@@ -92,6 +104,7 @@ func (s substitution) apply(fn *Function) {
 	if len(s) == 0 {
 		return
 	}
+	fn.witnessSubst(s)
 	rewrite := func(v *Value) { *v = s.resolve(*v) }
 	for bi := range fn.Blocks {
 		b := &fn.Blocks[bi]

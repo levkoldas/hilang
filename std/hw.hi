@@ -11,13 +11,17 @@ module std::hw where
     latency : Nat
 
   /// The functional units of a datapath per operation class: adders (+),
-  /// subtractors (−), multipliers (×) and logic units (&, |, ^). Without
-  /// `units` a design has one of each, the multiplier taking two cycles.
+  /// subtractors (−), multipliers (×), logic units (&, |, ^, ∧, ∨),
+  /// comparators (<, ≤, >, ≥, =, ≠) and multiplexers (conditionals).
+  /// Without `units` a design has one of each, the multiplier taking two
+  /// cycles.
   structure Units where
     add : Unit
     sub : Unit
     mul : Unit
     logic : Unit
+    compare : Unit
+    select : Unit
 
   /// A coarse-grained reconfigurable array: a rows × cols mesh of
   /// processing elements, each holding `regs` values in its register file;

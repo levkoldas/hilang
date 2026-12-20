@@ -1,0 +1,6 @@
+// expect-error: E.CHECK kernel-code=core-type line=5 message="not linear arithmetic"
+module reject::grade_nonlinear where
+  /// ⌈√n⌉ is not stated in the arithmetic the kernel decides.
+  total fn root (n : Nat) : Nat
+    stack ≤ 1 + ⌈sqrt(n)⌉
+    = n

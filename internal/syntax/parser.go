@@ -80,9 +80,6 @@ type parser struct {
 	// inArm is set while parsing a match arm outside brackets, where `|`
 	// begins the next arm instead of being an operator.
 	inArm bool
-	// inAngle is set in a formula argument of `<…>`, where `>` closes the
-	// list.
-	inAngle bool
 }
 
 func (p *parser) comment(t *lexeme) (Comment, bool) {
@@ -224,10 +221,10 @@ func (p *parser) skipToExpr() { p.skipTo(p.nextSignificant()) }
 
 // nested runs parse with the layout rule suspended, as inside brackets.
 func (p *parser) nested(parse func() error) error {
-	saved, savedArm, savedAngle := p.layout, p.inArm, p.inAngle
-	p.layout, p.inArm, p.inAngle = 0, false, false
+	saved, savedArm := p.layout, p.inArm
+	p.layout, p.inArm = 0, false
 	err := parse()
-	p.layout, p.inArm, p.inAngle = saved, savedArm, savedAngle
+	p.layout, p.inArm = saved, savedArm
 	return err
 }
 
@@ -343,13 +340,6 @@ func (p *parser) parseFile(f *File) {
 		switch {
 		case f.Module == "" && (t.Kind == TokDocComment || t.Kind == TokProofNote):
 			p.advance() // file documentation before the header
-		case t.Kind == TokDirective:
-			parts := strings.Fields(p.advance().Text)
-			if len(parts) > 0 {
-				f.Directives = append(f.Directives, Directive{
-					Name: parts[0], Args: parts[1:], Span: t.span(p.file),
-				})
-			}
 		case t.Kind == TokSymbol && t.Text == "@" && f.Module == "":
 			attr, err := p.parseAttribute()
 			if err != nil {
@@ -405,23 +395,13 @@ func (p *parser) recover(start *lexeme, err error) {
 var contractLeads = map[string]bool{
 	"requires": true, "ensures": true, "decreases": true, "termination_by": true,
 	"decreasing_by": true, "allocation": true, "stack": true, "flow": true,
-	"constant_time": true, "proof_budget": true, "solver": true, "hint": true,
-	"no_race": true, "no_syscall": true, "no_alloc": true, "target": true,
-	"abi": true, "align": true,
+	"constant_time": true, "proof_budget": true, "solver": true,
+	"no_race": true, "no_syscall": true, "no_alloc": true,
 }
 
-var researchKeywords = map[string]bool{
-	"synthesize": true, "hls": true, "transaction": true, "agent_action": true,
-	"crypto_protocol": true, "temporal": true, "bitemporal": true, "qos": true,
-	"approx": true, "reliability": true, "fairness": true, "shift": true,
-	"lineage": true, "storage": true, "stream": true, "analog": true,
-	"mixed": true, "dqc": true, "qec": true,
-}
-
-var fieldDeclKeywords = map[string]bool{
-	"protocol": true, "region": true, "feature": true, "target": true,
-	"attribute": true,
-}
+// declStart lists the tokens that may begin a declaration: an attribute,
+// a modifier of fn, or a declaration keyword.
+var declStart = append([]string{"@", "partial", "pure", "total"}, declKeywords[:]...)
 
 func (p *parser) parseDecl() (Decl, error) {
 	start := p.pos
@@ -464,15 +444,16 @@ loop:
 		d.Modifiers = append(d.Modifiers, p.advance().Text)
 		p.skipTrivia()
 	}
-	t := p.cur()
-	if t.Kind != TokKeyword && t.Kind != TokIdent {
-		return d, p.fail("declaration")
+	if len(d.Modifiers) > 0 && !p.atKeyword("fn") {
+		return d, p.fail("fn", "partial", "pure", "total")
 	}
-	if len(d.Modifiers) > 0 && t.Text != "fn" && !researchKeywords[t.Text] {
-		return d, p.fail("fn")
+	// `structure`, `class` and `mutual` are contextual keywords: names
+	// elsewhere.
+	if t := p.cur(); t.Kind != TokKeyword && t.Kind != TokIdent {
+		return d, p.fail(declStart...)
 	}
 	var err error
-	switch t.Text {
+	switch p.cur().Text {
 	case "import":
 		d.Kind, err = DeclImport, p.parseImport(&d)
 	case "effect":
@@ -489,12 +470,12 @@ loop:
 		d.Kind, err = DeclTheorem, p.parseTheorem(&d)
 	case "lemma":
 		d.Kind, err = DeclLemma, p.parseTheorem(&d)
-	case "law":
-		d.Kind, err = DeclLaw, p.parseLaw(&d)
+	case "protocol":
+		d.Kind, err = DeclProtocol, p.parseProtocol(&d)
 	case "measure":
 		d.Kind, err = DeclMeasure, p.parseMeasure(&d)
 	case "macro":
-		d.Kind, d.Keyword, err = DeclMacro, "macro", p.parseMacro(&d)
+		d.Kind, err = DeclMacro, p.parseMacro(&d)
 	case "instance":
 		d.Kind, err = DeclInstance, p.parseInstance(&d)
 	case "structure":
@@ -504,34 +485,13 @@ loop:
 	case "mutual":
 		d.Kind, err = DeclMutual, p.parseMutual(&d)
 	default:
-		if researchKeywords[t.Text] {
-			d.Kind, d.Keyword, err = DeclResearch, t.Text, p.parseFn(&d)
-		} else if t.Kind == TokKeyword {
-			d.Kind = declKindForKeyword(t.Text)
-			d.Keyword = t.Text
-			err = p.parseGeneric(&d)
-		} else {
-			err = p.fail("declaration")
-		}
+		err = p.fail(declStart...)
 	}
 	if err != nil {
 		return d, err
 	}
 	d.Span = p.spanFrom(start)
 	return d, nil
-}
-
-func declKindForKeyword(k string) DeclKind {
-	switch k {
-	case "protocol":
-		return DeclProtocol
-	case "region":
-		return DeclRegion
-	case "target":
-		return DeclTarget
-	default:
-		return DeclFeature
-	}
 }
 
 func (p *parser) parseImport(d *Decl) error {
@@ -618,10 +578,8 @@ func (p *parser) parseHandler(d *Decl) error {
 		return err
 	}
 	d.Name = name
-	if isBinderStart(p.toks, p.pos) {
-		if d.Binders, err = p.parseBinders(); err != nil {
-			return err
-		}
+	if d.Binders, err = p.parseBinders(); err != nil {
+		return err
 	}
 	if p.atSym(":") {
 		p.advance()
@@ -749,10 +707,8 @@ func (p *parser) parseTypeDecl(d *Decl) error {
 		return err
 	}
 	d.Name = name
-	if isBinderStart(p.toks, p.pos) {
-		if d.Binders, err = p.parseBinders(); err != nil {
-			return err
-		}
+	if d.Binders, err = p.parseBinders(); err != nil {
+		return err
 	}
 	if err := p.expectText("="); err != nil {
 		return err
@@ -766,7 +722,7 @@ func (p *parser) parseTypeDecl(d *Decl) error {
 }
 
 func (p *parser) parseFn(d *Decl) error {
-	p.advance() // fn or research keyword
+	p.advance() // fn
 	for p.atKeyword("total") || p.atKeyword("partial") || p.atKeyword("pure") ||
 		p.atKeyword("linear") || p.atKeyword("erased") || p.atKeyword("unrestricted") {
 		d.Modifiers = append(d.Modifiers, p.advance().Text)
@@ -783,7 +739,7 @@ func (p *parser) parseDeclTail(d *Decl) error {
 	if p.atSym("(") && tokenAt(p.toks, p.pos+1).Text == ")" {
 		p.advance()
 		p.advance()
-	} else if isBinderStart(p.toks, p.pos) {
+	} else {
 		bs, err := p.parseBinders()
 		if err != nil {
 			return err
@@ -792,7 +748,7 @@ func (p *parser) parseDeclTail(d *Decl) error {
 	}
 	// The result type, effect row and grade may each begin a continuation
 	// line.
-	if p.more() && (p.atSym(":") || p.atSym("->") || p.atSym("→") || p.atSym("=>")) {
+	if p.more() && (p.atSym(":") || p.atSym("->") || p.atSym("→")) {
 		p.advance()
 		ty, err := p.parseType()
 		if err != nil {
@@ -825,6 +781,13 @@ func (p *parser) parseDeclTail(d *Decl) error {
 			return err
 		}
 		d.Contracts = append(d.Contracts, c)
+		// Contracts on one line are separated by commas.
+		if p.more() && p.atSym(",") {
+			p.advance()
+			if !p.more() || !contractLeads[p.cur().Text] {
+				return p.fail("contract")
+			}
+		}
 	}
 	if p.more() && p.atSym("=") {
 		p.advance()
@@ -833,10 +796,6 @@ func (p *parser) parseDeclTail(d *Decl) error {
 			return err
 		}
 		d.Body = body
-		return nil
-	}
-	if p.more() && p.atKeyword("where") {
-		return p.parseWhereDecls(d)
 	}
 	return nil
 }
@@ -847,18 +806,33 @@ func (p *parser) parseTheorem(d *Decl) error {
 }
 
 func (p *parser) parseTheoremBody(d *Decl) error {
+	if err := p.parseTheoremStatement(d); err != nil {
+		return err
+	}
+	p.more()
+	if p.atSym(":=") || p.atSym("=") {
+		p.advance()
+	} else {
+		return p.fail(":=", "=")
+	}
+	pr, err := p.parseProof()
+	if err != nil {
+		return err
+	}
+	d.Proof = pr
+	return nil
+}
+
+// parseTheoremStatement reads a theorem's name, binders and statement.
+func (p *parser) parseTheoremStatement(d *Decl) error {
 	name, err := p.parseName()
 	if err != nil {
 		return err
 	}
 	d.Name = name
-	if isBinderStart(p.toks, p.pos) {
-		// Universally quantified variables: `law cancel (x : Int) (y : Int) : …`.
-		bs, err := p.parseBinders()
-		if err != nil {
-			return err
-		}
-		d.Binders = bs
+	// Universally quantified variables: `law cancel (x : Int) (y : Int) : …`.
+	if d.Binders, err = p.parseBinders(); err != nil {
+		return err
 	}
 	if err := p.expectText(":"); err != nil {
 		return err
@@ -884,18 +858,57 @@ func (p *parser) parseTheoremBody(d *Decl) error {
 		return err
 	}
 	d.Result = ty
-	p.more()
-	if p.atSym(":=") || p.atSym("=") {
-		p.advance()
-	} else {
-		return p.fail(":=", "=")
-	}
-	pr, err := p.parseProof()
-	if err != nil {
-		return err
-	}
-	d.Proof = pr
 	return nil
+}
+
+// parseClassLaw reads a law of a class body, `@[law] theorem name
+// binders : statement`: the class states it, and every instance proves it.
+func (p *parser) parseClassLaw() (Decl, error) {
+	start := p.pos
+	d := Decl{Kind: DeclTheorem}
+	for p.atSym("@") {
+		a, err := p.parseAttribute()
+		if err != nil {
+			return d, err
+		}
+		d.Attributes = append(d.Attributes, a)
+		p.skipNewlinesOnly()
+	}
+	if !p.atKeyword("theorem") {
+		return d, p.fail("theorem")
+	}
+	p.advance()
+	if err := p.parseTheoremStatement(&d); err != nil {
+		return d, err
+	}
+	if p.more() && (p.atSym(":=") || p.atSym("=")) {
+		t := p.cur()
+		return d, newSpanError("a class law has no proof: each instance proves it", t.Line, t.Column, t.lo, t.hi, p.file, nil)
+	}
+	d.Span = p.spanFrom(start)
+	return d, nil
+}
+
+// parseLawProof reads an instance's proof of a class law, `theorem name
+// := proof`: the statement is the class's, at the instance.
+func (p *parser) parseLawProof() (Decl, error) {
+	start := p.pos
+	p.advance() // theorem
+	d := Decl{Kind: DeclTheorem}
+	name, err := p.parseName()
+	if err != nil {
+		return d, err
+	}
+	d.Name = name
+	p.more()
+	if err := p.expectText(":="); err != nil {
+		return d, err
+	}
+	if d.Proof, err = p.parseProof(); err != nil {
+		return d, err
+	}
+	d.Span = p.spanFrom(start)
+	return d, nil
 }
 
 // statementIsFormula reports whether the theorem statement ahead (up to
@@ -921,14 +934,6 @@ func (p *parser) statementIsFormula() bool {
 	return formula
 }
 
-func (p *parser) parseLaw(d *Decl) error {
-	p.advance() // law
-	if p.atKeyword("theorem") {
-		p.advance()
-	}
-	return p.parseTheoremBody(d)
-}
-
 // parseMacro reads `macro name (p : Expr)* = template`; the template may
 // be written `quote { … }` with `unquote p` splices.
 func (p *parser) parseMacro(d *Decl) error {
@@ -938,12 +943,8 @@ func (p *parser) parseMacro(d *Decl) error {
 		return err
 	}
 	d.Name = name
-	if isBinderStart(p.toks, p.pos) {
-		bs, err := p.parseBinders()
-		if err != nil {
-			return err
-		}
-		d.Binders = bs
+	if d.Binders, err = p.parseBinders(); err != nil {
+		return err
 	}
 	if err := p.expectText("="); err != nil {
 		return err
@@ -974,54 +975,43 @@ func (p *parser) parseMeasure(d *Decl) error {
 	return nil
 }
 
-func (p *parser) parseGeneric(d *Decl) error {
+// parseProtocol reads `protocol P { role : session; … }`: each role with
+// its local session type. The `;` between roles is optional, as line
+// breaks inside braces are not significant.
+func (p *parser) parseProtocol(d *Decl) error {
 	p.advance()
-	if isNameToken(p.cur()) {
-		d.Name = p.advance().Text
+	name, err := p.parseName()
+	if err != nil {
+		return err
 	}
-	if fieldDeclKeywords[d.Keyword] && p.atSym("{") {
-		fields, err := p.parseFieldsOf(d.Keyword == "protocol")
+	d.Name = name
+	if err := p.expectText("{"); err != nil {
+		return err
+	}
+	for {
+		p.skipNewlinesOnly()
+		start := p.pos
+		role, err := p.parseName()
 		if err != nil {
 			return err
 		}
-		d.Fields = fields
-	}
-	return p.parseDeclTail(d)
-}
-
-// parseFieldsOf reads `{ name : type; … }`; protocol fields hold session
-// types (`!Int.?Bool.end`), kept as their source text.
-func (p *parser) parseFieldsOf(sessions bool) ([]Field, error) {
-	if err := p.expectText("{"); err != nil {
-		return nil, err
-	}
-	var fields []Field
-	for {
-		p.skipNewlinesOnly()
-		if p.atSym("}") || p.at(TokEOF, "") {
-			break
-		}
-		start := p.pos
-		name, err := p.parseName()
-		if err != nil {
-			return nil, err
-		}
 		if err := p.expectText(":"); err != nil {
-			return nil, err
+			return err
 		}
-		var ty *TypeExpr
-		if sessions {
-			at := p.cur().span(p.file)
-			ty = &TypeExpr{Kind: TypeName, Name: p.rawText(";", "}"), Span: at}
-		} else if ty, err = p.parseType(); err != nil {
-			return nil, err
+		s, err := p.parseSessionType()
+		if err != nil {
+			return err
 		}
-		fields = append(fields, Field{Name: name, Type: ty, Span: p.spanFrom(start)})
+		d.Fields = append(d.Fields, Field{Name: role, Session: s, Span: p.spanFrom(start)})
 		if p.atSym(";") {
 			p.advance()
 		}
+		p.skipNewlinesOnly()
+		if p.atSym("}") {
+			p.advance()
+			return nil
+		}
 	}
-	return fields, p.expectText("}")
 }
 
 // rawText consumes tokens up to the end of the line or an unbracketed stop
@@ -1103,26 +1093,6 @@ func (p *parser) closeBlock(brace bool) error {
 	return nil
 }
 
-func (p *parser) parseWhereDecls(d *Decl) error {
-	p.advance() // where
-	brace, err := p.openBlock()
-	if err != nil {
-		return err
-	}
-	for {
-		p.skipToDecl(true)
-		if p.atSym("}") || p.at(TokDedent, "") || p.at(TokEOF, "") {
-			break
-		}
-		inner, err := p.parseDecl()
-		if err != nil {
-			return err
-		}
-		d.Where = append(d.Where, inner)
-	}
-	return p.closeBlock(brace)
-}
-
 func (p *parser) parseAttribute() (Attribute, error) {
 	var a Attribute
 	start := p.pos
@@ -1137,6 +1107,7 @@ func (p *parser) parseAttribute() (Attribute, error) {
 		if p.atSym("]") {
 			break
 		}
+		argStart := p.pos
 		var name string
 		if t := p.cur(); t.Kind == TokKeyword {
 			name = p.advance().Text // keywords are valid attribute names (@[law])
@@ -1146,7 +1117,7 @@ func (p *parser) parseAttribute() (Attribute, error) {
 				return a, err
 			}
 		}
-		arg := AttrArg{Name: name, Span: p.toks[p.pos-1].span(p.file)}
+		arg := AttrArg{Name: name}
 		if p.atSym("(") {
 			p.advance()
 			for {
@@ -1154,17 +1125,12 @@ func (p *parser) parseAttribute() (Attribute, error) {
 				if p.atSym(")") {
 					break
 				}
-				if p.atSym("@") {
-					na, err := p.parseAttribute()
-					if err != nil {
-						return a, err
-					}
-					arg.Nested = append(arg.Nested, na)
-				} else if isNameToken(p.cur()) || p.cur().Kind == TokInt || p.cur().Kind == TokString || p.cur().Kind == TokKeyword {
-					arg.Values = append(arg.Values, p.advance().Text)
-				} else {
+				if !isNameToken(p.cur()) && p.cur().Kind != TokInt && p.cur().Kind != TokString && p.cur().Kind != TokKeyword {
 					return a, p.fail("attribute value")
 				}
+				v := p.advance()
+				arg.Values = append(arg.Values, v.Text)
+				arg.ValueSpans = append(arg.ValueSpans, v.span(p.file))
 				if p.atSym(",") {
 					p.advance()
 				}
@@ -1173,6 +1139,7 @@ func (p *parser) parseAttribute() (Attribute, error) {
 				return a, err
 			}
 		}
+		arg.Span = p.spanFrom(argStart)
 		a.Args = append(a.Args, arg)
 		if p.atSym(",") {
 			p.advance()
@@ -1190,10 +1157,15 @@ func (p *parser) parseAttribute() (Attribute, error) {
 }
 
 // parseTelescope reads the parameters of a data, structure or class
-// declaration: explicit and implicit binders.
+// declaration: explicit and implicit binders, each on the current line or
+// a continuation line.
 func (p *parser) parseTelescope() ([]Binder, error) {
 	var out []Binder
-	for p.atSym("(") || p.atSym("{") {
+	for {
+		next := tokenAt(p.toks, p.nextSignificant()).Text
+		if next != "(" && next != "{" || !p.more() {
+			return out, nil
+		}
 		if !isBinderStart(p.toks, p.pos) {
 			return nil, p.fail("(x : T)", "{x : T}")
 		}
@@ -1203,7 +1175,6 @@ func (p *parser) parseTelescope() ([]Binder, error) {
 		}
 		out = append(out, group...)
 	}
-	return out, nil
 }
 
 // parseFieldDecl reads `structure S (params) where field : T …` and
@@ -1247,6 +1218,14 @@ func (p *parser) parseFieldDecl(d *Decl) error {
 		p.skipNewlinesOnly()
 		if p.atSym("}") || p.at(TokDedent, "") || p.at(TokEOF, "") {
 			break
+		}
+		if class && (p.atSym("@") || p.atKeyword("theorem")) {
+			law, err := p.parseClassLaw()
+			if err != nil {
+				return err
+			}
+			d.Where = append(d.Where, law)
+			continue
 		}
 		start := p.pos
 		col := p.cur().Column
@@ -1306,11 +1285,10 @@ func (p *parser) parseInstance(d *Decl) error {
 		d.Name = p.advance().Text
 	}
 	var err error
-	if isBinderStart(p.toks, p.pos) {
-		if d.Binders, err = p.parseBinders(); err != nil {
-			return err
-		}
+	if d.Binders, err = p.parseBinders(); err != nil {
+		return err
 	}
+	p.more() // the head may begin a continuation line
 	if err := p.expectText(":"); err != nil {
 		return err
 	}
@@ -1329,6 +1307,14 @@ func (p *parser) parseInstance(d *Decl) error {
 		p.skipNewlinesOnly()
 		if p.atSym("}") || p.at(TokDedent, "") || p.at(TokEOF, "") {
 			break
+		}
+		if p.atKeyword("theorem") {
+			proof, err := p.parseLawProof()
+			if err != nil {
+				return err
+			}
+			d.Where = append(d.Where, proof)
+			continue
 		}
 		start := p.pos
 		col := p.cur().Column
@@ -1355,7 +1341,7 @@ func (p *parser) parseMutual(d *Decl) error {
 		if t.Kind == TokIdent && t.Text == "end" {
 			p.advance()
 			if len(d.Where) == 0 {
-				return newSpanError("mutual block declares nothing", t.Line, t.Column, t.lo, t.hi, p.file, []string{"declaration"})
+				return newSpanError("mutual block declares nothing", t.Line, t.Column, t.lo, t.hi, p.file, declStart)
 			}
 			return nil
 		}

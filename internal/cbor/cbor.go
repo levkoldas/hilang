@@ -358,12 +358,7 @@ func appendInt(b []byte, n int64) []byte {
 	return appendHead(b, 1, uint64(-(n + 1)))
 }
 
-func appendUint(b []byte, n uint64) []byte {
-	if n < 1<<32 {
-		return appendHead(b, 0, n)
-	}
-	return binary.BigEndian.AppendUint64(append(b, 0x1b), n)
-}
+func appendUint(b []byte, n uint64) []byte { return appendHead(b, 0, n) }
 
 func appendHead(b []byte, major, n uint64) []byte {
 	m := byte(major << 5)
@@ -380,7 +375,10 @@ func appendLongHead(b []byte, major byte, n uint64) []byte {
 	if n < 1<<16 {
 		return binary.BigEndian.AppendUint16(append(b, major|25), uint16(n))
 	}
-	return binary.BigEndian.AppendUint32(append(b, major|26), uint32(n))
+	if n < 1<<32 {
+		return binary.BigEndian.AppendUint32(append(b, major|26), uint32(n))
+	}
+	return binary.BigEndian.AppendUint64(append(b, major|27), n)
 }
 
 // AppendByteStringHeader appends the header for a byte string of n bytes.

@@ -46,11 +46,11 @@ func TestExecutableResolvesConstantsAndRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := Unit{Triple: "x86_64-unknown-linux-gnu", Object: helloObject(), Manifest: []byte("manifest"), CPU: v3}
-	exe, err := Executable(u)
+	exe, err := Executable(u, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := Executable(u)
+	again, err := Executable(u, nil)
 	if err != nil || !bytes.Equal(exe, again) {
 		t.Fatalf("executables differ between identical builds (%v)", err)
 	}
@@ -119,7 +119,7 @@ func TestObjectKeepsRelocations(t *testing.T) {
 			t.Fatalf("relocation %+v against %+v", r, s)
 		}
 	}
-	if _, err := Link("x86_64-unknown-linux-gnu", []string{"hello.o"}, [][]byte{data}); err == nil || !strings.Contains(err.Error(), "util::f") {
+	if _, err := Link("x86_64-unknown-linux-gnu", []string{"hello.o"}, [][]byte{data}, nil); err == nil || !strings.Contains(err.Error(), "util::f") {
 		t.Fatalf("linking without util::f: %v", err)
 	}
 }
@@ -129,7 +129,8 @@ func TestFreestandingImageStartsWithStartup(t *testing.T) {
 	code := binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, 0x52800060), 0xd65f03c0)
 	obj := &backend.Object{Target: backend.AArch64, Entry: "main", Text: code,
 		Funcs: []backend.FuncMap{{Name: "main", Start: 0, End: len(code), Entry: true}}}
-	exe, err := Executable(Unit{Triple: "aarch64-unknown-none-elf", Object: obj, Manifest: []byte("m")})
+	const arena = 3 << 20 // the program's arena, not the default
+	exe, err := Executable(Unit{Triple: "aarch64-unknown-none-elf", Object: obj, Manifest: []byte("m"), Arena: arena}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +146,7 @@ func TestFreestandingImageStartsWithStartup(t *testing.T) {
 			t.Fatalf("freestanding image has %s", p.Type)
 		}
 	}
-	if bss := f.Section(".bss"); bss == nil || bss.Size < rtStackSize+rtArenaSize {
+	if bss := f.Section(".bss"); bss == nil || bss.Size < rtStackSize+arena || bss.Size >= rtStackSize+DefaultArenaBytes {
 		t.Fatalf(".bss %+v", bss)
 	}
 	bin, err := Image(exe, "bin")
@@ -174,7 +175,7 @@ func TestLLVMIRAssemblesAndRuns(t *testing.T) {
 			{Op: backend.OpDiv, Dst: v(2), A: imm(84), B: v(1)},
 		}, Term: backend.Term{Kind: backend.TermExit, Value: v(2)}}},
 	}}}
-	ir, err := LLVM(m, "x86_64-unknown-linux-gnu", []byte("m"))
+	ir, err := LLVM(m, "x86_64-unknown-linux-gnu", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,11 @@ func TestLLVMIRAssemblesAndRuns(t *testing.T) {
 	if runtime.GOARCH != "amd64" || runtime.GOOS != "linux" {
 		t.Skip("running needs an x86-64 Linux host")
 	}
-	exe, err := LLVMBuild(ir, "x86_64-unknown-linux-gnu", "elf")
+	obj, err := LLVMObject(ir, "x86_64-unknown-linux-gnu")
+	if err != nil {
+		t.Skipf("llc: %v", err)
+	}
+	exe, err := LLVMLink(obj, "x86_64-unknown-linux-gnu", "elf", []byte("m"), hash.Hash{})
 	if err != nil {
 		t.Skipf("llc/ld.lld: %v", err)
 	}
@@ -205,5 +210,49 @@ func TestLLVMIRAssemblesAndRuns(t *testing.T) {
 		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != want {
 			t.Fatalf("%q: %v, want exit %d", args, err, want)
 		}
+	}
+}
+
+// RISC-V's LLVM has no tailcc: mutual musttail calls between functions
+// of different signatures, one with more words than argument registers
+// and float parameters, must still be accepted by llc and become jumps.
+func TestLLVMRISCVTailCallsWithoutTailcc(t *testing.T) {
+	v := func(id int) backend.Value { return backend.Value{Kind: backend.VReg, ID: id} }
+	imm := func(x uint64) backend.Value { return backend.Value{Kind: backend.Immediate, Imm: x} }
+	wide := make([]backend.Class, 11)
+	wide[10] = backend.ClassFloat
+	args := make([]backend.Value, 11)
+	for i := range args {
+		args[i] = imm(uint64(i))
+	}
+	m := &backend.Module{Entry: "main", Target: backend.RISCV64, Functions: []backend.Function{
+		{Name: "main", Blocks: []backend.Block{{Label: "entry", Insts: []backend.Inst{
+			{Op: backend.OpCall, Dst: v(0), Target: "g", Args: []backend.Value{imm(5)}},
+		}, Term: backend.Term{Kind: backend.TermExit, Value: v(0)}}}},
+		{Name: "wide", Params: wide, Blocks: []backend.Block{{Label: "entry", Insts: []backend.Inst{
+			{Op: backend.OpLoadParam, Dst: v(0), B: imm(9)},
+			{Op: backend.OpCall, Dst: v(1), Target: "g", Args: []backend.Value{v(0)}},
+		}, Term: backend.Term{Kind: backend.TermReturn, Value: v(1)}}}},
+		{Name: "g", Params: []backend.Class{backend.ClassInt}, Blocks: []backend.Block{
+			{Label: "entry", Insts: []backend.Inst{{Op: backend.OpLoadParam, Dst: v(0), B: imm(0)}},
+				Term: backend.Term{Kind: backend.TermIf, Cmp: backend.CondEq, A: v(0), B: imm(0), Then: "done", Else: "more"}},
+			{Label: "done", Term: backend.Term{Kind: backend.TermReturn, Value: imm(0)}},
+			{Label: "more", Insts: []backend.Inst{
+				{Op: backend.OpCall, Dst: v(1), Target: "wide", Args: args},
+			}, Term: backend.Term{Kind: backend.TermReturn, Value: v(1)}},
+		}},
+	}}
+	ir, err := LLVM(m, "riscv64-unknown-linux-gnu", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ir), "tailcc") || strings.Count(string(ir), "musttail call") != 2 {
+		t.Fatalf("want two musttail calls under the C convention:\n%s", ir)
+	}
+	if _, err := exec.LookPath("llc"); err != nil {
+		t.Skip("llc is not installed")
+	}
+	if _, err := LLVMObject(ir, "riscv64-unknown-linux-gnu"); err != nil {
+		t.Fatalf("llc: %v\n%s", err, ir)
 	}
 }

@@ -1,10 +1,14 @@
+// expect-error: E.PASS kernel-code=domain-rt line=14 message="flight: nominal→degraded drops HI task nav"
 module example::rt_mode where
   @[open] import std::rt
 
-  // The degraded mode drops the HI task nav.
+  // The degraded mode drops the HI task nav. (The arrivals are bounded,
+  // so the rely-guarantee check is not what rejects it.)
   total fn flight : Unit ! {RealTime}
     = let a = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Nil, budget := 0 }) in
       let b = perform task({ name := "nav", level := Hi, period := 20, deadline := 20, wcetLo := 3, wcetHi := 5, paths := Nil, budget := 0 }) in
       let c = perform mode({ name := "nominal", tasks := Cons "ctl" (Cons "nav" Nil) }) in
       let d = perform mode({ name := "degraded", tasks := Cons "ctl" Nil }) in
+      let e = perform arrival("ctl", 10) in
+      let f = perform arrival("nav", 20) in
       perform transition("nominal", "degraded")

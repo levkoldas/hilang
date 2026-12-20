@@ -3,12 +3,15 @@ package compiler
 import (
 	"errors"
 	"path/filepath"
+	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"hilang/internal/core"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 	"hilang/internal/syntax"
+	"hilang/std"
 )
 
 // diagSpan is the wire form of a diagnostic location: the file's path (its
@@ -104,7 +107,7 @@ func (l *locator) debugPosition(s ir.Span) (file string, line, col int, ok bool)
 
 func (l *locator) span(s ir.Span) diagSpan {
 	out := diagSpan{Lo: s.Lo, Hi: s.Hi}
-	f, ok := l.files[s.File]
+	f, ok := l.file(s.File)
 	if !ok {
 		if s.File != (hash.Hash{}) {
 			out.File = s.File.String()
@@ -115,6 +118,32 @@ func (l *locator) span(s ir.Span) diagSpan {
 	out.Line, out.Col = LineCol(f.src, int(s.Lo))
 	return out
 }
+
+// file is the source a diagnostic's span with content hash h lies in:
+// the compiled file, an imported one, or a standard library module, which
+// the compiler reads from its embedded sources (std/list.hi for
+// std::list) rather than from disk.
+func (l *locator) file(h hash.Hash) (sourceFile, bool) {
+	if f, ok := l.files[h]; ok {
+		return f, true
+	}
+	f, ok := stdSources()[h]
+	return f, ok
+}
+
+// stdSources indexes the standard library's embedded sources by content.
+var stdSources = sync.OnceValue(func() map[hash.Hash]sourceFile {
+	out := map[hash.Hash]sourceFile{}
+	for _, path := range std.Modules() {
+		src, ok := std.Source(path)
+		if !ok {
+			continue
+		}
+		name := "std/" + strings.TrimPrefix(path, std.Prefix) + ".hi"
+		out[hash.Bytes(src)] = sourceFile{path: name, debug: name, src: src}
+	}
+	return out
+})
 
 // syntaxErrors are the located diagnostics of every syntax error in err.
 func (l *locator) syntaxErrors(code string, err error) []string {

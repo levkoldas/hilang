@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quant line=17 message="goal: the least error bound of an allocation within 32 bits is 149, above the tolerance 0"
 module example::quant_tolerance where
   @[open] import std::list
   @[open] import std::nn

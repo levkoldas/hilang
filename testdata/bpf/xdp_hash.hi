@@ -1,0 +1,39 @@
+module example::xdp_hash where
+  /// An XDP flow hasher and filter. It copies the first 16 bytes of each
+  /// frame (the Ethernet destination and source, the ethertype and two
+  /// more bytes; a byte past the end of a short frame reads as 255) into a
+  /// scratch buffer on its stack, counts the frame in the bucket of the
+  /// buffer's 32-bit FNV-1a hash, and drops the frames in which one low
+  /// nibble occurs in half the bytes or more, by a histogram on its stack
+  /// indexed by the bytes.
+  @[open] import std::bpf
+
+  @[bpf_map(array, 64)]
+  total fn buckets : ArrayMap Int = declaredArray
+
+  /// buf with bytes i..15 of the frame copied in.
+  total fn copyBytes (c : XdpMd) (1 buf : Array Int) (i : Nat) : Array Int ! {Bpf, alloc}
+    decreases 16 - i
+    = if 16 ≤ i then buf else copyBytes c (array_set buf i (xdpU8 c i & 255)) (i + 1)
+
+  /// FNV-1a over words i..15 of buf, from h.
+  total fn fnv (buf : Array Int) (i : Nat) (h : Int) : Int
+    decreases 16 - i
+    = if 16 ≤ i then h else fnv buf (i + 1) (((h ^ array_get buf i) * 16777619) & 4294967295)
+
+  /// hist with the low nibbles of words i..15 of buf counted.
+  total fn nibbles (buf : Array Int) (1 hist : Array Int) (i : Nat) : Array Int ! {alloc}
+    decreases 16 - i
+    = if 16 ≤ i then hist
+      else let k = array_get buf i & 15 in nibbles buf (array_set hist k (array_get hist k + 1)) (i + 1)
+
+  /// The largest of m and hist's words k..15.
+  total fn most (hist : Array Int) (k : Nat) (m : Int) : Int
+    decreases 16 - k
+    = if 16 ≤ k then m else most hist (k + 1) (if array_get hist k > m then array_get hist k else m)
+
+  total fn main (c : XdpMd) : Int ! {Bpf, alloc}
+    = let buf = copyBytes c (array_new 16 0) 0 in
+      let bucket = fnv buf 0 2166136261 & 63 in
+      let counted = if bucket < 0 then 0 else increment buckets bucket 1 in
+      if most (nibbles buf (array_new 16 0) 0) 0 0 ≥ 8 then xdpDrop else xdpPass

@@ -13,7 +13,7 @@
 //   - cps-convert certifies the effect lowering (core.LowerEffects): HILANG
 //     lowers handlers by generalized evidence passing with defunctionalized
 //     continuations only for clauses that do not resume in tail position
-//     (choices.md C8), a selective CPS that never allocates a continuation
+//     (choices.md C17), a selective CPS that never allocates a continuation
 //     for a tail-resumptive operation. Full CPS would heap-allocate a
 //     continuation per call and is not used.
 //   - closure-convert and defunctionalize certify core.Defunctionalize,

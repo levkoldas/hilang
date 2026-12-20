@@ -1,0 +1,13 @@
+// expect-error: E.CHECK kernel-code=core-type line=9 message="termination of f not proved: t does not shrink structurally at every call"
+module kernel::termination_shadowed_param where
+  data T where
+    Leaf : T
+    Node : T -> T
+
+  // The let rebinds t to a larger tree: c is the parameter itself, not a
+  // subterm of it, so f loops.
+  total fn f (t : T) : Nat
+    = let t = Node t in
+      match t with
+      | Leaf => 0
+      | Node c => f c

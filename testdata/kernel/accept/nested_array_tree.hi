@@ -1,0 +1,29 @@
+module kernel::nested_array_tree where
+  // A tree whose children are an array of trees: an array's element is
+  // a strictly positive position.
+  data Tree where
+    Leaf : Int -> Tree
+    Node : Array Tree -> Tree
+
+  // The size by structural recursion through the array: the element
+  // array_get xs i, with i proved in bounds, is smaller than the node
+  // holding xs, and the walk along xs breaks the tie with its remaining
+  // length array_len xs - i.
+  mutual
+    total fn size (t : Tree) : Nat
+      = match t with
+        | Leaf n => 1
+        | Node xs => 1 + sizeFrom xs 0
+    total fn sizeFrom (xs : Array Tree) (i : Nat) : Nat
+      = if i < array_len xs then size (array_get xs i) + sizeFrom xs (i + 1) else 0
+  end
+
+  // The same descent with the measure given: the array, then the
+  // remaining length.
+  total fn leavesFrom (xs : Array Tree) (i : Nat) : Nat
+    decreases (xs, array_len xs - i)
+    = if i < array_len xs then
+        (match array_get xs i with
+         | Leaf n => 1
+         | Node ys => leavesFrom ys 0) + leavesFrom xs (i + 1)
+      else 0

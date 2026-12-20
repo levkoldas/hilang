@@ -1,5 +1,5 @@
 module example::hi0 where
-  // IMPLEMENTABLE-SPEC.md §10.1: the HI0 acceptance program. Every call
+  // docs/spec/specification.md §10.1: the HI0 acceptance program. Every call
   // ends in fact 0, which throws; the exception escapes main, so the
   // program reports "zero" and fails.
   total fn fact (n : Nat) : {v : Nat | v ≥ 1} ! {exn<String>} =

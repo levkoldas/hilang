@@ -1,0 +1,5 @@
+// expect-error: E.CHECK kernel-code=core-type line=4 message="termination of stuck not proved"
+module reject::halving_stuck where
+  /// At n = 1, (n + 1) / 2 is 1 again: the recursion never ends.
+  total fn stuck (n : Nat) : Nat
+    = if n = 0 then 0 else stuck ((n + 1) / 2)

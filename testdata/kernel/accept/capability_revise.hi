@@ -1,0 +1,10 @@
+module kernel::capability_revise where
+  // A unique device capability is attenuated to write-only and handed to
+  // the operation that needs exactly that authority; a second, read-only
+  // capability is revoked once it is no longer needed.
+  effect Uart { put : 1 cap<Dev, W> -> Int -> Int }
+
+  fn send (1 dev : cap<Dev, R|W, iso>) (1 probe : cap<Dev, R, iso>) (c : Int) : Int ! {Uart}
+    = let done = revoke(probe) in
+      let w = revise(dev, cap<Dev, W, iso>) in
+      perform put(w, c)

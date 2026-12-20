@@ -119,6 +119,9 @@ func ValidateModule(m *Module) (validationReport, error) {
 			}
 		}
 		acyclic := lirAcyclic(c)
+		if err := hiddenTailCall(fn); err != nil {
+			return out, err
+		}
 		if err := checkAssigned(fn, rf, c, acyclic); err != nil {
 			return out, err
 		}

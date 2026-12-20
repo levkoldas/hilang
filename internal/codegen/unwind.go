@@ -18,6 +18,8 @@ const (
 	cfaAdvanceLoc2  = 0x03
 	cfaAdvanceLoc4  = 0x04
 	cfaUndefined    = 0x07
+	cfaSameValue    = 0x08
+	cfaRegister     = 0x09
 	cfaRemember     = 0x0a
 	cfaRestoreState = 0x0b
 	cfaDefCFA       = 0x0c
@@ -156,6 +158,10 @@ func addEhFrame(t *target, o *link.Object, text int, obj *backend.Object) error 
 				fde = append(fde, cfaRemember)
 			case backend.CFIRestoreState:
 				fde = append(fde, cfaRestoreState)
+			case backend.CFIRegister:
+				fde = appendULEB(appendULEB(append(fde, cfaRegister), uint64(r.Reg)), uint64(r.Value))
+			case backend.CFISameValue:
+				fde = appendULEB(append(fde, cfaSameValue), uint64(r.Reg))
 			default:
 				return fmt.Errorf("codegen: %s: unknown frame instruction %d", d.Name, r.Op)
 			}

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-structured line=9 message="main: work spin recurses without reading its token tok: it cannot observe the"
 module example::structured_nocancel where
   @[open] import std::task
 

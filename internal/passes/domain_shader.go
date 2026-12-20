@@ -41,8 +41,12 @@ var shaderDomain = domainTable{
 			if err != nil {
 				return nil, err
 			}
+			ext, err := shader.Validate(module)
+			if err != nil {
+				return nil, domains.Diagnostic(shader.DiagCode, k.Span, "%s: the SPIR-V module is invalid: %v", k.Decl, err)
+			}
 			n, err := k.Fuzz(module, 256, 35)
-			return map[string]any{"cases": uint64(n)}, err
+			return map[string]any{"cases": uint64(n), "external": ext.Record()}, err
 		})},
 		"shader-fusion-metamorphic": {class: Transform, run: fuseKernels},
 	},
@@ -206,7 +210,7 @@ func emitSPIRV(v *domains.View) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := shader.Validate(module); err != nil {
+	if _, err := shader.Validate(module); err != nil {
 		return nil, err
 	}
 	if _, err := ks[0].Fuzz(module, 256, 35); err != nil {

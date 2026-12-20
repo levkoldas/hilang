@@ -104,8 +104,8 @@ func TestContractSpecializeIncludesArithChecks(t *testing.T) {
 	if rep.Specialized == 0 {
 		t.Fatalf("expected contract-specialize to specialize safeDiv on ArithChecksEliminated, got %+v", rep)
 	}
-	if declNamed(out, "safeDiv%spec") == nil {
-		t.Fatalf("missing %s clone", "safeDiv%spec")
+	if declNamed(out, "safeDiv$spec") == nil {
+		t.Fatalf("missing %s clone", "safeDiv$spec")
 	}
 }
 

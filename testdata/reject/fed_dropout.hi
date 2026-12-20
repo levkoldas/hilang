@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=13 message="threshold 4 is not a majority of 10 clients"
 module example::fed_dropout where
   @[open] import std::federated
 

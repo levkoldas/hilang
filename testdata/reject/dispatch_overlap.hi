@@ -1,3 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=9 message="instance sizeB overlaps instance sizeA: both provide Size<Int>"
 module reject::dispatch_overlap where
   class Size (a : Type) where
     size : a -> Int

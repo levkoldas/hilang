@@ -1,0 +1,10 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=10 message="core: subeffecting failed: {Log.log} is not included in ∅"
+module kernel::effect_handler_escape where
+  // reader handles Ask only: log escapes the handler and the empty row.
+  effect Ask { ask : Int -> Int }
+  effect Log { log : Int -> Int }
+
+  handler reader : Ask where
+    op ask x => resume k (x + 1)
+
+  total fn main (n : Int) : Int ! {} = handle reader with perform ask(n) + perform log(n)

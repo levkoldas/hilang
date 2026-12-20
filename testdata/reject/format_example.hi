@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-format line=8 message="sample: packet rejects the example [127 1]"
 /// An example whose magic byte is wrong: the format does not accept it,
 /// so parser-inverse-verify rejects the example.
 module example::format_example where

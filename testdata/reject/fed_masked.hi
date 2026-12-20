@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=13 message="filter TrimmedMean needs the individual updates, which secure aggregation masks"
 module example::fed_masked where
   @[open] import std::federated
 

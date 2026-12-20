@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-feature line=22 message="product: variant {Os Net Ram} has netlog calling store, which it does not contain"
 module example::feature_variant where
   data Feat where
     Os : Feat

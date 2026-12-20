@@ -1,0 +1,5 @@
+// expect-error: E.CHECK kernel-code=core-type line=5 message="mmio_write8: cap<MMIO(0x10000000, 8), R, ref> lacks the right W"
+module example::mmio_without_write where
+  // A read-only capability authorizes no device write.
+  fn main (u : cap<MMIO(0x10000000, 8), R>) : Int ! {mmio}
+    = let w = mmio_write8 u 0x10000000 65 in 0

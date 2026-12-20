@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="far: a Hellinger radius is at most 1 (1000‰), given 1500"
 module example::robust_metric where
   @[open] import std::list
   @[open] import std::nn

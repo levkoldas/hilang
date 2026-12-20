@@ -22,6 +22,13 @@ func TestAgentLoopPasses(t *testing.T) {
 	if got := arts.get("rule-evolve").get("add_monotone").text; got != "a + c ≤ b + c" {
 		t.Fatalf("admitted rule %q", got)
 	}
+	// The Verina task counts as verified on the kernel's certificates of
+	// its ensures obligation, not on examples or synthesis.
+	suite := arts.get("verina-suite")
+	task := suite.get("problems").get("clampLow")
+	if n, _ := suite.get("tasks").uintValue(); n != 1 || !task.get("verified").b || len(task.get("obligations").items) == 0 {
+		t.Fatalf("verina-suite %+v", suite)
+	}
 }
 
 func TestAgentLoopRejections(t *testing.T) {

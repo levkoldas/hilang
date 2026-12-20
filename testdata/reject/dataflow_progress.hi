@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-dataflow line=9 message="execute: out notified of epoch 0 while a message at join/0 can still reach it"
 module reject::dataflow_progress where
   @[open] import std::dataflow
 

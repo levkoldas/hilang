@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=7 message="sensors: lossless channel adc→filt drops its oldest token on overflow"
 module example::rt_lossless where
   @[open] import std::rt
 

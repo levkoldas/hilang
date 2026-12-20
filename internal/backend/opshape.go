@@ -31,6 +31,8 @@ const (
 	targetAtomic
 	targetVector
 	targetData
+	targetSig   // a signature's text (sigText)
+	targetFence // "" or fenceIO
 )
 
 // opShape is the operand shape of one opcode, taken from the opcode
@@ -71,8 +73,8 @@ var opShapes = [...]opShape{
 	OpAtomic:      {dst: opdReg | opdOpt, args: argsAtLeast, target: targetAtomic},
 	OpSpawn:       {args: 1, target: targetFunc},
 	OpJoin:        {dst: opdReg | opdOpt, args: 1},
-	OpFence:       {args: argsNone},
-	OpVector:      {dst: opdReg | opdOpt, a: opdVal | opdOpt, b: opdVal | opdOpt, c: opdVal | opdOpt, d: opdVal, args: argsNone, target: targetVector},
+	OpFence:       {args: argsNone, target: targetFence},
+	OpVector:      {dst: opdReg | opdOpt, a: opdVal | opdOpt, b: opdVal | opdOpt, c: opdVal | opdOpt, d: opdVal, args: argsAny, target: targetVector},
 	OpFAdd:        shapeBinary, OpFSub: shapeBinary, OpFMul: shapeBinary, OpFDiv: shapeBinary, OpFSqrt: shapeUnary,
 	OpFEq: shapeBinary, OpFNe: shapeBinary, OpFLt: shapeBinary, OpFLe: shapeBinary,
 	OpIntToFloat: shapeUnary, OpFloatToInt: shapeUnary,
@@ -81,8 +83,17 @@ var opShapes = [...]opShape{
 	OpRegionExit:  {a: opdReg, args: argsNone, mirOnly: true},
 	OpFreeTop:     {a: opdReg, args: argsNone, mirOnly: true},
 	OpAddChecked:  shapeBinary, OpSubChecked: shapeBinary, OpMulChecked: shapeBinary,
-	OpDataAddr: {dst: opdReg, args: argsNone, target: targetData},
-	OpPrefetch: {a: opdVal, b: opdVal, args: argsNone},
+	OpDataAddr:     {dst: opdReg, args: argsNone, target: targetData},
+	OpPrefetch:     {a: opdVal, b: opdVal, args: argsNone},
+	OpMMIORead:     {dst: opdReg, a: opdVal, b: opdImm, args: argsNone},
+	OpMMIOWrite:    {a: opdVal, b: opdImm, c: opdVal, args: argsNone},
+	OpFuncAddr:     {dst: opdReg, args: argsNone, target: targetFunc},
+	OpCallIndirect: {dst: opdReg | opdOpt, a: opdReg, args: argsAny, target: targetSig},
+	OpFrameLoad:    {dst: opdReg, a: opdVal, b: opdImm, c: opdImm, args: argsNone},
+	OpFrameStore:   {a: opdVal, b: opdImm, c: opdVal, d: opdImm, args: argsNone},
+	OpFrameAddr:    {dst: opdReg, b: opdImm, args: argsNone},
+	OpBlockLoad:    {dst: opdReg, a: opdVal, b: opdReg, c: opdImm, args: argsNone},
+	OpBlockStore:   {a: opdVal, b: opdReg, c: opdVal, d: opdImm, args: argsNone},
 }
 
 // atomicArity is the argument count of each OpAtomic operation: the block,
@@ -179,9 +190,28 @@ func checkInst(inst *Inst, lir bool) error {
 			return fmt.Errorf("%s: missing constant symbol", inst.Op)
 		}
 	case targetVector:
-		if _, _, err := decodeProgram(inst.Target); err != nil {
+		_, steps, _, err := decodeStridedProgram(inst.Target)
+		if err != nil {
 			return fmt.Errorf("vector: %v", err)
 		}
+		if k := vectorArgCount(steps); k != n {
+			return fmt.Errorf("vector %q reads %d invariants, has %d", inst.Target, k, n)
+		}
+	case targetSig:
+		sig, err := parseSig(inst.Target)
+		if err != nil {
+			return fmt.Errorf("%s: %v", inst.Op, err)
+		}
+		if len(sig.Params) != n {
+			return fmt.Errorf("%s: %d arguments for signature %s", inst.Op, n, inst.Target)
+		}
+	case targetFence:
+		if inst.Target != "" && inst.Target != fenceIO {
+			return fmt.Errorf("fence: unknown kind %q", inst.Target)
+		}
+	}
+	if (inst.Op == OpMMIORead || inst.Op == OpMMIOWrite) && !validMMIOWidth(inst.B.Imm) {
+		return fmt.Errorf("%s: width %d", inst.Op, inst.B.Imm)
 	}
 	return nil
 }

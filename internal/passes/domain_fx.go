@@ -57,13 +57,14 @@ func fxReport(fn func(fx.Program) (map[string]any, error)) domainRun {
 	}
 }
 
-// fxLower lowers the handlers from the module's entry.
+// fxLower lowers the handlers from the module's roots: its entry, or a
+// library's exported functions (backend.EffectRoot).
 func fxLower(p fx.Program) (fx.Lowering, error) {
-	entry := backend.EntryOf(*p.Data)
-	if entry == nil {
+	root, ok := backend.EffectRoot(*p.Data)
+	if !ok {
 		return fx.Lowering{}, fmt.Errorf("fx: %s has no entry to resolve its handlers from", p.Module)
 	}
-	return p.Lower(entry.Name)
+	return p.Lower(root)
 }
 
 func fxContTypes(p fx.Program) (any, error) {
@@ -76,7 +77,7 @@ func fxContTypes(p fx.Program) (any, error) {
 
 // fxLinearity records the resumptions of every one-shot clause. The
 // kernel admits no handler that resumes a one-shot continuation twice on
-// a path (choices.md C8), so the replay cannot fail on an admitted module.
+// a path (choices.md C17), so the replay cannot fail on an admitted module.
 func fxLinearity(p fx.Program) (map[string]any, error) {
 	n, err := p.CheckLinearity()
 	return map[string]any{"resumes": n}, err

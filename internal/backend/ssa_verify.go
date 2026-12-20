@@ -208,11 +208,17 @@ func verifyCalls(m *Module, fn *Function, byName map[string]int) error {
 		b := &fn.Blocks[bi]
 		for ii := range b.Insts {
 			inst := &b.Insts[ii]
-			if inst.Op != OpCall && inst.Op != OpSpawn {
+			if inst.Op != OpCall && inst.Op != OpSpawn && inst.Op != OpFuncAddr {
 				continue
 			}
 			i, ok := byName[inst.Target]
 			sig, external := m.External[inst.Target]
+			if inst.Op == OpFuncAddr {
+				if !ok && !external {
+					return fmt.Errorf("backend: calls: %s/%s: address of unknown function %q", fn.Name, b.Label, inst.Target)
+				}
+				continue
+			}
 			n := len(sig.Params)
 			switch {
 			case ok:

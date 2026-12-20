@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-p4 line=14 message="dataplane: the packet map[dst:5 eth:* proto:*] ends \"drop\", the policy requires \"fwd 1\""
 module example::p4_stateful where
   @[open] import std::p4
 

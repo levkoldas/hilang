@@ -76,6 +76,10 @@ type passRun struct {
 	// Reports are the manifest fields of the domain report passes, by
 	// pass name.
 	Reports map[string]any
+	// RefusedChanges counts the optimization changes the backend refused
+	// in the native compilations the domain passes ran
+	// (pass.Context.RefusedChanges).
+	RefusedChanges int
 }
 
 // passRegistry is shared by concurrent compilations: passes keep their
@@ -96,6 +100,7 @@ func runPasses(ctx *pass.Context, m ir.Module, c config, loc *locator) (passRun,
 	if out.Plan, err = passes.Plan(c.opt); err != nil {
 		return out, err
 	}
+	refused := ctx.RefusedChanges()
 	out.Entries = make([]manifest.Entry, 0, len(out.Plan))
 	var diagnosticText diagnosticBatch
 	for _, step := range out.Plan {
@@ -137,6 +142,7 @@ func runPasses(ctx *pass.Context, m ir.Module, c config, loc *locator) (passRun,
 		m = res.Module
 	}
 	out.Module = m
+	out.RefusedChanges = ctx.RefusedChanges() - refused
 	return out, nil
 }
 

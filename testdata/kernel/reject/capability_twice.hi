@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="linear variable loc used more than once"
+module kernel::capability_twice where
+  // A capability consumed twice.
+  effect Atom { act : 1 cap<L> -> Int }
+  total fn run (1 loc : cap<L>) : Int ! {Atom, atom<L>} = perform act(loc) + perform act(loc)

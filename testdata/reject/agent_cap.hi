@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=14 message="session research calls pay without capability money"
 module example::agent_cap where
   @[open] import std::agent
 

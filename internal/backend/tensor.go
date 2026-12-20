@@ -23,7 +23,8 @@ import (
 // tensorOps are the whole-matrix operations with their arities.
 var tensorOps = map[string]int{"matrix_add": 2, "matrix_sub": 2, "matrix_mul": 2, "matrix_transpose": 1, "matrix_scale": 2}
 
-// Tensor rule names, the claims of tensor-rule unions (cert.tensorRules).
+// Tensor rule names, which label unions (the rewrites counted); the claim
+// of a rewritten tree is its tensor-equal payload (tgraph.claim).
 const (
 	trTT         = "T(Ta)=a"
 	trTSum       = "T(a±b)=Ta±Tb"
@@ -166,6 +167,7 @@ type tgraph struct {
 	known  []uint64 // per dimension root: its value when concrete
 	isKnow []bool
 	rules  []string // one per applied rule union
+	before string   // the tree as written (encode), before saturation
 	point  bool     // extract costs one element (extract)
 }
 
@@ -715,6 +717,7 @@ func (b *builder) tensorTree(t *core.Term, byName map[string]*core.Decl, lower t
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
+	g.before = g.encode(root, nil)
 	if g.saturate() {
 		b.tensorSaturated++
 	} else {
@@ -823,7 +826,7 @@ func (b *builder) lowerTensor(t *core.Term, byName map[string]*core.Decl, lower 
 	l.prepare(root)
 	result := l.materializeRoot(g.find(root))
 	b.tensorRewrites += len(g.rules)
-	b.tensorRules = append(b.tensorRules, g.rules...)
+	b.tensorClaims = g.claim(root, l.choice, b.tensorClaims)
 	b.tensorFusions += max(0, ops-l.matDone)
 	rd, cd := g.dim(g.rows[g.find(root)]), g.dim(g.cols[g.find(root)])
 	if g.isKnow[rd] && g.isKnow[cd] {
@@ -855,12 +858,45 @@ func (b *builder) lowerTensorPoint(t *core.Term, byName map[string]*core.Decl, l
 	b.matrixBounds(idx[0], idx[1], d[0], d[1])
 	v := l.elem(root, idx[0], idx[1])
 	b.tensorRewrites += len(g.rules)
-	b.tensorRules = append(b.tensorRules, g.rules...)
+	b.tensorClaims = g.claim(root, l.choice, b.tensorClaims)
 	b.tensorFusions += ops
 	return v, nil
 }
 
 func (l *tensorLowering) node(c int32) tnode { return l.g.nodes[l.choice[l.g.find(c)]] }
+
+// encode renders the tree at c in the tensor-equal notation of
+// cert/tensor.go: through the extraction choice, or, with choice nil, as
+// the nodes were added (before saturation, a node's id is its class).
+func (g *tgraph) encode(c int32, choice map[int32]int32) string {
+	n := g.nodes[c]
+	if choice != nil {
+		n = g.nodes[choice[g.find(c)]]
+	}
+	switch n.op {
+	case tLeaf:
+		return "L" + strconv.Itoa(n.leaf)
+	case tScalar:
+		return "S" + strconv.Itoa(n.leaf)
+	case tT:
+		return "T(" + g.encode(n.kids[0], choice) + ")"
+	case tScale:
+		return "k(" + g.encode(n.kids[0], choice) + "," + g.encode(n.kids[1], choice) + ")"
+	}
+	op := map[tOp]string{tAdd: "+", tSub: "-", tMul: "*"}[n.op]
+	return op + "(" + g.encode(n.kids[0], choice) + "," + g.encode(n.kids[1], choice) + ")"
+}
+
+// claim appends the tensor-equal payload of a tree whose extraction
+// differs from what was written: both expressions, which the certificate
+// checker proves equal by normalization.
+func (g *tgraph) claim(root int32, choice map[int32]int32, claims []string) []string {
+	after := g.encode(root, choice)
+	if after == g.before {
+		return claims
+	}
+	return append(claims, g.before+"\n"+after)
+}
 
 // prepare computes the runtime shape of every class of the extracted tree,
 // operands first, emitting the shape traps and materializing products.
@@ -912,7 +948,7 @@ func (l *tensorLowering) prepare(c int32) [2]Value {
 // contiguously.
 func (l *tensorLowering) matmul(a, bm int32, r, k, c Value) Value {
 	b := l.b
-	if slices.ContainsFunc(targetLaneOps(b.target), func(op laneOp) bool { return op.name == "mul" }) && vectorTarget(b.target) {
+	if slices.ContainsFunc(targetLaneOps(b.target), func(op laneOp) bool { return op.name == "mul" }) && vectorTarget(b.target, b.data.cpu) {
 		return l.matmulDot(a, bm, r, k, c)
 	}
 	out, _ := b.allocMatrix(r, c, true)

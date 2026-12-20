@@ -119,7 +119,7 @@ func TestMatchArmsComparedByBindingPosition(t *testing.T) {
 	if !alphaEqual(arm(true, "x"), arm(true, "y")) {
 		t.Fatal("renamed arm variables are not α-equal")
 	}
-	k := (&kenv{}).bind("p", &Term{Kind: KCon, Name: "Prod", Args: []*Term{con("Int"), con("Int")}}, 2)
+	k := (&kenv{}).bind("p", pairType(con("Int"), con("Int")), 2)
 	if defEqIn(k, arm(true, "x"), arm(false, "y")) {
 		t.Fatal("arms binding different components are definitionally equal")
 	}

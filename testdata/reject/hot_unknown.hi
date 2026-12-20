@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-layout line=3 message="Body has no field speed"
 module reject::hot_unknown where
   @[hot_fields(speed)]
   structure Body where

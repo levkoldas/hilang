@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-table line=15 message="balances: the sums of amount over up to 2 rows lie in [0, 18000000000000000000], beyond"
 /// Amounts near the top of Int: summing two of them could leave Int, so
 /// table-op-typecheck rejects the aggregate (evaluating it could trap).
 module example::table_overflow where

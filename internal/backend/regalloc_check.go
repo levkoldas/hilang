@@ -249,8 +249,9 @@ func aligned(b, a *Inst) bool {
 // instUses pairs the operands b and a read; operand fields an operation
 // does not read (forEachUse) must be unchanged.
 func instUses(b, a *Inst, use func(bv, av Value) error) error {
-	callLike := b.Op == OpCall || b.Op == OpSys || b.Op == OpAtomic || b.Op == OpSpawn || b.Op == OpJoin
-	read := [4]bool{!callLike, !callLike, !callLike, !callLike && (b.Op == OpSelect || b.Op == OpVector)}
+	callLike := isCall(b.Op) || b.Op == OpSys || b.Op == OpAtomic || b.Op == OpSpawn || b.Op == OpJoin
+	// An indirect call reads its code address (A) and its arguments.
+	read := [4]bool{!callLike || b.Op == OpCallIndirect, !callLike, !callLike, !callLike && (b.Op == OpSelect || b.Op == OpVector)}
 	bf, af := [4]Value{b.A, b.B, b.C, b.D}, [4]Value{a.A, a.B, a.C, a.D}
 	for k := range bf {
 		if !read[k] {
@@ -264,7 +265,7 @@ func instUses(b, a *Inst, use func(bv, av Value) error) error {
 		}
 	}
 	for i := range b.Args {
-		if !callLike {
+		if !callLike && b.Op != OpVector {
 			if b.Args[i] != a.Args[i] {
 				return fmt.Errorf("backend: regalloc check: %s argument %v became %v", b.Op, b.Args[i], a.Args[i])
 			}
@@ -459,8 +460,12 @@ func ClaimCheckers() map[string]cert.ClaimChecker {
 		relDecoded:       checkDecodedPayload,
 		relRanges:        checkRangesPayload,
 		relBlockOrder:    checkBlockOrderPayload,
+		relCallSummary:   checkCallSummaryPayload,
+		relConstResult:   checkConstResultPayload,
 		relReference:     checkBuildPayload,
 		relOverflow:      checkOverflowPayload,
+		relBPFStack:      checkBPFStackPayload,
 		relWasmValidated: checkWasmValidatedPayload,
+		relWitness:       checkWitnessPayload,
 	}
 }

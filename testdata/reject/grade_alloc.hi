@@ -1,0 +1,6 @@
+// expect-error: E.CHECK kernel-code=core-type line=6 message="allocation ≤ 0 of mk not proved"
+module reject::grade_alloc where
+  /// Claims to allocate nothing, yet builds a 1000-element array.
+  total fn mk (n : Nat) : Int
+    allocation ≤ 0
+    = let a = array_new 1000 n in array_len a

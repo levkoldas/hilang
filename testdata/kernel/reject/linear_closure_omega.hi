@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="linear variable x is duplicated: argument 1 of twice is an unrestricted (ω) parameter"
+module kernel::linear_closure_omega where
+  // A closure capturing a linear value, passed where the callee may call
+  // it any number of times.
+  total fn twice (f : Int -> Int) (y : Int) : Int = f (f y)
+  total fn use (1 x : Int) : Int = twice (fn (u : Int) => x + u) 0

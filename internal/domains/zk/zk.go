@@ -5,9 +5,11 @@
 // Nova-style folding of relaxed R1CS instances (Kothapalli, Setty &
 // Tzialla, CRYPTO 2022): N steps of a step circuit are folded into one
 // relaxed instance whose satisfaction implies all steps were satisfied.
-// Commitments are omitted — the folding is checked on the witnesses
-// themselves — so the artifacts are the constraint systems, witnesses and
-// folded instances a prover backend would commit to.
+// Witness, error and cross-term vectors are committed by Merkle roots and
+// every folding challenge is derived from the commitments (Fiat–Shamir);
+// the decider checks the folded instance against its commitments. The
+// field is the Mersenne prime 2⁶¹ − 1 because circuit values are HILANG
+// Ints, 64-bit words the function's own evaluation computes on.
 //
 // The circuits are HILANG functions (Functions): a `@[zk]` function is a
 // total, effect-free function over Int whose parameters are the private
@@ -18,6 +20,7 @@
 package zk
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -99,8 +102,10 @@ type Circuit struct {
 	Steps   int
 	// Init is the IVC state the first step starts from.
 	Init []int64
-	// eval runs the function the circuit was compiled from.
-	eval Evaluator
+	// eval runs the function the circuit was compiled from; field
+	// evaluates its data-flow graph in F_p.
+	eval  Evaluator
+	field func([]uint64) uint64
 }
 
 // expr is an arithmetic expression over the circuit's variables.
@@ -395,6 +400,50 @@ func (r *R1CS) checkPublicWitness(name string, z []uint64) error {
 	return nil
 }
 
+// CheckDetermined proves the constraint system leaves no variable free:
+// taking the constraints in order from the inputs (the constant 1 and the
+// private variables), A and B of each read defined variables only and C
+// defines at most one new variable, with a non-zero coefficient, from
+// defined ones; every variable is defined at the end. A satisfying witness
+// is then a function of the inputs — the system is not under-constrained,
+// the commonest soundness bug of arithmetic circuits — and the witness
+// generator computes the only one.
+func (r *R1CS) CheckDetermined(name string, inputs []string) error {
+	defined := make([]bool, len(r.Names))
+	defined[0] = true
+	for _, in := range inputs {
+		defined[r.Index[in]] = true
+	}
+	for j, c := range r.Cons {
+		for _, l := range [...]LC{c.A, c.B} {
+			for i, k := range l {
+				if k != 0 && !defined[i] {
+					return fmt.Errorf("zk: %s: constraint %d reads %s before a constraint defines it", name, j, r.Names[i])
+				}
+			}
+		}
+		fresh := -1
+		for i, k := range c.C {
+			if k == 0 || defined[i] {
+				continue
+			}
+			if fresh >= 0 {
+				return fmt.Errorf("zk: %s: constraint %d leaves %s or %s free", name, j, r.Names[fresh], r.Names[i])
+			}
+			fresh = i
+		}
+		if fresh >= 0 {
+			defined[fresh] = true
+		}
+	}
+	for i, d := range defined {
+		if !d {
+			return fmt.Errorf("zk: %s: no constraint determines %s", name, r.Names[i])
+		}
+	}
+	return nil
+}
+
 // Relaxed is a relaxed R1CS instance-witness pair.
 type Relaxed struct {
 	Z []uint64
@@ -407,20 +456,77 @@ type Relaxed struct {
 // u = u₁ + ρu₂, E = E₁ + ρT + ρ²E₂. The folded instance is satisfied iff
 // both were (with overwhelming probability over ρ).
 func (r *R1CS) Fold(a, b Relaxed, rho uint64) Relaxed {
-	m := len(r.Cons)
-	out := Relaxed{Z: make([]uint64, len(a.Z)), E: make([]uint64, m)}
+	return r.fold(a, b, r.CrossTerm(a, b), rho)
+}
+
+// CrossTerm is T = Az₁∘Bz₂ + Az₂∘Bz₁ − u₁Cz₂ − u₂Cz₁, the vector the
+// prover commits to before the challenge.
+func (r *R1CS) CrossTerm(a, b Relaxed) []uint64 {
+	t := make([]uint64, len(r.Cons))
+	for i, c := range r.Cons {
+		a1, b1, c1 := c.A.eval(a.Z), c.B.eval(a.Z), c.C.eval(a.Z)
+		a2, b2, c2 := c.A.eval(b.Z), c.B.eval(b.Z), c.C.eval(b.Z)
+		t[i] = sub(sub(add(mul(a1, b2), mul(a2, b1)), mul(a.U, c2)), mul(b.U, c1))
+	}
+	return t
+}
+
+func (r *R1CS) fold(a, b Relaxed, t []uint64, rho uint64) Relaxed {
+	out := Relaxed{Z: make([]uint64, len(a.Z)), E: make([]uint64, len(r.Cons))}
 	for i := range a.Z {
 		out.Z[i] = add(a.Z[i], mul(rho, b.Z[i]))
 	}
 	out.U = add(a.U, mul(rho, b.U))
 	rho2 := mul(rho, rho)
-	for i, c := range r.Cons {
-		a1, b1, c1 := c.A.eval(a.Z), c.B.eval(a.Z), c.C.eval(a.Z)
-		a2, b2, c2 := c.A.eval(b.Z), c.B.eval(b.Z), c.C.eval(b.Z)
-		t := sub(sub(add(mul(a1, b2), mul(a2, b1)), mul(a.U, c2)), mul(b.U, c1))
-		out.E[i] = add(add(a.E[i], mul(rho, t)), mul(rho2, b.E[i]))
+	for i := range r.Cons {
+		out.E[i] = add(add(a.E[i], mul(rho, t[i])), mul(rho2, b.E[i]))
 	}
 	return out
+}
+
+// Commit is the Merkle root (SHA-256 over 8-byte little-endian leaves,
+// the last node of an odd level promoted) of a vector of field elements:
+// a binding commitment the folding transcript hashes, so the challenges
+// fix the committed witnesses before they are folded.
+func Commit(v []uint64) hash.Hash {
+	level := make([]hash.Hash, len(v))
+	var leaf [9]byte
+	for i, x := range v {
+		leaf[0] = 0
+		binary.LittleEndian.PutUint64(leaf[1:], x)
+		level[i] = hash.Bytes(leaf[:])
+	}
+	if len(level) == 0 {
+		return hash.Bytes(nil)
+	}
+	var node [1 + 2*len(hash.Hash{})]byte
+	node[0] = 1
+	for len(level) > 1 {
+		next := level[:0:0]
+		for i := 0; i < len(level); i += 2 {
+			if i+1 == len(level) {
+				next = append(next, level[i])
+				continue
+			}
+			copy(node[1:], level[i][:])
+			copy(node[1+len(level[i]):], level[i+1][:])
+			next = append(next, hash.Bytes(node[:]))
+		}
+		level = next
+	}
+	return level[0]
+}
+
+// challenge derives the folding challenge from the transcript of
+// commitments (Fiat–Shamir).
+func challenge(parts ...[]byte) uint64 {
+	var buf []byte
+	for _, p := range parts {
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(p)))
+		buf = append(buf, p...)
+	}
+	h := hash.Bytes(buf)
+	return binary.LittleEndian.Uint64(h[:8]) % P
 }
 
 // IVCResult is a folded chain of step proofs.
@@ -430,11 +536,9 @@ type IVCResult struct {
 	// Folded is the running relaxed instance every step was folded
 	// into; its satisfaction implies every step's.
 	Folded Relaxed
-}
-
-// ErrorDigest addresses the folded error vector.
-func (v IVCResult) ErrorDigest() string {
-	return hash.Bytes([]byte(fmt.Sprint(v.Folded.E))).String()
+	// Witness and Error commit to the folded instance's z and E; the
+	// decider opens them on the folded instance it checks.
+	Witness, Error hash.Hash
 }
 
 // IVC runs the step circuit Steps times from Init, feeding StepOut into
@@ -472,9 +576,13 @@ func (c *Circuit) IVC() (IVCResult, error) {
 		if running == nil {
 			running = &inst
 		} else {
-			h := hash.Bytes([]byte(fmt.Sprint(running.Z, running.U, running.E, z)))
-			rho := (uint64(h[0]) | uint64(h[1])<<8 | uint64(h[2])<<16 | uint64(h[3])<<24 | uint64(h[4])<<32 | uint64(h[5])<<40 | uint64(h[6])<<48) % P
-			f := r.Fold(*running, inst, rho)
+			// Nova's transcript: the running instance's commitments and
+			// u, the new instance's witness commitment, then the cross
+			// term's; the challenge binds all of them.
+			t := r.CrossTerm(*running, inst)
+			wz, we, nz, ct := Commit(running.Z), Commit(running.E), Commit(z), Commit(t)
+			rho := challenge(wz[:], we[:], binary.LittleEndian.AppendUint64(nil, running.U), nz[:], ct[:])
+			f := r.fold(*running, inst, t, rho)
 			running = &f
 		}
 		if err := r.Satisfied(running.Z, running.U, running.E); err != nil {
@@ -489,7 +597,7 @@ func (c *Circuit) IVC() (IVCResult, error) {
 			return IVCResult{}, err
 		}
 	}
-	return IVCResult{R1CS: r, Final: state, Folded: *running}, nil
+	return IVCResult{R1CS: r, Final: state, Folded: *running, Witness: Commit(running.Z), Error: Commit(running.E)}, nil
 }
 
 // checkRecurrence iterates the step function on Init with its checked

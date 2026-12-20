@@ -84,7 +84,7 @@ func native(t *testing.T, md core.ModuleData, args ...string) (string, int) {
 		t.Skip("x86-64 Linux host required")
 	}
 	obj, _, cpu := compile(t, md, "x86-64")
-	exe, err := codegen.Executable(codegen.Unit{Triple: "x86_64-unknown-linux-gnu", Object: obj, CPU: cpu})
+	exe, err := codegen.Executable(codegen.Unit{Triple: "x86_64-unknown-linux-gnu", Object: obj, CPU: cpu}, nil)
 	if err != nil {
 		t.Fatalf("link: %v", err)
 	}

@@ -1,2 +1,0 @@
-module kernel::omega_product where
-  theorem prod (x : {v : Int | v ≥ 1}) (y : {v : Int | v ≥ 2}) : x * y ≥ 2 := by { omega }

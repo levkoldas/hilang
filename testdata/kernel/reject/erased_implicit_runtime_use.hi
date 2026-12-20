@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="erased variable n used at runtime"
+module kernel::erased_implicit_runtime_use where
+  // An implicit binder written with multiplicity 0 is erased: it cannot be
+  // the result.
+  total fn keep {0 n : Nat} (x : Int) : Nat = n

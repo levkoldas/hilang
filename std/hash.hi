@@ -1,0 +1,88 @@
+/// Hashing: the class `Hash` (an equality with a hash consistent with
+/// it) and wyhash (final version 4: Wang Yi's hash, the 128-bit product
+/// of two words folded to one, one `mul` and one `umulhi` per eight
+/// bytes) for words and byte strings. Hashes are deterministic: the
+/// same value hashes alike in every run.
+module std::hash where
+  @[open] import std::eq
+
+  /// Types with a hash consistent with their equality. Every instance
+  /// proves the law.
+  class Hash (a : Type) extends Eq a where
+    hashOf : a -> Int
+    /// Equal values hash alike.
+    @[law] theorem hash_eq (x : a) (y : a) (h : {p : Prop | eq x y = true}) : hashOf x = hashOf y
+
+  /// wyhash's secret words.
+  total fn secret0 : Int = 3257665815644502181
+  total fn secret1 : Int = -8378864009470890807
+  total fn secret2 : Int = 5418857496715711651
+  total fn secret3 : Int = 5573817676018592327
+
+  /// The 128-bit product of x and y folded to 64 bits: its halves xored.
+  total fn mix (x : Int) (y : Int) : Int = (x *% y) ^ umulhi x y
+
+  /// The hash of one word.
+  total fn hashWord (x : Int) : Int
+    = let a = x ^ secret0 in
+      let b = secret1 ^ mix secret0 secret1 in
+      mix ((a *% b) ^ secret0) (umulhi a b ^ secret1)
+
+  /// The k bytes of s from i, little-endian (k ≤ 8).
+  total fn readLE (s : String) (i : Int) (k : Nat) : Int
+    decreases k
+    = if k = 0 then 0 else readLE s (i + 1) (k - 1) << 8 +% string_byte s i
+
+  /// The last two words of a string longer than 16 bytes, mixed with the
+  /// running seed in 16-byte steps from byte p (i bytes left).
+  total fn tail16 (s : String) (p : Int) (i : Nat) (seed : Int) : Int
+    decreases i
+    = if i ≤ 16 then finish s (readLE s (p + i - 16) 8) (readLE s (p + i - 8) 8) seed
+      else tail16 s (p + 16) (i - 16) (mix (readLE s p 8 ^ secret1) (readLE s (p + 8) 8 ^ seed))
+
+  /// 48 bytes at a time in three lanes while more than 48 are left.
+  total fn lanes (s : String) (p : Int) (i : Nat) (seed : Int) (see1 : Int) (see2 : Int) : Int
+    decreases i
+    = if i ≤ 48 then tail16 s p i (seed ^ see1 ^ see2)
+      else lanes s (p + 48) (i - 48)
+        (mix (readLE s p 8 ^ secret1) (readLE s (p + 8) 8 ^ seed))
+        (mix (readLE s (p + 16) 8 ^ secret2) (readLE s (p + 24) 8 ^ see1))
+        (mix (readLE s (p + 32) 8 ^ secret3) (readLE s (p + 40) 8 ^ see2))
+
+  /// The final mix of the words a and b and the seed.
+  total fn finish (s : String) (a : Int) (b : Int) (seed : Int) : Int
+    = let x = a ^ secret1 in
+      let y = b ^ seed in
+      mix ((x *% y) ^ secret0 ^ string_len s) (umulhi x y ^ secret1)
+
+  /// wyhash of the bytes of s (seed 0).
+  total fn hashBytes (s : String) : Int
+    = let n = string_len s in
+      let seed = mix secret0 secret1 in
+      if n ≤ 16 then
+        (if n ≥ 4 then
+          (let q = (n >> 3) << 2 in
+           finish s ((readLE s 0 4 << 32) ^ readLE s q 4) ((readLE s (n - 4) 4 << 32) ^ readLE s (n - 4 - q) 4) seed)
+         else if n > 0 then finish s ((string_byte s 0 << 16) ^ (string_byte s (n >> 1) << 8) ^ string_byte s (n - 1)) 0 seed
+         else finish s 0 0 seed)
+      else lanes s 0 n seed seed seed
+
+  instance hashInt : Hash Int where
+    hashOf x = hashWord x
+    theorem hash_eq := by { congr }
+
+  instance hashNat : Hash Nat where
+    hashOf x = hashWord x
+    theorem hash_eq := by { congr }
+
+  instance hashBool : Hash Bool where
+    hashOf b = hashWord (if b then 1 else 0)
+    theorem hash_eq := by { congr }
+
+  instance hashChar : Hash Char where
+    hashOf c = hashWord (char_code c)
+    theorem hash_eq := by { congr }
+
+  instance hashString : Hash String where
+    hashOf s = hashBytes s
+    theorem hash_eq := by { congr }

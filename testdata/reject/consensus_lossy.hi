@@ -1,0 +1,50 @@
+// expect-error: E.PASS kernel-code=domain-dist line=50 message="register: replicas 0 and 1 decide 1 and 2"
+module example::consensus_lossy where
+  @[open] import std::consensus
+
+  // The replicated state machine (§50.2): each of three replicas votes
+  // for value 1 or 2 (v0 v1 v2, 0 = no vote) and decides (d0 d1 d2, 0 =
+  // undecided). A replica may vote or change its vote while no value has a
+  // quorum of two votes; a decision needs a quorum, which is then stable.
+  data Votes where
+    V : Int -> Int -> Int -> Int -> Int -> Int -> Votes
+
+  total fn one (vote : Int) (x : Int) : Int = if vote = x then 1 else 0
+
+  total fn count (s : Votes) (x : Int) : Int
+    = match s with
+      | V a b c d e f => one a x + one b x + one c x
+
+  // The value with a quorum of votes, 0 when none has one.
+  total fn chosen (s : Votes) : Int = if count s 1 ≥ 2 then 1 else if count s 2 ≥ 2 then 2 else 0
+
+  total fn vote (s : Votes) (r : Nat) (x : Int) : Votes
+    = if chosen s = 0 then (match s with
+      | V a b c d e f => if r = 0 then V x b c d e f else if r = 1 then V a x c d e f else V a b x d e f) else s
+
+  total fn decide (s : Votes) (r : Nat) : Votes
+    = if chosen s = 0 then s else (match s with
+      | V a b c d e f => if r = 0 then V a b c (chosen s) e f else if r = 1 then V a b c d (chosen s) f else V a b c d e (chosen s))
+
+  // Actions 0–5: replica a/2 votes for value 1 or 2; 6–8: replica a−6 decides.
+  total fn step (s : Votes) (a : Nat) : Votes
+    = if a = 0 then vote s 0 1 else if a = 1 then vote s 0 2 else if a = 2 then vote s 1 1 else if a = 3 then vote s 1 2 else if a = 4 then vote s 2 1 else if a = 5 then vote s 2 2 else if a = 6 then decide s 0 else if a = 7 then decide s 1 else decide s 2
+
+  total fn actor (a : Nat) : Nat = if a < 2 then 0 else if a < 4 then 1 else if a < 6 then 2 else if a = 6 then 0 else if a = 7 then 1 else 2
+
+  total fn decision (s : Votes) (r : Nat) : Int
+    = match s with
+      | V a b c d e f => if r = 0 then d else if r = 1 then e else f
+
+  // A network that loses any vote, even one counted in a quorum, and no
+  // retransmission: after a decision the lost vote is cast again for the
+  // other value and a second quorum forms.
+  total fn forget (s : Votes) (r : Nat) : Votes
+    = match s with
+      | V a b c d e f => if r = 0 then V 0 b c d e f else if r = 1 then V a 0 c d e f else V a b 0 d e f
+
+  effect Distributed { cluster : Consensus Crash Agreement -> Int; machine : Votes -> (Votes -> Nat -> Votes) -> Nat -> (Nat -> Nat) -> (Votes -> Nat -> Int) -> Int; network : (Votes -> Nat -> Votes) -> Nat -> Int }
+
+  total fn three : Consensus Crash Agreement = Cluster 3 1
+
+  total fn register : Int = let a = perform cluster(three) in let p = perform machine(V 0 0 0 0 0 0, step, 9, actor, decision) in perform network(forget, 3)

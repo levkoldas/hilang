@@ -23,14 +23,14 @@ import (
 
 // ReleaseSummary summarizes a built and verified release bundle.
 type ReleaseSummary struct {
-	Version      string              `json:"version"`
-	Target       string              `json:"target"`
-	BuiltAt      string              `json:"built_at"`
-	ToolCount    int                 `json:"tool_count"`
-	StdFileCount int                 `json:"std_file_count"`
-	Reproducible bool                `json:"reproducible"`
-	ReproChecks  []ToolReproCheck    `json:"repro_checks"`
-	Subjects     []ReleaseSubject    `json:"subjects"`
+	Version      string           `json:"version"`
+	Target       string           `json:"target"`
+	BuiltAt      string           `json:"built_at"`
+	ToolCount    int              `json:"tool_count"`
+	StdFileCount int              `json:"std_file_count"`
+	Reproducible bool             `json:"reproducible"`
+	ReproChecks  []ToolReproCheck `json:"repro_checks"`
+	Subjects     []ReleaseSubject `json:"subjects"`
 }
 
 // ToolReproCheck records a byte-identical rebuild check across GOMAXPROCS.
@@ -88,15 +88,15 @@ type slsaSubject struct {
 }
 
 type slsaPredicate struct {
-	BuildDefinition slsaBuildDef    `json:"buildDefinition"`
-	RunDetails      slsaRunDetails  `json:"runDetails"`
+	BuildDefinition slsaBuildDef   `json:"buildDefinition"`
+	RunDetails      slsaRunDetails `json:"runDetails"`
 }
 
 type slsaBuildDef struct {
-	BuildType            string            `json:"buildType"`
-	ExternalParameters   map[string]any    `json:"externalParameters"`
-	InternalParameters   map[string]any    `json:"internalParameters"`
-	ResolvedDependencies []slsaResource    `json:"resolvedDependencies"`
+	BuildType            string         `json:"buildType"`
+	ExternalParameters   map[string]any `json:"externalParameters"`
+	InternalParameters   map[string]any `json:"internalParameters"`
+	ResolvedDependencies []slsaResource `json:"resolvedDependencies"`
 }
 
 type slsaResource struct {
@@ -277,9 +277,15 @@ func BuildReleaseBundle(repoRoot, outDir string) (ReleaseSummary, error) {
     let u = print_string "hilang-freestanding-ok\n" in
     0
 `)
-	freeELF, _, err := compiler.Compile(freeSrc, compiler.Options{
+	// The three images share the program's front end.
+	free := compiler.Options{
 		Target: "x86_64-unknown-none-elf", TargetCPU: "x86-64", Emit: "elf", Solver: "both", Strict: true, SourcePath: "uart.hi",
-	})
+	}
+	freeProgram, _, err := compiler.Frontend(freeSrc, free)
+	if err != nil {
+		return ReleaseSummary{}, fmt.Errorf("release freestanding program: %w", err)
+	}
+	freeELF, _, err := freeProgram.Backend(free)
 	if err != nil {
 		return ReleaseSummary{}, fmt.Errorf("release freestanding elf: %w", err)
 	}
@@ -289,15 +295,13 @@ func BuildReleaseBundle(repoRoot, outDir string) (ReleaseSummary, error) {
 	if out, err := RunFreestandingX86(freeELF); err != nil || out.Exit != 0 || out.Stdout != "hilang-freestanding-ok\n" {
 		return ReleaseSummary{}, fmt.Errorf("release freestanding elf emulator check failed: %v (%+v)", err, out)
 	}
-	freeBin, _, err := compiler.Compile(freeSrc, compiler.Options{
-		Target: "x86_64-unknown-none-elf", TargetCPU: "x86-64", Emit: "elf", Image: "bin", Solver: "both", Strict: true, SourcePath: "uart.hi",
-	})
+	free.Image = "bin"
+	freeBin, _, err := freeProgram.Backend(free)
 	if err != nil {
 		return ReleaseSummary{}, fmt.Errorf("release freestanding bin: %w", err)
 	}
-	freeHex, _, err := compiler.Compile(freeSrc, compiler.Options{
-		Target: "x86_64-unknown-none-elf", TargetCPU: "x86-64", Emit: "elf", Image: "hex", Solver: "both", Strict: true, SourcePath: "uart.hi",
-	})
+	free.Image = "hex"
+	freeHex, _, err := freeProgram.Backend(free)
 	if err != nil {
 		return ReleaseSummary{}, fmt.Errorf("release freestanding hex: %w", err)
 	}

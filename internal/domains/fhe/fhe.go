@@ -87,17 +87,10 @@ func isBool(t *core.Term) bool { return t != nil && t.Kind == core.KCon && t.Nam
 
 func lower(v *domains.View, d *core.Decl) (*Circuit, error) {
 	c := &Circuit{Decl: d.Name, Eta: DefaultEta, Rho: DefaultRho}
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) != "fhe" {
-			continue
-		}
-		args := domains.AttributeArgs(a)
-		if len(args) == 0 {
-			break
-		}
-		eta, err1 := strconv.Atoi(args[0])
-		var rho int
-		var err2 error
+	if args, _ := d.Attr("fhe"); len(args) > 0 {
+		var eta, rho int
+		var err1, err2 error
+		eta, err1 = strconv.Atoi(args[0])
 		if len(args) == 2 {
 			rho, err2 = strconv.Atoi(args[1])
 		}

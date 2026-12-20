@@ -1,0 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="protocol Ring: deadlock"
+module kernel::session_deadlock where
+  // Each role waits for the one before it: the ring deadlocks.
+  protocol Ring { a : c?Int.b!Int.end; b : a?Int.c!Int.end; c : b?Int.a!Int.end }

@@ -16,10 +16,10 @@
 package txn
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 
+	"hilang/internal/core"
 	"hilang/internal/domains"
 	"hilang/internal/ir"
 )
@@ -31,6 +31,7 @@ type Op struct {
 	Value int64
 	Pos   int
 	Span  ir.Span
+	Term  *core.Term // the perform term
 }
 
 // DiagCode is the diagnostic code of the transaction checks.
@@ -135,7 +136,7 @@ func Extract(p *domains.View) ([]History, error) {
 				if !ok || !ok2 {
 					return nil, domains.Diagnostic(DiagCode, ev.Span, "%s: %s takes a transaction, a key and a value", t.Decl, ev.Op)
 				}
-				op := Op{Kind: ev.Op, Tx: id, Key: key, Value: val, Pos: pos, Span: ev.Span}
+				op := Op{Kind: ev.Op, Tx: id, Key: key, Value: val, Pos: pos, Span: ev.Span, Term: ev.Term}
 				tx.Ops = append(tx.Ops, op)
 				h.Ops = append(h.Ops, op)
 			}
@@ -383,54 +384,15 @@ func (h History) noDirtyReads() error {
 	return nil
 }
 
-// MakeSerializable applies the static fix of Fekete et al. ("Making
-// snapshot isolation serializable", TODS 2005) ("weak-iso-transform"): in
-// every dangerous structure — a transaction with an incoming and an
-// outgoing read-write antidependency between concurrent transactions — the
-// read of the pivot's incoming edge is promoted to an identity write, which
-// turns the write skew into a write-write conflict that first-committer-
-// wins aborts. It returns the promoted (transaction, key) pairs.
-func (h History) MakeSerializable() [][2]string {
-	type edge struct {
-		from, to *Tx
-		key      string
-	}
-	var rw []edge
-	txs := h.committed()
-	for _, a := range txs {
-		for _, b := range txs {
-			if a == b || !concurrent(a, b) {
-				continue
-			}
-			wb := writes(b)
-			for _, op := range a.Ops {
-				if op.Kind == "read" && wb[op.Key] {
-					rw = append(rw, edge{a, b, op.Key})
-				}
-			}
-		}
-	}
-	promoted := map[[2]string]bool{}
-	for _, in := range rw {
-		for _, out := range rw {
-			if in.to == out.from {
-				promoted[[2]string{fmt.Sprint(out.from.ID), out.key}] = true
-			}
-		}
-	}
-	keys := make([][2]string, 0, len(promoted))
-	for k := range promoted {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i][0]+keys[i][1] < keys[j][0]+keys[j][1] })
-	return keys
-}
-
 // CheckSeparation proves isolation by separation ("separation-iso-verify"):
 // concurrent transactions are isolated when their footprints are disjoint
 // apart from shared read-only locations and commuting increments, which is
-// the frame condition of a concurrent separation-logic proof.
+// the frame condition of a concurrent separation-logic proof. Under the
+// multi-version levels (snapshot, read committed) every transaction reads
+// its own version of the store, so reads are framed out and only the
+// write footprints of concurrent transactions must be disjoint.
 func (h History) CheckSeparation() error {
+	mvcc := h.Level == "snapshot" || h.Level == "read_committed"
 	txs := h.committed()
 	for i, a := range txs {
 		for _, b := range txs[i+1:] {
@@ -442,91 +404,13 @@ func (h History) CheckSeparation() error {
 					if x.Key != y.Key || x.Kind == "read" && y.Kind == "read" || x.Kind == "incr" && y.Kind == "incr" {
 						continue
 					}
+					if mvcc && (x.Kind == "read" || y.Kind == "read") {
+						continue
+					}
 					return domains.Diagnostic(DiagCode, h.Span, "%s: transactions %d and %d share %s without separation", h.Decl, a.ID, b.ID, x.Key)
 				}
 			}
 		}
-	}
-	return nil
-}
-
-// CommitOrder searches the client-centric commit test (Crooks et al.,
-// "Seeing is Believing", PODC 2017) for serializability ("tla-iso-check",
-// "blackbox-serial-check"): some total order of the committed transactions
-// in which every read returns the value of the latest preceding write.
-// The search tries orders depth-first with pruning on the first wrong read
-// (exponential in the worst case, the problem being NP-complete; Papadimitriou
-// 1979), bounded to 10 transactions.
-func (h History) CommitOrder() ([]int64, error) {
-	txs := h.committed()
-	if len(txs) > 10 {
-		return nil, domains.Diagnostic(DiagCode, h.Span, "%s: commit-order search limited to 10 transactions", h.Decl)
-	}
-	used := make([]bool, len(txs))
-	state := map[string]int64{}
-	var order []int64
-	var search func() bool
-	search = func() bool {
-		if len(order) == len(txs) {
-			return true
-		}
-		for i, t := range txs {
-			if used[i] {
-				continue
-			}
-			saved := map[string]int64{}
-			ok := true
-			for _, op := range t.Ops {
-				if _, seen := saved[op.Key]; !seen {
-					saved[op.Key] = state[op.Key]
-				}
-				switch op.Kind {
-				case "read":
-					if state[op.Key] != op.Value {
-						ok = false
-					}
-				case "write":
-					state[op.Key] = op.Value
-				case "incr":
-					state[op.Key] += op.Value
-				}
-				if !ok {
-					break
-				}
-			}
-			if ok {
-				used[i] = true
-				order = append(order, t.ID)
-				if search() {
-					return true
-				}
-				order = order[:len(order)-1]
-				used[i] = false
-			}
-			for k, v := range saved {
-				state[k] = v
-			}
-		}
-		return false
-	}
-	if !search() {
-		return nil, domains.Diagnostic(DiagCode, h.Span, "%s: no serial order explains the observed reads", h.Decl)
-	}
-	return order, nil
-}
-
-// Hierarchy lists the levels a proof at the declared level implies
-// ("iso-hierarchy-reduce"): serializable ⊂ snapshot ⊂ read committed in
-// the sense of allowed histories, so a stronger proof is reused for every
-// weaker level.
-func (h History) Hierarchy() []string {
-	switch h.Level {
-	case "serializable":
-		return []string{"serializable", "snapshot", "read_committed"}
-	case "snapshot":
-		return []string{"snapshot", "read_committed"}
-	case "read_committed":
-		return []string{"read_committed"}
 	}
 	return nil
 }

@@ -149,3 +149,24 @@ func TestSubstitutionInstantiatesRefinementsOutsidePatternScope(t *testing.T) {
 		t.Fatalf("incorrect refinement substitution: left=%+v, right=%+v", free.Left, free.Right)
 	}
 }
+
+// A literal substituted into a refinement takes the value a definition
+// evaluates it to: true is 1, not the 0 an integer scan of its text gave
+// (which made b = 1 false at b := true).
+func TestSubstitutionGivesLiteralsTheirLogicalValue(t *testing.T) {
+	refine := &Term{Kind: KRefine, Formula: atomF(linAtom("b"), CompEq, linConstant(1))}
+	for _, tc := range []struct {
+		lit  *Term
+		want int64
+	}{
+		{&Term{Kind: KLit, Name: "bool", Text: "true"}, 1},
+		{&Term{Kind: KLit, Name: "bool", Text: "false"}, 0},
+		{&Term{Kind: KLit, Name: "char", Text: "'a'", Value: 'a'}, 'a'},
+		{&Term{Kind: KLit, Name: "float", Text: "1.5"}, 0x3FF8000000000000}, // its bits
+	} {
+		f := substTerm(refine, "b", tc.lit).Formula
+		if !sameValue(f.Left, linConstant(tc.want)) {
+			t.Fatalf("%s substituted as %s, want %d", tc.lit.Text, f.Left, tc.want)
+		}
+	}
+}

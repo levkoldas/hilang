@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-fair line=16 message="applicants: the prediction depends on the protected g through skill"
 module example::fair_proxy where
   @[open] import std::list
   @[open] import std::dist

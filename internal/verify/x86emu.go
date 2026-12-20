@@ -30,18 +30,28 @@ const (
 	// X86FreestandingBase is the default link base of x86_64-unknown-none-elf images.
 	X86FreestandingBase = uint64(0x100000)
 
+	// X86MMIOUARTBase is where the machine maps a 16550-style UART's
+	// eight byte registers into the physical address space: transmit
+	// holding at +0 (a byte written goes to the console, Stdout), line
+	// status at +5 (transmitter always empty: 0x60); every other
+	// register reads 0 and ignores writes.
+	X86MMIOUARTBase = uint64(0x10000000)
+	x86MMIOUARTSize = 8
+
 	x86MaxSteps = 50_000_000
 )
 
 // X86Machine is a pure-Go 64-bit x86-64 freestanding machine emulator with
 // hardware device models for:
 //   - 16550 COM1 UART (I/O ports 0x3f8 THR, 0x3fd LSR)
+//   - a memory-mapped 16550-style UART at X86MMIOUARTBase, every access
+//     to which MMIO records
 //   - QEMU isa-debug-exit (I/O port 0xf4)
 //   - 64-bit IDT (LIDT), interrupt enable flag (STI/CLI), and hardware
 //     interrupt injection / IRETQ return.
 type X86Machine struct {
-	Regs   [16]uint64     // RAX..R15 in Intel register encoding order
-	XMM    [16][2]uint64  // XMM0..XMM15 (lo, hi 64-bit lanes)
+	Regs   [16]uint64    // RAX..R15 in Intel register encoding order
+	XMM    [16][2]uint64 // XMM0..XMM15 (lo, hi 64-bit lanes)
 	RIP    uint64
 	RFLAGS uint64
 	CS     uint16
@@ -53,6 +63,7 @@ type X86Machine struct {
 	pages map[uint64][]byte
 
 	Stdout   bytes.Buffer
+	MMIO     []MMIOAccess // the device accesses in program order
 	Halted   bool
 	ExitCode int
 	Signal   string
@@ -67,6 +78,32 @@ func NewX86Machine() *X86Machine {
 		RFLAGS: 0x2, // reserved bit 1 always set
 		pages:  make(map[uint64][]byte),
 	}
+}
+
+// MMIOAccess is one access to a memory-mapped device register: its
+// address, width in bytes, the value read or written, and the direction.
+type MMIOAccess struct {
+	Addr  uint64
+	Width int
+	Value uint64
+	Write bool
+}
+
+// mmioUART reports whether the size bytes at addr touch the memory-mapped
+// UART, and whether they lie inside its registers: an access straddling
+// its range is a bus error (busError).
+func (m *X86Machine) mmioUART(addr uint64, size int) (dev, inside bool) {
+	end := addr + uint64(size)
+	if end <= X86MMIOUARTBase || addr >= X86MMIOUARTBase+x86MMIOUARTSize {
+		return false, false
+	}
+	return true, addr >= X86MMIOUARTBase && end <= X86MMIOUARTBase+x86MMIOUARTSize
+}
+
+// busError halts the machine as the bus faulting an access does: SIGBUS,
+// status 128 + 7.
+func (m *X86Machine) busError() {
+	m.Halted, m.ExitCode, m.Signal = true, 135, "SIGBUS"
 }
 
 func (m *X86Machine) page(addr uint64) []byte {
@@ -100,6 +137,18 @@ func (m *X86Machine) writeBytes(addr uint64, src []byte) {
 }
 
 func (m *X86Machine) readUint(addr uint64, size int) uint64 {
+	if dev, inside := m.mmioUART(addr, size); dev {
+		if !inside {
+			m.busError()
+			return 0
+		}
+		var v uint64
+		if addr == X86MMIOUARTBase+5 {
+			v = 0x60 // line status: transmit holding and shift registers empty
+		}
+		m.MMIO = append(m.MMIO, MMIOAccess{Addr: addr, Width: size, Value: v})
+		return v
+	}
 	var buf [8]byte
 	m.readBytes(addr, buf[:size])
 	switch size {
@@ -115,6 +164,18 @@ func (m *X86Machine) readUint(addr uint64, size int) uint64 {
 }
 
 func (m *X86Machine) writeUint(addr uint64, size int, val uint64) {
+	if dev, inside := m.mmioUART(addr, size); dev {
+		if !inside {
+			m.busError()
+			return
+		}
+		val = maskSize(val, size)
+		m.MMIO = append(m.MMIO, MMIOAccess{Addr: addr, Width: size, Value: val, Write: true})
+		if addr == X86MMIOUARTBase {
+			m.Stdout.WriteByte(byte(val))
+		}
+		return
+	}
 	var buf [8]byte
 	switch size {
 	case 1:

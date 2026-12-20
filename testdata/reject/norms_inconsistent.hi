@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-norms line=10 message="hospital: doctor is both permitted and forbidden to read-record"
 module example::norms_inconsistent where
   @[open] import std::norms
 

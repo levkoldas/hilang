@@ -47,7 +47,8 @@ func riscvBranchOffset(inst riscv64asm.Inst) (int, bool) {
 
 // decodeRiscv decodes [start, end) as 4-byte words (the encoder emits no
 // compressed instructions). An auipc ra followed by jalr ra is a call
-// whose target the pair names; a jal x0 is an unconditional jump.
+// whose target the pair names, an auipc t1 followed by jalr zero, lo(t1)
+// a tail jump to the pair's target; a jal x0 is an unconditional jump.
 func (d *machineDecoder) decodeRiscv(code []byte, start, end int) ([]machineInst, error) {
 	if (end-start)%4 != 0 {
 		return nil, fmt.Errorf("%d trailing bytes at %#x", (end-start)%4, end-(end-start)%4)
@@ -69,12 +70,19 @@ func (d *machineDecoder) decodeRiscv(code []byte, start, end int) ([]machineInst
 		}
 		out = append(out, mi)
 	}
-	// Pair auipc ra, hi with the jalr ra, lo(ra) after it: a call.
+	// Pair auipc ra, hi with the jalr ra, lo(ra) after it: a call; auipc
+	// t1, hi with jalr zero, lo(t1): a tail jump.
 	for i := 0; i+1 < len(out); i++ {
 		hi, lo := out[i].rv.Enc, out[i+1].rv.Enc
-		if hi&0x7f == riscvOpAUIPC && hi>>7&31 == riscvRA && lo&0x707f == riscvOpJALR && lo>>15&31 == riscvRA && lo>>7&31 == riscvRA {
-			rel := int(int32(hi&0xfffff000)) + int(int32(lo)>>20)
+		if hi&0x7f != riscvOpAUIPC || lo&0x707f != riscvOpJALR || lo>>15&31 != hi>>7&31 {
+			continue
+		}
+		rel := int(int32(hi&0xfffff000)) + int(int32(lo)>>20)
+		switch {
+		case hi>>7&31 == riscvRA && lo>>7&31 == riscvRA:
 			out[i].target, out[i].hasTo, out[i].call = out[i].at+rel, true, true
+		case (rvRd(hi) == riscvT1 || rvRd(hi) == riscvT0) && rvRd(lo) == riscvZero:
+			out[i].target, out[i].hasTo, out[i].jump = out[i].at+rel, true, true
 		}
 	}
 	d.insts = out

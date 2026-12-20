@@ -1,0 +1,9 @@
+// expect-error: E.CHECK kernel-code=core-type line=7 message="a proof of Two (in Prop) cannot be eliminated into Int"
+module kernel::prop_large_elim where
+  // Two constructors: a proof of Two cannot decide an Int.
+  data Two : Prop where
+    L : Two
+    R : Two
+  total fn pick (p : Two) : Int = match p with
+    | L => 0
+    | R => 1

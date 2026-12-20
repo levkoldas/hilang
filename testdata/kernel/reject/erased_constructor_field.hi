@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="erased variable n used at runtime"
+module kernel::erased_constructor_field where
+  // A multiplicity-0 binder cannot become a runtime constructor field.
+  data Box : Type where
+    MkBox : Int -> Box
+  total fn wrap (0 n : Int) : Box = MkBox n

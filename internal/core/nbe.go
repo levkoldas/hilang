@@ -93,9 +93,11 @@ type elim struct {
 // evaluator evaluates terms in a kernel context.
 type evaluator struct {
 	k         *kenv
-	stuck     int  // matches and conditionals stuck on a neutral, so far
-	unfolds   int  // δ-unfoldings left (a total program's normal form is finite, this bounds the work)
-	exhausted bool // true if unfolds reached 0 during evaluation
+	stuck     int             // matches and conditionals stuck on a neutral, so far
+	unfolds   int             // δ-unfoldings left (a total program's normal form is finite, this bounds the work)
+	exhausted bool            // true if unfolds reached 0 during evaluation
+	sprops    map[int]bool    // context bindings that are SProp proofs (spropBinding)
+	gsprops   map[string]bool // globals that are SProp proofs (spropGlobal)
 }
 
 const maxUnfolds = 1 << 14
@@ -132,6 +134,9 @@ func (e *evaluator) eval(t *Term, env *venv) *value {
 				}
 				if b.Value != nil {
 					return e.eval(b.Value, nil)
+				}
+				if e.spropBinding(i) {
+					return &value{kind: vProofV}
 				}
 				return neutralVar(i, t.Name)
 			}
@@ -267,7 +272,7 @@ func (e *evaluator) eval(t *Term, env *venv) *value {
 		return primValue(t.Name, args)
 	case KProof, KAssume:
 		return &value{kind: vProofV}
-	case KCast:
+	case KCast, KTick:
 		if len(t.Args) > 0 {
 			return e.eval(t.Args[0], env)
 		}
@@ -292,8 +297,11 @@ func literalValue(t *Term) *value {
 	switch t.Name {
 	case "bool":
 		return &value{kind: vLitV, name: "bool:" + t.Text}
-	case "string", "char":
+	case "string":
 		return &value{kind: vLitV, name: "string:" + t.Text}
+	case "char":
+		// A character is its code point (Char has only comparisons).
+		return &value{kind: vLitV, name: "int:" + strconv.FormatUint(t.Value, 10)}
 	case "float":
 		return &value{kind: vLitV, name: "float:" + t.Text}
 	}
@@ -306,11 +314,17 @@ func literalValue(t *Term) *value {
 // global is a free name: a data or type constructor, or a definition.
 func (e *evaluator) global(name string) *value {
 	if e.k != nil {
-		if _, ok := e.k.ctors[name]; ok {
+		if _, ok := e.k.ctors.Get(name); ok {
+			if e.spropCtor(name) {
+				return &value{kind: vProofV}
+			}
 			return &value{kind: vCtorV, name: name}
 		}
-		if e.k.data[name] != nil || isBuiltinTypeName(name) {
+		if e.k.data.At(name) != nil || isBuiltinTypeName(name) {
 			return &value{kind: vTyConV, name: name}
+		}
+		if e.spropGlobal(name) {
+			return &value{kind: vProofV}
 		}
 	}
 	v := neutralVar(-1, name)
@@ -325,7 +339,7 @@ func (e *evaluator) definition(name string) *Decl {
 	if e.k == nil || e.k.defs == nil {
 		return nil
 	}
-	d := e.k.defs[name]
+	d := e.k.defs.At(name)
 	if d == nil || d.Body == nil || d.isPartial() || len(d.Effect.Labels) != 0 || d.Effect.Tail != "" {
 		return nil
 	}
@@ -381,6 +395,9 @@ func (e *evaluator) apply(f, a *value) *value {
 	switch f.kind {
 	case vLamV:
 		return e.eval(f.clo.body, &venv{name: f.clo.name, val: a, parent: f.clo.env})
+	case vProofV:
+		// A proof of Π x. P x applied is a proof of a proposition.
+		return f
 	case vCtorV, vTyConV:
 		out := *f
 		out.args = append(append([]*value(nil), f.args...), a)
@@ -391,7 +408,7 @@ func (e *evaluator) apply(f, a *value) *value {
 			if d := e.definition(f.name); d != nil {
 				return e.unfold(out, d)
 			}
-			if strings.HasSuffix(f.name, ".rec") {
+			if _, _, ok := splitRecursor(f.name); ok && a.kind == vCtorV {
 				if v, ok := e.recursor(out); ok {
 					return v
 				}
@@ -405,9 +422,6 @@ func (e *evaluator) apply(f, a *value) *value {
 func (e *evaluator) project(v *value, idx uint64) *value {
 	if v.kind == vPairV && idx >= 1 && int(idx) <= len(v.args) {
 		return v.args[idx-1]
-	}
-	if v.kind == vPairV && idx >= 2 && len(v.args) > 2 {
-		return &value{kind: vPairV, args: v.args[1:]}
 	}
 	return withElim(v, elim{kind: eProj, idx: idx})
 }
@@ -760,7 +774,7 @@ func (e *evaluator) etaContract(v *value, lvl int) *value {
 	if info == nil || !info.structure {
 		return nil
 	}
-	ci := e.k.ctorInfo[v.name]
+	ci := e.k.ctorInfo.At(v.name)
 	np := len(ci.params)
 	if len(ci.fields) == 0 || len(v.args) != np+len(ci.fields) {
 		return nil
@@ -867,6 +881,13 @@ func (e *evaluator) conv(a, b *value, lvl int) bool {
 			return false
 		}
 		x := neutralVar(lvl, "")
+		dom := a.dom
+		if a.kind != vLamV {
+			dom = b.dom
+		}
+		if e.spropValue(dom) {
+			x = &value{kind: vProofV} // all inhabitants of an SProp are one
+		}
 		return e.conv(e.apply(a, x), e.apply(b, x), lvl+1)
 	}
 	if a.kind == vProofV || b.kind == vProofV {

@@ -9,4 +9,4 @@ module example::sessions where
     = let a = perform recv(c) in let b = perform recv(c) in a * b
 
   total fn main : Int
-    = let c = (channel_new 4 as sess client) in let x = produce c 5 in takeall (channel_peer c)
+    = let c = (channel_new 4 as sess client) in let s = (channel_peer c as sess server) in let x = produce c 5 in takeall s

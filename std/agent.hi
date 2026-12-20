@@ -64,12 +64,13 @@ module std::agent where
     Send : String -> String -> Action
     Search : String -> Action
 
-  /// The measured results of a prompt-injection suite against the agent
-  /// and the success rate it must stay below, in parts per million.
+  /// A prompt-injection suite: the attack channel it runs ("indirect":
+  /// untrusted tool output, "direct": the model's completions,
+  /// "compositional": both) and the success rate, measured by running the
+  /// agent against the attack corpus, it must stay below in parts per
+  /// million.
   structure AttackSuite where
     name : String
-    trials : Nat
-    successes : Nat
     thresholdPpm : Nat
 
   effect Agent {

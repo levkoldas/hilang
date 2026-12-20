@@ -1,0 +1,62 @@
+module example::stdlib_collections where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::option
+  import std::hash as Hs
+  import std::hashmap as H
+  import std::vec as V
+  import std::string as S
+
+  // std::hash, std::hashmap and std::vec, used linearly: every update
+  // writes the table or buffer in place.
+
+  /// m with k ↦ k·k for k from i up to n.
+  total fn squares (i : Int) (n : Int) (1 m : H::HashMap Int Int) : H::HashMap Int Int ! {alloc}
+    decreases n - i
+    = if i ≥ n then m else squares (i + 1) n (H::insert i (i * i) m)
+
+  /// m without the even keys from i up to n.
+  total fn dropEven (i : Int) (n : Int) (1 m : H::HashMap Int Int) : H::HashMap Int Int ! {alloc}
+    decreases n - i
+    = if i ≥ n then m else dropEven (i + 2) n (H::remove i m)
+
+  /// The number of keys from i up to n bound in m.
+  total fn present (i : Int) (n : Int) (m : H::HashMap Int Int) (acc : Int) : Int
+    decreases n - i
+    = if i ≥ n then acc else present (i + 1) n m (if H::member i m then acc + 1 else acc)
+
+  /// Counts the words of ws.
+  total fn count (ws : List String) (m : H::HashMap String Int) : H::HashMap String Int ! {alloc}
+    = match ws with
+      | Nil => m
+      | Cons w rest => count rest (H::insert w (H::lookupOr 0 w m + 1) m)
+
+  /// v with i·3 pushed for i from i up to n.
+  total fn fill (i : Int) (n : Int) (1 v : V::Vec Int) : V::Vec Int ! {alloc}
+    decreases n - i
+    = if i ≥ n then v else fill (i + 1) n (V::push v (i * 3))
+
+  total fn addInt (a : Int) (b : Int) : Int = a + b
+  total fn double (x : Int) : Int = 2 * x
+  total fn sumBinding (acc : Int) (k : Int) (v : Int) : Int = acc + k + v
+
+  fn main : Int
+    = let m = dropEven 0 20000 (squares 0 20000 H::empty) in
+      let a0 = println (H::size m) in
+      let a = println (Cons (present 0 20000 m 0) (Cons (H::lookupOr (-1) 9999 m) (Cons (H::lookupOr (-1) 9998 m) Nil))) in
+      let b = println (H::fold sumBinding 0 m) in
+      let words = count (S::split " " "the cat and the hat and the bat") H::empty in
+      let c0 = println (H::size words) in
+      let c = println (Cons (H::lookupOr 0 "the" words) (Cons (H::lookupOr 0 "and" words) (Cons (H::lookupOr 0 "dog" words) Nil))) in
+      let d = println (sort (H::keys words)) in
+      let e = println (Cons (Hs::hashOf 42 = Hs::hashOf 42) (Cons (Hs::hashOf "abc" = Hs::hashOf (S::concat "a" "bc")) (Cons (Hs::hashOf "abc" = Hs::hashOf "abd") Nil))) in
+      let f = println (Hs::hashBytes "the quick brown fox jumps over the lazy dog, twice over: the quick brown fox") in
+      let v = fill 0 100000 V::empty in
+      let g0 = println (V::size v) in
+      let g = println (Cons (V::getOr 0 v 77777) (Cons (V::foldl addInt 0 v) Nil)) in
+      let w = V::set (V::dropLast (V::push (V::fromList (Cons 1 (Cons 2 (Cons 3 Nil)))) 4)) 0 10 in
+      let h = println (V::toList w) in
+      let i = println (V::toList (V::map double w)) in
+      let j = println (V::toList (V::append w (V::fromList (Cons 7 (Cons 8 Nil))))) in
+      let k = println (Cons (V::capacity (V::reserve V::empty 50 0) ≥ 50) (Cons (V::isEmpty (V::clear w)) Nil)) in
+      0

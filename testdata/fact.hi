@@ -1,5 +1,3 @@
 module example::fact where
   total fn fact (n : Nat) : Nat
-    termination_by n
-    decreasing_by { omega }
     = n

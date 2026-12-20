@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-snn line=12 message="run: core 0 needs 17 axons, the crossbar has 16"
 module example::snn_crossbar where
   @[open] import std::snn
 

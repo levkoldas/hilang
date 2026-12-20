@@ -98,6 +98,12 @@ func symbolicCall(fn *Function, params []*bv.Expr, callees map[string]*Function,
 		if !ok {
 			return nil, false
 		}
+		switch c {
+		case CondTestZ:
+			return bv.Set("eq", bv.Bin("and", x, y), zero), true
+		case CondTestNZ:
+			return bv.Set("ne", bv.Bin("and", x, y), zero), true
+		}
 		return bv.Set(c.String(), x, y), true
 	}
 	type exit struct {

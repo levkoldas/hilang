@@ -1,6 +1,9 @@
 package zk
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func vr(name string) *expr          { return &expr{op: 'v', v: name} }
 func num(n int64) *expr             { return &expr{op: 'n', n: n} }
@@ -60,5 +63,37 @@ func TestCompileCheckedPreservesPublicPerturbation(t *testing.T) {
 	c.Assigns = []Assign{{"y", vr("x")}, {"x", bin('+', vr("x"), num(1))}}
 	if _, _, err := c.CompileChecked(); err == nil || err.Error() != "zk: constraint 0 unsatisfied" {
 		t.Fatalf("invalid witness with an unconstrained public: got %v", err)
+	}
+}
+
+// A system with an unconstrained intermediate is rejected by the
+// determinism check, whatever witness satisfies it.
+func TestCheckDeterminedFindsFreeVariables(t *testing.T) {
+	c := &Circuit{Name: "cube", Assigns: cube(), Public: []string{"y"}, Private: []string{"x"}}
+	r, err := c.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CheckDetermined("cube", []string{"x"}); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the constraint defining the first product x·x: the product is
+	// then free and y follows from nothing.
+	r.Cons = r.Cons[1:]
+	if err := r.CheckDetermined("cube", []string{"x"}); err == nil || !strings.Contains(err.Error(), "%t1") {
+		t.Fatalf("under-constrained system: %v", err)
+	}
+}
+
+// The folding transcript commits before each challenge: changing one
+// step's witness changes the commitments and the challenge.
+func TestCommitBindsVectors(t *testing.T) {
+	a := []uint64{1, 2, 3, 4, 5}
+	b := []uint64{1, 2, 3, 4, 6}
+	if Commit(a) == Commit(b) || Commit(a) != Commit([]uint64{1, 2, 3, 4, 5}) || Commit(a[:4]) == Commit(a) {
+		t.Fatal("Merkle commitment does not bind its vector")
+	}
+	if challenge([]byte("x")) == challenge([]byte("y")) {
+		t.Fatal("challenge ignores its transcript")
 	}
 }

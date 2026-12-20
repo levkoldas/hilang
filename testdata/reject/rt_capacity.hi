@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=7 message="sensors: adc→filt needs 6 slots, has 4"
 module example::rt_capacity where
   @[open] import std::rt
 

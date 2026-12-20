@@ -7,6 +7,7 @@ import (
 
 	"hilang/internal/hash"
 	"hilang/internal/ir"
+	"hilang/internal/solver"
 )
 
 func elaborateAndCheck(src string) (ir.Module, error) {
@@ -15,6 +16,34 @@ func elaborateAndCheck(src string) (ir.Module, error) {
 		return m, err
 	}
 	return m, Check(m)
+}
+
+func TestSMTFunctionAndValueNames(t *testing.T) {
+	for _, tc := range []struct {
+		goal string
+		hyps []string
+		want string
+	}{
+		{"Cons(f(g(x)),map(f,ys)) = Cons(f(g(x)),map(f,zs))", []string{"ys = zs"}, "unsat"},
+		{"f(f) = f(f,f)", nil, "sat"},
+		{"f = f()", nil, "sat"},
+		{"goal = h0", []string{"goal = λ", "h0 = λ"}, "unsat"},
+		{"and = hi.and", nil, "sat"},
+	} {
+		script, err := SMTLIB(tc.goal, tc.hyps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"z3", "cvc5"} {
+			if solver.Available(name) == "" {
+				continue
+			}
+			a, err := solver.Decide(name, script, true)
+			if err != nil || a.Status != tc.want {
+				t.Fatalf("%s on %s: got %+v, %v; want %s\n%s", name, tc.goal, a, err, tc.want, script)
+			}
+		}
+	}
 }
 
 func TestVerifiedRefinements(t *testing.T) {
@@ -59,9 +88,9 @@ func TestTrueTheoremsProved(t *testing.T) {
 	for _, src := range []string{
 		"module t::a where\n  theorem two (x : Int) : 2 * x ≠ 1 := by { omega }\n",
 		"module t::a where\n  theorem odd (x : Int) (y : Int) : 2 * x - 2 * y ≠ 1 := by { omega }\n",
-		"module t::a where\n  theorem prod (x : {v : Int | v ≥ 1}) (y : {v : Int | v ≥ 2}) : x * y ≥ 2 := by { omega }\n",
-		"module t::a where\n  theorem sq (x : Int) : x * x ≥ 0 := by { smt }\n",
-		"module t::a where\n  law cancel (x : Int) (y : Int) : (x + y) - y = x := by { simp }\n",
+		"module t::a where\n  theorem prod (x : {v : Int | v ≥ 1}) (y : {v : Int | v ≥ 2}) : x * y ≥ 2 := by { cegis }\n",
+		"module t::a where\n  theorem sq (x : Int) : x * x ≥ 0 := by { cegis }\n",
+		"module t::a where\n  @[law] theorem cancel (x : Int) (y : Int) : (x + y) - y = x := by { simp }\n",
 		"module t::a where\n  theorem r (x : Int) : x + 0 = x := refl\n",
 		"module t::a where\n  theorem h (x : {v : Int | v ≥ 3}) : x ≥ 3 := by { assumption }\n",
 		"module t::a where\n  total fn sum (n : Nat) : Nat = if n = 0 then 0 else n + sum (n - 1)\n  theorem sum_ge (n : Nat) : sum(n) ≥ n := by { induction n; simp; omega }\n",
@@ -133,7 +162,7 @@ func TestKernelRejectsForgedPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	thm.Result = &Term{Kind: KRefine, Name: "_", Args: []*Term{con("Prop")}, Formula: false0}
-	cheat, err := proveFormula("n = 0", []string{"false"})
+	cheat, err := proveFormula("n = 0", []string{"false"}, proveOpts{mode: decideFull})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +173,7 @@ func TestKernelRejectsForgedPayloads(t *testing.T) {
 		"refl":                  {Kind: PRefl, Goal: "n = 0"},
 		"assumption":            {Kind: PAssumption, Goal: "n = 0", Formula: "n = 0"},
 		"simp":                  {Kind: PSimp, Goal: "n = 0"},
-		"tactic":                {Kind: PTactic, Tactic: "omega", Goal: "n = 0"},
+		"decrease":              {Kind: PDecrease, Args: []*Proof{{Kind: PRefl, Goal: "n = 0"}}},
 		"sym":                   {Kind: PSym, Args: []*Proof{{Kind: PAssumption, Formula: "0 = n"}}},
 		"trans":                 {Kind: PTrans, Args: []*Proof{{Kind: PRefl, Goal: "n = n"}, {Kind: PRefl, Goal: "n = 0"}}},
 		"smt under false":       {Kind: PSMT, Cert: newCertificate("n = 0", []string{"false"}, cheat, md.Source)},
@@ -162,7 +191,7 @@ func TestKernelRejectsForgedPayloads(t *testing.T) {
 	md3, _ := Decode(m)
 	for i := range md3.Obligations {
 		o := &md3.Obligations[i]
-		p, err := proveFormula(o.Goal, []string{"false"})
+		p, err := proveFormula(o.Goal, []string{"false"}, proveOpts{mode: decideFull})
 		if err != nil {
 			t.Fatal(err)
 		}

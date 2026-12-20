@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=18 message="session research: the call of pay is controlled by untrusted tool output (prompt"
 module example::agent_injection where
   @[open] import std::agent
 

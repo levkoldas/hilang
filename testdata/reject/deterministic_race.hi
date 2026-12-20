@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ledger line=8 message="race: this task and the one spawned by λ ω k. (put s k) race on Shared word 0"
 module example::deterministic_race where
   total fn put (s : Shared) (v : Int) : Int = let u = atomic_set s 0 v in v
 

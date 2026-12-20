@@ -1,0 +1,4 @@
+module kernel::session_multiparty where
+  // Three roles: every action names its peer, and the roles' local types
+  // are multiparty compatible (a passes to b, b to c, c answers a).
+  protocol Relay { a : b!Int.c?Int.end; b : a?Int.c!Int.end; c : b?Int.a!Int.end }

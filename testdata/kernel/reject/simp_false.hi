@@ -1,2 +1,3 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=3 message="core: simp could not prove 1 = 2 (it reduces to false)"
 module kernel::simp_false where
   theorem bogus : 1 = 2 := by { simp }

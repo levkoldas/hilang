@@ -146,7 +146,7 @@ func cfiInstrument(v *domains.View) (domainOutcome, bool, error) {
 	if err != nil || !ok {
 		return domainOutcome{}, ok, err
 	}
-	funcs, err := x86Code(*v.Data, "x86-64,+ibt", 1)
+	funcs, err := x86Code(v, *v.Data, "x86-64,+ibt", 1)
 	if err != nil {
 		return domainOutcome{}, true, fmt.Errorf("cfi: %w", err)
 	}

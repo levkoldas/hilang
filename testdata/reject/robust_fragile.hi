@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="fragile: zonotope bounds do not prove class 0 on the L∞ ball of radius 600"
 module example::robust_fragile where
   @[open] import std::list
   @[open] import std::nn

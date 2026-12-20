@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"sync"
 
+	"hilang/internal/codegen"
 	"hilang/internal/compiler"
 )
 
@@ -19,16 +20,22 @@ type WorkerRequest struct {
 	SourcePath string `json:"sourcePath"`
 	// Modules are the importable sources by path relative to the module
 	// root (a/b.hi is module a::b).
-	Modules          map[string][]byte `json:"modules"`
-	Target           string            `json:"target"`
-	TargetCPU        string            `json:"targetCpu"`
-	Emit             string            `json:"emit"`
-	Opt              int               `json:"opt"`
-	Solver           string            `json:"solver"`
-	CompileContracts bool              `json:"compileContracts"`
+	Modules map[string][]byte `json:"modules"`
+	// Packages are the module sources of the packages the source may
+	// import: package name → path under the package root (geom/a.hi is
+	// module geom::a) → bytes.
+	Packages  map[string]map[string][]byte `json:"packages,omitempty"`
+	Target    string                       `json:"target"`
+	TargetCPU string                       `json:"targetCpu"`
+	Emit      string                       `json:"emit"`
+	Opt       int                          `json:"opt"`
+	Solver    string                       `json:"solver"`
 	// Provenance is the build provenance statement (JSON) to embed in
 	// the artifact's manifest.
 	Provenance []byte `json:"provenance,omitempty"`
+	// Link are the C objects and archives the executable links
+	// (compiler.Options.Link), by workspace path and contents.
+	Link []codegen.Foreign `json:"link,omitempty"`
 }
 
 // WorkerResponse is the worker's answer to one request.

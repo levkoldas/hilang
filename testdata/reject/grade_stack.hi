@@ -1,0 +1,6 @@
+// expect-error: E.CHECK kernel-code=core-type line=6 message="stack ≤ 2 of depth not proved"
+module reject::grade_stack where
+  /// Recursion n levels deep cannot fit in two frames.
+  total fn depth (n : Nat) : Nat
+    stack ≤ 2
+    = if n = 0 then 0 else 1 + depth (n - 1)

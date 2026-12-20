@@ -1,0 +1,14 @@
+module example::halving where
+  /// ⌈log₂ n⌉ by halving: as many frames as the result, plus one.
+  total fn clog (n : Nat) : Nat
+    stack ≤ 1 + ⌈log2(n)⌉
+    = if n ≤ 1 then 0 else 1 + clog ((n + 1) / 2)
+
+  /// b^e by squaring: the exponent halves at each call.
+  total fn pow (b : Int) (e : Nat) : Int
+    termination_by e
+    decreasing_by omega
+    = if e = 0 then 1
+      else (let h = pow b (e / 2) in if e % 2 = 0 then h * h else b * h * h)
+
+  total fn main : Int = clog 1000 + pow 3 2

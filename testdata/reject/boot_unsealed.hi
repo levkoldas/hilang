@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-boot line=22 message="has no provider in the sealed image"
 module example::boot_unsealed where
   data Driver where
     VirtioBlk : Driver

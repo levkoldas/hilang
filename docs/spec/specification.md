@@ -81,7 +81,7 @@ The 47-source adopted-results table in `docs/spec/implementation.md` §2.1 and t
 Source files are UTF-8, normalized to NFC before lexing.
 
 ```
-IDENT       ::= (Letter | '_') (Letter | Digit | '_' | '\'' | '!' | '?')*   -- not '_' alone
+IDENT       ::= (Letter | '_') (Letter | Digit | Subscript | '_' | '\'' | '!' | '?')*   -- not '_' alone; Subscript: ₀…₉ (log₂)
 QIDENT      ::= IDENT ('::' IDENT)*
 INT         ::= Digit+ | '0x' HexDigit+ | '0b' [01]+
 FLOAT       ::= Digit+ '.' Digit+ ([eE] [+-]? Digit+)?
@@ -97,16 +97,19 @@ Symbol      ::= '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '|' | '||'
               | '∅' | '_' | '▹' | '⌈' | '⌉' | '.' | ',' | ';' | '@' | '<<' | '>>' | '&' | '^'
 ```
 
-Directive ::= '#' IDENT (IDENT | INT | STRING | '|')*
-Supported directives: `#lang`, `#target`, `#solver`, `#fuel`, `#emit`, `#opt`.
+Compilation settings are `hic`'s flags and the `proof_budget`/`solver` contracts; source files carry no directives, and `#` is not a token.
 
-Reserved words (non-exhaustive, full list in `choices.md`):
-`module import where effect handler data type fn let let0 let1 in if then else match with
-theorem lemma law measure proof by total partial requires ensures decreases termination_by
-decreasing_by region borrow consume revoke atomic revise protocol session cap feature target
-attribute macro comptime quote unquote synthesize hls transaction agent_action crypto_protocol
-temporal bitemporal qos approx reliability fairness shift lineage storage stream analog
-mixed dqc qec for all some prop sprop pure linear erased unrestricted true false perform resume drop inl inr tick synchronous handle`
+Reserved words (`syntax.Keywords`, `internal/syntax/lexer.go`) are the grammar's keywords
+and the effect labels of §2.11 that are spelled as words:
+`module import where as hash effect handler data type fn let let0 let1 in if then else match
+with op multishot oneshot theorem lemma measure by total partial pure linear erased
+unrestricted requires ensures decreases termination_by decreasing_by allocation stack flow
+constant_time proof_budget solver no_race no_syscall no_alloc region borrow consume revoke
+atomic revise protocol cap sess lens macro comptime quote unquote instance perform resume
+handle drop tick synchronous assume refl inl inr true false min max Type Prop SProp Stream
+Array io div exn alloc state net atom`
+`structure`, `class`, `mutual` and `throw` are contextual: keywords only where a declaration
+or an expression begins, identifiers elsewhere.
 
 Comments:
 - `// ...` to end of line
@@ -119,15 +122,19 @@ Layout:
 - Explicit braces `{ ... }` are always accepted and override layout inside them.
 - A `where` block opens a layout region. The module header's `where` may be followed by
   declarations at the header's own column (`module m where` then `fn f …` at column 1);
-  every other `where` block is indented.
+  every other `where` block is indented right of the line holding its `where` (a declaration
+  whose head spans lines puts `where` on a line of its own, indented, then its block deeper).
+  `where {}` is an empty block (an instance whose methods all take the class's defaults).
 - A declaration, a layout block, and the arms of a `match` each set a layout column. A line
-  whose first token is right of the innermost column continues the current statement (the
-  result type, effect row, contracts and `=` of a declaration may each start such a line); a
-  line at the column starts the next statement or arm; a line left of it closes the region.
-  `then`, `else` and `in` continue the statement even at the column, so `else` may sit under
-  its `if`.
+  whose first token is right of the innermost column continues the current statement (each
+  binder of a declaration's telescope, its result type, effect row, contracts and `=` may each
+  start such a line); a line at the column starts the next statement or arm; a line left of it
+  closes the region. `then`, `else` and `in` continue the statement even at the column, so
+  `else` may sit under its `if`.
 - Inside `( )`, `[ ]` and `{ }` line breaks are insignificant, except that a layout block or
-  `match` opened inside them sets its own column.
+  `match` opened inside them sets its own column, and a type application continues onto a
+  later line only right of its head's column (so the fields of `{ get : Nat⏎ put : … }` stay
+  apart).
 - A layout block begins where a body (after `=`, `=>`, `then`, `else`, `in`, `with`, `←`)
   starts on a new line or starts with `let`; its column is that of its first token, and its
   statements are separated by line breaks at that column or by `;`.
@@ -153,16 +160,13 @@ decl
                 | lemma_decl
                 | law_decl
                 | protocol_decl
-                | region_decl
-                | feature_decl
-                | target_decl
                 | macro_decl
                 | instance_decl
                 | measure_decl
-                | research_decl
                 | structure_decl
                 | class_decl
                 | mutual_decl )
+-- Any other token where a declaration begins is a syntax error listing these leading tokens.
 
 attribute
   ::= '@' '[' attr_arg (',' attr_arg)* ']'
@@ -183,7 +187,7 @@ clause ::= 'op' IDENT pattern* '=>' body        -- no pattern: an operation with
 
 data_decl                                -- parameter telescope; the result type gives indices
   ::= 'data' IDENT telescope_binder* (':' type)? 'where' NEWLINE INDENT {ctor} DEDENT
-telescope_binder ::= '(' mult? IDENT ':' type ')' | '{' IDENT ':' type '}'
+telescope_binder ::= '(' mult? IDENT ':' type ')' | '{' mult? IDENT ':' type '}'
 ctor ::= IDENT ':' type
 
 type_decl ::= 'type' IDENT binders? '=' type
@@ -191,52 +195,58 @@ type_decl ::= 'type' IDENT binders? '=' type
 fn_decl
   ::= attribute* ('total'|'partial'|'pure')* 'fn' IDENT binders?
       ((':' | '->') type)? ('!' row)? ('[' grade_expr ']')?
-      contract* ('=' body | 'where' NEWLINE INDENT {decl} DEDENT)
+      contracts* ('=' body)?
+contracts ::= contract (',' contract)*          -- one line; commas separate contracts on it
 contract ::= 'requires' formula | 'ensures' formula | 'decreases' term
-           | 'termination_by' term | 'decreasing_by' tactic_block
+           | 'termination_by' term | 'decreasing_by' tactic_script
            | 'allocation' '≤' grade_expr | 'stack' '≤' grade_expr
            | 'flow' '{' flow_clause '}' | 'constant_time' '(' term ')'
-           | 'proof_budget' INT | 'solver' ('z3' \| 'cvc5' \| 'both')
-           | 'hint' '[' IDENT (',' IDENT)* ']'
+           | 'proof_budget' INT | 'solver' ('z3' \| 'cvc5' \| 'both' \| 'kernel')
            | 'no_race' | 'no_syscall' | 'no_alloc'
-           | 'target' '(' QIDENT ('\|' QIDENT)* ')'
-           | 'abi' '(' IDENT ')' | 'align' '(' INT ')'
+tactic_script ::= 'by'? '{' tactic* '}' | tactic (';' tactic)*   -- the bare form ends with its line
 
 theorem_decl ::= 'theorem' IDENT binders? ':' (formula | type) ':=' proof
 lemma_decl   ::= 'lemma' IDENT binders? ':' (formula | type) ':=' proof
-law_decl     ::= '@[law]' theorem_decl
+law_decl     ::= '@[law]' theorem_decl          -- the attribute is the only way to state a law
 proof        ::= 'by' '{' tactic* '}' | term
 tactic       ::= IDENT tactic_arg*
 tactic_arg    ::= IDENT | INT | STRING | term
 measure_decl ::= 'measure' IDENT ':' type
+macro_decl   ::= 'macro' IDENT explicit_binder* '=' body   -- §1.5: Expr parameters are syntax, others values
 structure_decl                           -- an unboxed record; fields in declaration order
-  ::= 'structure' IDENT telescope_binder* 'where' NEWLINE INDENT {field} DEDENT
+  ::= 'structure' IDENT telescope_binder* 'where' block_of(field)
 class_decl                               -- resolved statically: no runtime dictionaries
   ::= 'class' IDENT telescope_binder* ('extends' type (',' type)*)?
-      'where' NEWLINE INDENT {field | method} DEDENT  -- a method here is a default
+      'where' block_of(field | method | class_law)   -- a method here is a default
 field ::= IDENT ':' type
+class_law ::= '@[law]' 'theorem' IDENT binders? ':' statement   -- no proof: every instance proves it
 instance_decl
-  ::= 'instance' IDENT? binders? ':' type 'where' NEWLINE INDENT {method} DEDENT
+  ::= 'instance' IDENT? binders? ':' type 'where' block_of(method | law_proof)
+law_proof ::= 'theorem' IDENT ':=' proof   -- the class law IDENT at this instance
 method ::= IDENT pattern_atom* '=' body
+block_of(x) ::= NEWLINE INDENT {x} DEDENT | '{' {x} '}'
 mutual_decl  ::= 'mutual' {decl} 'end'     -- 'end' at the column of 'mutual'
-research_kw
-  ::= 'synthesize' | 'hls' | 'transaction' | 'agent_action' | 'crypto_protocol'
-    | 'temporal' | 'bitemporal' | 'qos' | 'approx' | 'reliability'
-    | 'fairness' | 'shift' | 'lineage' | 'storage'
-    | 'stream' | 'analog' | 'mixed' | 'dqc' | 'qec'
-research_decl
-  ::= research_kw IDENT binders? ((':' | '->') type)? contract*
-      ('=' body | 'where' NEWLINE INDENT {decl} DEDENT)
 explicit_binder ::= '(' mult? IDENT ':' type ')'
 binders       ::= binder+
 patterns      ::= pattern+
-flow_clause   ::= IDENT ':' IDENT '⇒' IDENT ('.' IDENT)* ':' IDENT
-cap_arg       ::= IDENT | INT | QIDENT ('(' attr_value (',' attr_value)* ')')?
+flow_clause   ::= IDENT ':' label '⇒' sink ':' label      -- label: Public | Secret
+sink          ::= 'result' ('.' (INT | IDENT))* | IDENT ('.' IDENT)?   -- the result, a component of it, or an operation
+cap_type      ::= 'cap' '<' QIDENT ('(' type (',' type)* ')')? (',' rights)? (',' role)? '>'
+rights        ::= '0' | right ('|' right)*                 -- right ::= 'R' | 'W' | 'X'; default R|W|X
+role          ::= 'iso' | 'trn' | 'ref' | 'val' | 'box' | 'tag'   -- default ref
+protocol_decl                            -- one session type per role; §2.7 checks the roles
+  ::= 'protocol' IDENT '{' IDENT ':' session (';'? IDENT ':' session)* ';'? '}'
+session       ::= 'end' | IDENT? '!' type_atom '.' session | IDENT? '?' type_atom '.' session
+                | IDENT? '⊕' '{' IDENT ':' session (',' IDENT ':' session)* '}'
+                | IDENT? '&' '{' IDENT ':' session (',' IDENT ':' session)* '}'
+                | 'μ' IDENT '.' session | IDENT | '(' session ')'   -- the leading IDENT names the peer role
 tyvar         ::= IDENT
 term          ::= expr
 tactic_block  ::= 'by' '{' tactic* '}'
 gradevar      ::= IDENT
 ```
+
+Every top-level declaration of a module is exported: an importer reaches it as `path::name` (or by its short name through `@[open]`), its macros included. The language has no visibility modifiers; a module's interface is its declarations.
 
 ### 1.3 Types, rows, grades, refinements
 
@@ -249,20 +259,21 @@ type
     | '{' IDENT ':' type '|' formula '}'
     | binder type_arrow type            -- Π / dependent function
     | '∀' forall_binder+ '.' type       -- Π over implicit erased binders: rank-n polymorphism (choices.md C16)
-    | binder '**' type                  -- Σ / dependent pair
+    | binder+ '**' type                 -- Σ / dependent pair: (x : A) ** B
+    | type '**' type                    -- product A ** B: Σ over an unnamed binder; right-associative
     | mult type                         -- 0 T | 1 T | ω T: only a whole binder type or arrow domain
     | type '!' row                      -- computation type
     | type '[' grade_expr ']'           -- graded computation
     | '(' type ')'
-    | 'cap' '<' cap_arg '>'
-    | 'sess' IDENT ('<' type '>')?
+    | cap_type                          -- §2.7
+    | 'sess' IDENT                      -- an endpoint of a protocol role
     | 'Stream' '<' type ',' type ',' type '>'
     | 'Bitemporal' '<' type ',' type ',' type '>'
     | 'Array' '<' type '>'
     | 'Compressed' '<' type ',' IDENT '>'
     | 'Quantized' '<' type ',' INT ',' IDENT ',' formula '>'
     | 'Persistent' '<' IDENT ',' IDENT '>'
-    | 'lens' type type
+    | 'lens' type type                  -- the std::lens structure: Lens S A
     | type '+' type                     -- sum of types, or addition of index terms
     | type ('-' | '*' | '/' | '%') type -- index term arithmetic
 
@@ -270,13 +281,14 @@ type_arg ::= QIDENT | tyvar | INT | 'Type' | 'Prop' | 'SProp' | '(' type ')'
            | '{' IDENT ':' type '|' formula '}'
 type_arrow ::= '->' | '→' | '=>'        -- => is sugar for nonempty row
 mult ::= '0' | '1' | 'ω'
-u    ::= INT
+u    ::= INT                            -- levels are numerals; Type u : Type (u+1), and Type u ≤ Type v for u ≤ v
 
 forall_binder ::= IDENT | '(' IDENT ':' type ')'   -- an IDENT alone has type Type
 
 binder ::= '(' mult? IDENT ':' type ')'
-         | '{' IDENT ':' type '}'        -- implicit
-         | '[' IDENT ':' type ']'        -- instance/implicit dictionary
+         | '{' mult? IDENT ':' type '}'  -- implicit
+         | '[' IDENT ':' type ']'        -- instance argument, named
+         | '[' type ']'                  -- instance argument, anonymous (a class constraint `[Ord a]`; telescopes only, not a Π domain)
 
 row
   ::= '{' label (',' label)* ('|' rowvar)? '}'
@@ -284,34 +296,18 @@ row
     | '∅'
 rowvar ::= IDENT
 label
-  ::= 'io' | 'div' | 'time' | 'trace' | 'cov'
-    | 'boundcheck_debug' | 'asan_shadow'
-    | 'state' '<' type '>' | 'exn' '<' type '>'
-    | 'alloc' '<' type '>' | 'atom' '<' type '>'
-    | 'net' '<' type '>' | 'contract' '<' type '>'
-    | 'stm' '<' type ',' type '>' | 'transaction' '<' type ',' type '>'
-    | 'crypto_protocol' '<' type ',' type '>'
-    | 'fairness' '<' type ',' type ',' type ',' formula ',' type '>'
-    | 'agent_action' '<' type ',' type '>'
-    | 'qec' '<' type '>' | 'dqc' '<' type ',' type '>'
-    | 'analog' '<' type ',' type ',' type '>'
-    | 'enclave' '<' type ',' type '>'
-    | 'shader' '<' type ',' type ',' type '>'
-    | 'hls' '<' type ',' type '>'
-    | 'lineage' '<' type ',' type '>'
-    | 'temporal' '<' type '>'
-    | 'tla' '<' type '>'
-    | 'stream' '<' type ',' type ',' type '>'
-    | 'storage' '<' type ',' type ',' type '>'
-    | 'qos' '<' type '>' | 'approx' '<' type '>'
-    | 'reliability' '<' type '>'
-    | IDENT '<' type (',' type)* '>'      -- user-defined extension
+  ::= labelname ('<' type (',' type)* '>')?
+labelname
+  ::= IDENT | 'io' | 'div' | 'exn' | 'alloc' | 'state' | 'net' | 'atom'   -- §2.11
 
 grade_expr
   ::= INT | 'ω' | gradevar | grade_expr '+' grade_expr
+    | grade_expr '-' linear_grade      -- a bound is linear in the Int/Nat parameters; proved ≥ 0 where declared
     | grade_expr '*' grade_expr | '⌈' term '⌉' | '(' grade_expr ')'
     | 'min' '(' grade_expr ',' grade_expr ')'
     | 'max' '(' grade_expr ',' grade_expr ')'
+linear_grade ::= INT | gradevar | '⌈' term '⌉' | '(' linear_grade ')'
+               | linear_grade ('+' | '-' | '*') linear_grade   -- ⌈t⌉ linear here, not ⌈log₂ t⌉
 
 formula
   ::= ('∀' | '∃') IDENT+ (':' type | ('<' | '≤' | '>' | '≥' | '∈') fterm)? ',' formula
@@ -327,12 +323,16 @@ fterm
     | '-' fterm
     | IDENT (fatom+ | '(' fterm (',' fterm)* ')')         -- measure / function application
     | fatom
-fatom ::= IDENT | QIDENT | INT | 'true' | 'false' | '(' formula ')'
+fatom ::= IDENT | QIDENT | INT | STRING | CHAR | 'true' | 'false' | '(' formula ')'
 ```
+
+A binder's multiplicity is written before its name (`(0 n : Nat)`, `{1 x : T}`, `{ω n : Nat}`) or before its type (`(x : 1 T)`). A parenthesized binder without one is `ω`. An implicit binder of type `Type`, a sort, or a proposition is `0`. Any other implicit binder of a function declaration without one is `0` unless the function's body uses it at run time, and then `ω`, like the implicit arguments the elaborator binds for names a signature uses without binding them (`(v : Vect n Int)`). The inference is a greatest fixed point over the module: an implicit binder passed only to the function's own, or another function's, erased implicit parameters stays `0`. In a Π type or a λ, an implicit binder without a multiplicity is `ω`. The elaborator checks each declaration's multiplicities when it finishes elaborating it, and checks them again against the final signatures once the module is elaborated. A run-time use of an erased variable is an elaboration error at the use. For an implicit argument the elaborator inserted, the use is the call.
 
 The `QIDENT type_arg*` production admits exactly the normative constructors listed in §2.10 and declared `data` families; the elaborator MUST reject any other uninterpreted head. Type arguments are terms (`Vect (n + 1) a`, `Vect 0 a`): an `INT` argument is an index, never a multiplicity, and `+` between two index terms is addition.
 
-Formulas are parsed into a tree (comparisons, connectives, quantifiers, arithmetic, applications) carried in the CST with source spans; the elaborator consumes the tree, and a diagnostic about part of a formula carries that part's span. The refinement logic is linear integer arithmetic with `+ - *` over integer literals and atoms (variables and measure/function applications), closed under `¬ ∧ ∨ ⇒`; `/`, `%`, the wrapping operators and `∈ ∉` are outside it and rejected at their span. The quantifier binder forms range over a finite type (`∀ x : Fin n, …`) or a bounded set (`∀ i < n, …` is `∀ i, i < n ⇒ …`, `i` ranging over the naturals); a quantifier is decided by instantiating it over its domain — a conjunction for `∀`, a disjunction for `∃` — which requires a literal bound (`i < 8`, `i ≤ 7`, `Fin 8`) and at most 64 instances (`choices.md` C8). Any other quantifier is outside the decidable fragment and is rejected with a diagnostic at the quantifier.
+Products are Σ types and there is no other product type: `(x : A) ** B` is the type of pairs whose second component's type B may mention the first component x, `A ** B` the non-dependent product, and a telescope `(x : A) (y : B) ** C` is `(x : A) ** ((y : B) ** C)`. `**` is right-associative, so `A ** B ** C` is a pair whose second component is a pair, and tuples are nested pairs: the value `(a, b, c)` is `(a, (b, c))`, the pattern `(p, q, r)` is `(p, (q, r))`, and `e.1`, `e.2` project the first and second component of a pair. Checked against a Σ type, `(a, b)` is the dependent pair constructor: `a` is checked against A and `b` against B with `a` for x; otherwise a tuple has the non-dependent product of its components' types. A binder of multiplicity 0 (`(0 n : Nat) ** Vect n Int`) is an erased witness: its component is used only in types, a pattern binds it erased, `e.1` of such a pair is rejected at run time, and the pair is represented as its second component. `A + B` is the binary sum, built by `inl a` and `inr b` and taken apart by the patterns `inl p` and `inr p`; injections and pairs are values like any data (passed, returned, nested, matched with nested patterns). A handler that handles every operation of an effect E also discharges a row label over E (`state<Counter>` under `handle counting with …`).
+
+Formulas are parsed into a tree (comparisons, connectives, quantifiers, arithmetic, applications) carried in the CST with source spans; the elaborator consumes the tree, and a diagnostic about part of a formula carries that part's span. The refinement logic is integer arithmetic with `+ - *` over integer literals and atoms (variables and measure/function applications), closed under `¬ ∧ ∨ ⇒` and quantifiers; `/` and `%` are truncating division (choices.md C1): a quotient is an atom bounded by its remainder (|a − b·q| < |b|, with the sign of a or 0), exact for constants and linear for a constant divisor; the wrapping operators and `∈ ∉` are outside it and rejected at their span. `Float` is a second sort: Float literals, variables and function results of type `Float`, and `+ - * /` and negation of Float terms (IEEE-754 binary64, round to nearest, ties to even); no operator or comparison mixes Float and Int (`%` is not defined on Float), as in programs. A comparison of Floats is IEEE-754's: NaN is unordered (every comparison with it is false except `≠`) and `-0.0 = 0.0`. The kernel decides comparisons and arithmetic of literals exactly (a NaN result is known only to be a NaN, its bits being target-dependent) and knows nothing else of Float variables and operations beyond the order: the comparisons are a partial order on the non-NaN values, and `x = x` holds exactly when `x` is not NaN. Algebraic identities are not facts of the logic — `x + 0.0 = x` (false for NaN), `(a + b) + c = a + (b + c)` and `0.1 + 0.2 = 0.3` are rejected — nor is the monotonicity of rounding; so `{x : Float | 0.0 ≤ x ∧ x ≤ 1.0}` and Float `requires` are discharged by literals (passing `0.5`) and by values carrying such facts. In the kernel's integers a Float is its 64 bits and each comparison is one of IEEE-754 ordinals (the order of the non-NaN values with `±0` at 0 and NaN above `+∞`); `smt` renders Floats in the FloatingPoint theory (`Float64`, `RNE`). A string literal is a constant atom (distinct literals are distinct strings, and the string builtins evaluate on literals) and a character literal is its code point. A quantifier ranges over a finite type (`∀ x : Fin n, …`), a bounded set (`∀ i < n, …` is `∀ i, i < n ⇒ …`, `i` ranging over the naturals; likewise `≤ > ≥`), `Nat` or `Int`, with any terms as bounds (`∀ i < len(a), array_get a i ≥ 0`); proofs skolemize existentials and instantiate universals by steps the certificate records and the kernel replays (`choices.md` C8). Membership and other domains are rejected with a diagnostic at the quantifier.
 
 ### 1.4 Expressions
 
@@ -357,12 +357,12 @@ expr
     | 'drop' expr
     | 'tick' expr | 'synchronous' expr
     | ('pure' | 'inl' | 'inr') expr         -- pure: a value injected into a computation
-    | 'revise' '(' expr ',' expr ')'
-    | 'revoke' '(' expr ')'
+    | 'revise' '(' IDENT ',' type ')'    -- §2.7: attenuate a unique capability
+    | 'revoke' '(' IDENT ')'
     | 'comptime' '{' block '}'
     | 'quote' '{' block '}' | 'unquote' atom
     | 'borrow' IDENT 'in' '{' block '}'
-    | 'consume' '(' expr ')'
+    | 'consume' '(' IDENT ')'
     | 'region' IDENT 'where' body           -- explicit region scope
     | ('-' | '¬' | '!') expr
     | expr binop expr
@@ -392,9 +392,10 @@ pattern_atom ::= IDENT | '_' | literal | '(' pattern (',' pattern)* ')'
 
 ### 1.5 Staging, macros, and effects notation
 
-- `comptime { e }` evaluates `e` at compile time in a deterministic sandbox; result MUST be content-hashed into the build key.
+- `comptime { e }` evaluates `e` at compile time in a deterministic sandbox; result MUST be content-hashed into the build key. `e` is closed and pure, may call functions declared before it (its module's and its imports'), λs and the string and character builtins, and runs under a step budget with checked integer arithmetic. Its value — an integer, boolean, character or string, a data constructor applied to values, a tuple, an injection or `()` — is quoted back as source and elaborated at `e`'s type, so it replaces the expression in CORE; a function or type value is rejected.
 - `macro` declarations are hygienic syntax rewriters; expansion MUST preserve source spans.
-- `f : A => B` is exactly sugar for `f : A ! {io,state<...> | ρ} B`; the agent MAY choose the default row but MUST record it.
+  `macro m (p₁ : T₁) … = template`: a parameter of type `Expr` is spliced as syntax (`unquote p` or `p`); a parameter of any other type is a value — the use `m a₁ …` expands to `let p₁' = (a₁ as T₁) in …`, checking the argument against `T₁` and evaluating it once, in argument order, before the template. Template binders are renamed apart; a free template name means the defining module's declaration (an imported macro's references to its module are qualified by its path) and is rejected where the use site binds it locally. Macros are exported like other declarations (`path::m`, `alias::m`, or `m` through `@[open]` or the prelude) and expand in every expression of a declaration.
+- `f : A => B` is exactly sugar for `f : A ! {io, state<World> | ρ} B`, with a row variable `ρ` of its own for each `=>`: the arrow performs io and the world state, and whatever else its row variable stands for (§11 records the default row). A declaration's result is introduced by `:` or `->` only.
 
 ---
 
@@ -452,29 +453,41 @@ Key rules (normative excerpts):
 
 **ARROW-EQ**: two arrow types are equal when their domains, codomains, multiplicities and latent effect rows are; grades are bounds checked by the grade constraints (GRADE-CONSTRAINT), not part of an arrow type's identity.
 
+**SUBSUME**: where a function type is expected (an argument, an annotation, a function's result), a function whose latent rows are included in the expected ones may stand: `A₁ → B₁ ! ε₁ ▹ A₂ → B₂ ! ε₂` when the multiplicities and implicitness agree, `A₂ ▹ A₁` (domains contravariant), `ε₁ ≤ ε₂` and `B₁ ▹ B₂` (codomains covariant), at every nesting of arrows; every other position compares by definitional equality (ARROW-EQ), so refinements and the arguments of type constructors stay invariant. A function's representation does not depend on its row, so no coercion is inserted; calling it at the larger row performs (and must declare) the larger row. A row-polymorphic parameter is instantiated from the argument first (ROW-UNIFY), so `f : A → B ! {io | ρ}` accepts a pure argument with `ρ = ∅`. The builtin `spawn : (Int → Int ! ε) → Int → Task ! {par | ε}` bounds its row variable: `ε` names only `alloc`, `ffi`, `io`, `par`, `shared` and the operations of std::io's native `Io` (unhandled: a spawned thread starts with no handler), the effects every thread performs natively (a lock makes each output operation's bytes one unit, backend.md Memory, data and I/O) (choices.md C21).
+
 **PERFORM**: if `op : (A) -> B` is in row `ε`, then `Γ ⊢ perform op(a) ⇒ B ! ε [1] ⊣ Γ`.
+
+**OPERATION-NAME**: `perform E.op` (or a call `E.op args`) names effect `E`'s operation. A bare `op` is the operation of the one effect in scope declaring it; when several do, the candidates narrow to the effects the enclosing function's declared row admits (`! {E}` or a label `E.op`), then to the module's own effects, which shadow imported ones (the prelude's `Io` among them). A narrowing that would leave no candidate is skipped; two or more left is an error (`E.ELABORATE`) naming them. Handler clauses and rows have no enclosing row: their bare names narrow by ownership only.
 
 **HANDLE**: handler answer type MUST refine the operation result type; `resume k` has multiplicity `1` unless the handler is declared `handler multishot h`, in which case `k` is unrestricted and its continuation worker may be invoked repeatedly.
 
 **REFINE**: `{v : A | φ}` elaborates to `Σ (v : A). Proof φ`, with `p` produced by the solver and rechecked by the kernel.
 
 
-**IMPREDICATIVITY**: `Prop` is impredicative and proof-irrelevant; `SProp` is strictly proof-irrelevant. Elimination from linear `Prop` into `Type` is restricted to singleton and proof-irrelevant cases.
+**IMPREDICATIVITY**: `Prop` is impredicative and proof-irrelevant; `SProp` is strictly proof-irrelevant: any two inhabitants of an SProp type are definitionally equal (variables, constants and constructor applications of an SProp type convert). Matching on a proof (or its recursor) may produce a value of a `Type` only for an SProp family with no constructors or a Prop family that is a syntactic subsingleton (at most one constructor, each field a proof or occurring in the constructor's result indices); every other propositional family eliminates only into propositions, and its recursor's motive returns its own sort.
 **ROW-UNIFY**: rows are unordered, idempotent multisets of labels with optional tail `ρ`. Unification uses ACUI matching; failure is a diagnostic with the conflicting labels.
 
 **ALGEBRAIC-RECONSTRUCTION**: effect-row inference MUST use algebraic reconstruction with the 2026 completeness theorem as its acceptance criterion; ACUI matching is the implementation of that solver, not a heuristic substitute.
 
-**GRADE-CONSTRAINT**: grade constraints are semiring inequalities; solve by LP over Nat/ω, with SMT fallback for `⌈…⌉` expressions. Unsatisfiable constraints are a hard error.
+**ROW-INFER-ORDER**: a function that declares no row (neither `! row` nor a `T ! row` result) has the least row its body performs, whatever the order of the module's declarations: functions are elaborated callee first, by strongly connected components of the call graph, and the members of a recursive component are re-elaborated with the rows inferred so far until no row grows.
 
-**TERMINATION**: every recursive definition MUST have a metric `μ` in a well-founded order; `decreasing_by` produces a kernel-checked proof that each recursive call decreases `μ`. Mutually recursive functions (a strongly connected component of the saturated-call graph, written in a `mutual … end` block) are checked together: each member gets a measure — its `decreases` metric, or one found by search among its inductive and Int/Nat parameters — all structural or all linear, and every call between members MUST pass a strict subterm of the caller's measured argument (structural, across the types of a mutually inductive block) or make the callee's metric at the call's arguments lexicographically smaller than the caller's while the caller's is non-negative (linear, proved under the call's path condition). A method call of a known instance counts as a call of the instance's method.
+**GRADE-CONSTRAINT**: grade constraints are semiring inequalities over Nat/ω, decided by the kernel's arithmetic prover for every value of the grade variables (Nat-valued). `⌈t⌉` is `t` when `t` is linear arithmetic; `⌈log₂ t⌉` is computed for a constant `t` and is otherwise an unknown with the true facts the prover may use: it is non-negative, 0 for `t ≤ 1`, monotone, and one smaller at an argument `u` with `1 ≤ u`, `2u ≤ t + 1` and `u < t` (a truncating division by a positive constant is an unknown bounded by its quotient facts); any other `⌈…⌉`, or a grade variable that names nothing, is a hard error — never a default value. Unsatisfiable constraints are a hard error.
+
+**RESOURCE-CONTRACT**: `allocation ≤ g` bounds the arena bytes one call allocates and `stack ≤ g` the activation frames of HILANG functions one call occupies at its deepest, its own included (builtins run inline); `g` may name the function's Int and Nat parameters. Both are measured from the elaborated body over the call graph: an array costs a length word and a word per element, a boxed constructor a word per field plus a tag word when its type has several constructors, a call the callee's declared bound at the call's arguments or else the callee's own measure; sequencing adds allocations and takes the deeper stack, a branch the dearer side under its condition. Every path's amount, an affine expression in the parameters under its branch conditions, MUST be proved within `g` by a replayed certificate under the parameters' refinements and the `requires` clauses. A call of a member of the function's recursion group costs that member's declared bound (the induction hypothesis, sound by the group's termination measure); a recursive callee with no bound has no stack bound and an allocation bound only when no activation allocates. Closures, calls of function values, operations of handlers not known at the call, non-affine lengths and copies of shared arrays have no static bound. `no_alloc` is `allocation ≤ 0` together with a row without an `alloc` effect; `no_syscall` excludes `io`, `net` and `sbi`, `no_race` excludes `shared` and `atom`, whatever their arguments. A contract that does not hold is rejected at the expression responsible.
+
+**TERMINATION**: every recursive definition MUST have a metric `μ` in a well-founded order (`decreases μ` and `termination_by μ` are the same contract; given both, they MUST agree); `decreasing_by` runs its tactics on each decrease goal of the recursive calls (the caller's metric non-negative, the callee's lexicographically smaller) and the kernel checks the proofs they build, which the module keeps and the kernel checks again on admission; a `decreasing_by` with no goal to prove (no recursive call, or structural descent) is an error. A quotient in a recursive call's argument (`n / c` for a positive constant `c`, `n >> k`) is an unknown bounded by its quotient facts, so halving recursion decreases its linear metric. Mutually recursive functions (a strongly connected component of the saturated-call graph, written in a `mutual … end` block) are checked together: each member gets a measure — its `decreases` metric, or one found by search among its inductive and Int/Nat parameters — all structural or all linear, and every call between members MUST pass a strict subterm of the caller's measured argument (structural, across the types of a mutually inductive block and through nested occurrences: an array element `array_get xs i` is a strict subterm of `xs` when `0 ≤ i < array_len xs` is proved under the call's path condition) or make the callee's metric at the call's arguments lexicographically smaller than the caller's while the caller's is non-negative (linear, proved under the call's path condition). A structural measure MAY break ties with a linear metric (`decreases (xs, array_len xs - i)`, or found by search when no plain measure works): a call that passes the measured argument itself MUST then make the metric lexicographically smaller. A method call of a known instance counts as a call of the instance's method.
+
+**TOTALITY**: a function is exempt from the termination obligation only by `div` in its effect row or the `partial` modifier, which declare that it may not terminate; a function declared `total` with either is rejected (`total` promises the termination they disclaim).
 
 **NBE**: definitional equality is decided by normalization by evaluation into a semantic domain: β, ζ (let), ι (match, `if`, projections and recursors on constructors), δ (unfolding of total pure definitions unless the unfolding gets stuck on a neutral argument), arithmetic on literals, η for functions and for structures (a value of a structure equals its constructor applied to its projections), and proof irrelevance. Values are read back to a canonical form and compared. The normalizer is outside the trusted kernel.
 
-**DATA**: `data D (x₁ : T₁) … : Type u where C : …` declares an inductive family. A telescope position is a parameter when every constructor's result has that very variable there, an index otherwise; a constructor's type abstracts the parameters and the index variables it mentions as erased implicit arguments. Each constructor MUST build D with the parameters in place, every field MUST live in D's universe (the least sufficient universe is inferred when none is declared), and D MUST occur only strictly positively. Families that occur in each other's constructor fields form a mutually inductive block (written in a `mutual … end` block); the members MUST share their parameters, the positivity check covers every member, and each member's recursor `D.rec` is the joint one: one motive per member, one minor premise per constructor of the block. A match on a family excludes constructors whose indices cannot equal the scrutinee's from coverage and checking.
+**DATA**: `data D (x₁ : T₁) … : Type u where C : …` declares an inductive family. A telescope position is a parameter when every constructor's result has that very variable there, an index otherwise; a constructor's type abstracts the parameters and the index variables it mentions as erased implicit arguments. Each constructor MUST build D with the parameters in place, every field MUST live in D's universe (the least sufficient universe is inferred when none is declared), and D MUST occur only strictly positively. Families that occur in each other's constructor fields form a mutually inductive block (written in a `mutual … end` block); the members MUST share their parameters, the positivity check covers every member, and each member's recursor `D.rec` is the joint one: one motive per member, one minor premise per constructor of the block. A member MAY occur nested: as the element type of an `Array`, or as an argument of another inductive family `F` at one of `F`'s parameters — never at an index, and never depending on the constructor's own arguments — when `F`'s constructors, instantiated at those arguments, use them only strictly positively in turn (`Node : a -> List (Rose a) -> Rose a`). Such an occurrence `F As` is an auxiliary member of the block (the translation of nested to mutual inductive types) with its own motive and minor premises in the joint recursor and its own recursor `D.rec_j`; an `Array` field gets no hypothesis. A match on a family excludes constructors whose indices cannot equal the scrutinee's from coverage and checking.
 
 **STRUCTURE**: `structure S (params) where f₁ : T₁ … fₙ : Tₙ` is the single-constructor family `S.mk : (f₁ : T₁) → … → (fₙ : Tₙ) → S params`; later field types may mention earlier fields. Each field has a projection `S.fᵢ : {params} → (self : S params) → Tᵢ[fⱼ := S.fⱼ self]`, generated by the elaborator and admitted by the kernel only in the form `match self with | S.mk f₁ … fₙ => fᵢ`. `{ f₁ := e₁, … }` builds `S.mk` (S from the expected type, or the one structure with exactly those fields), evaluating the initializers in the order written; `e.f` and `e.i` (1-based) project.
 
-**CLASS / INSTANCE**: a class is a structure whose fields are its superclass instances (`toD : D a` for `extends D a`) followed by its methods; its projections take the instance as an instance argument (`[self : C a]`), and a method is called by its bare name. `instance name? binders : C T where m args = e` defines the function `name.m` per method (a missing method takes the class's default; without one the instance is rejected) and `name : binders → C T`, the constructor applied to the superclass instances and the methods. An argument for an instance binder is resolved at elaboration by a deterministic depth-bounded search: the locals of a class type and their superclass projections, innermost first, then the instance table in declaration order, recursively for the matching instance's own instance binders. Two instances of a class whose heads unify overlap; the later one is rejected where it is declared, so a goal has at most one global solution. No instance matching is an error at the use.
+**CLASS / INSTANCE**: a class is a structure whose fields are its superclass instances (`toD : D a` for `extends D a`) followed by its methods; its projections take the instance as an instance argument (`[self : C a]`), and a method is called by its bare name. `instance name? binders : C T where m args = e` defines the function `name.m` per method (a missing method takes the class's default; without one the instance is rejected) and `name : binders → C T`, the constructor applied to the superclass instances and the methods. An argument for an instance binder is resolved at elaboration by a deterministic depth-bounded search: the locals of a class type and their superclass projections, innermost first, then the instance table in declaration order, recursively for the matching instance's own instance binders. Two instances of a class whose heads unify overlap; the later one is rejected where it is declared, so a goal has at most one global solution. No instance matching is an error at the use. A constrained function writes its constraints as instance binders, named (`[o : Ord a]`) or anonymous (`[Ord a]`, used only through resolution); type variables a constraint mentions without binding are implicit arguments.
+
+**LAWFUL CLASSES**: a class may state laws, `@[law] theorem name binders : φ` in its body, whose formula calls the methods by their bare names (a method a formula applies without its instance takes the one in scope: the class's own instance in a law, an instance binder or a superclass projection of one in any other formula). A law is the theorem `C.name` (no proof) over the class's parameters, the instance `[self : C params]` and its binders; the class lists its laws. Every instance proves every law of its class at itself, as the theorem `inst.name` declared right after it — by its `theorem name := proof`, else automatically; a law it does not prove rejects the instance there. The kernel derives each proof's statement from the law at the instance, requires the instance to list one proof per law, its superclass instances to be lawful before it, and the constructor of a class with laws to appear only as an instance's body, so every value of a lawful class is an instance's. A proof uses a law (or any theorem) by directed instantiation: `have (law a₁ … aₙ)` adds its premises ⇒ its statement at those arguments (`_`, or arguments left out at the end, range over the quantified variables of the parameter's type; `x.i` names field i of a case on x); an argument of a lawful class must be a quantified variable, an instance whose law proofs precede the proof (applied to such arguments), or a superclass projection of one, so no instance relies on its own laws. `induction x g…` generalizes the variables g: each induction hypothesis is then a law over them, instantiated by `have (ih …)`. `congr` proves `f(a…) = f(b…)` from the equations of the differing arguments. `simp` unfolds a method of a known instance (also one with instance parameters) to the instance's definition.
 
 **SPECIALIZE**: after admission, monomorphization copies every function and family per tuple of concrete type and instance arguments it is used at, erases multiplicity-0 arguments, and reduces a method projection of a known instance to a direct call of the instance's method. Instances and class projections are generated only where a value of a class type remains at run time; a program whose instance arguments are all resolved has no dictionaries.
 
@@ -499,8 +512,10 @@ The kernel checks proof terms in a small language:
 
 ```
 p ::= refl | sym p | trans p p | congr p | assumption φ
-    | smt_cert(hash, solver, proof_bytes) | induction p | coinduction p
+    | smt_cert(hash, solver, proof_bytes) | induction p
 ```
+
+A certificate names atoms by their canonical text, so it is stated in the names of the declaration that records it: importing a module renames the certificates of its proofs with its declarations (the goal, hypotheses and terms of the payload, and the goal and environment digests recomputed). Renaming adds no trust; the kernel replays the renamed certificate against the goal it derives.
 
 Certificate CBOR schema (canonical CBOR only):
 
@@ -529,7 +544,7 @@ Grades are represented by a unified `Grade<Base>` structure with two views (coef
 | Instance | Carrier | Meaning |
 |---|---|---|
 | `Cost` | Nat ∪ {ω} | instructions/comparisons |
-| `Stack` | Nat ∪ {ω} | frame bytes |
+| `Stack` | Nat ∪ {ω} | activation frames |
 | `Alloc` | Nat ∪ {ω} | bytes in regions |
 | `Footprint` | Nat ∪ {ω} | peak live memory |
 | `Energy` | Nat ∪ {ω} | estimated joules |
@@ -550,24 +565,30 @@ Domain-specific grade instances (including `TokenCost`, `kvcache`, `warp_div`, `
 ### 2.7 Sessions, protocols, and capabilities
 
 ```
-S ::= !A.S | ?A.S | ⊕{l:S,…} | &{l:S,…} | end | μX.S
+S ::= p!A.S | p?A.S | p⊕{l:S,…} | p&{l:S,…} | end | μX.S | X
 dual(!A.S) = ?A.dual(S) ; dual(⊕{l:S}) = &{l:dual(S)}
 ```
 
+A `protocol P { r₁ : S₁; …; rₙ : Sₙ }` declares n ≥ 2 roles with their local session types. `p` names the peer role of an action; it may be omitted when the protocol has two roles. Payload types are elaborated as types; recursion is equi-recursive (`μX.S` is its unfolding) and MUST be guarded. `sess r` is the type of an endpoint of role r, in r's initial state.
+
 Well-formedness rules:
 
-1. Every channel endpoint has multiplicity `1`. A session operation takes the endpoint as an extra first argument, ahead of the operation's declared parameters; a receive given only the endpoint returns the operation's result type.
-2. A send is admitted only in `!` state; a receive only in `?` state.
-3. Branch/choice labels MUST be disjoint and exhaustive.
-4. Session fidelity, progress, and no-orphan-message proofs are kernel-checked.
-5. Consensus protocols additionally carry `FaultModel` and `Guarantee` refinements (Verdi/IronFleet style).
+1. Channel endpoints are linear resources: each endpoint's session state is threaded through the function in evaluation order, and an endpoint may be handed on (to a callee, a data structure or the result) only in the state its type `sess r` describes. A session operation takes the endpoint as an extra first argument, ahead of the operation's declared parameters; a receive given only the endpoint returns the operation's result type.
+2. A send (an operation given one payload) is admitted only in `!` state, with a payload of the protocol's type; a receive only in `?` state. A selection passes a nullary constructor whose name is a label of the `⊕` state; in a `&` state the label is received by an operation given only the endpoint and MUST be matched at once, with exactly one arm per offered label, each continuing in its branch.
+3. Branch/choice labels MUST be disjoint, and a selection's labels MUST equal its peer's offer (exhaustive).
+4. The branches of a conditional and the arms of a match MUST leave every endpoint in the same state (a branch that throws agrees with any); every endpoint MUST end in `end` or be handed on (no orphan messages). A closure MUST NOT capture an endpoint. `channel_new n` makes an endpoint (its type MUST be `sess r`); `channel_peer c` is the endpoint of the other role of c's binary protocol and MUST be taken before c is used.
+5. Compatibility (progress and no orphan messages) is checked on the declaration by exploring the synchronous product of the roles: a send meets its peer's receive with the same payload type, a selection meets an offer of the same labels, every reachable configuration in which some role has not ended can step, and no role waits on or sends to a role that has ended. For two roles this is duality up to unfolding.
+6. Consensus protocols additionally carry `FaultModel` and `Guarantee` refinements (Verdi/IronFleet style).
 
 Capabilities:
 
-- No ambient authority. Every device, MMIO range, interrupt, syscall wrapper, network action, and subagent delegation MUST be a `cap<…>` argument.
-- Role lattice: `iso` (transfer only), `val` (immutable shareable), `box` (readable shareable), `trn`, `tag`; deny-capability rules MUST be enforced by F11.
+- No ambient authority. Every device, MMIO range, interrupt, syscall wrapper, network action, and subagent delegation MUST be a `cap<…>` argument. No term builds a capability: it comes from a parameter (the platform grants the entry's) or from `revise`.
+- `cap<Resource(index…), Rights, Role>` names the resource, the rights (a set of `R`, `W`, `X`; `0` for none) and the role. A capability may be used where one of the same resource with fewer rights and a weaker role is expected; an effect operation or function that needs authority takes the capability as a parameter, so the argument check is the rights check.
+- Role lattice (deny capabilities): `iso` (unique), `trn` (unique writer), `ref` (aliasable within its holder; the default), `val` (immutable shareable, at most `R`), `box` (readable shareable, at most `R`), `tag` (identity only, no rights). `iso` may become any role, `trn` any but `iso`, `ref` and `val` only `box` or `tag`, `box` only `tag`. Unique (`iso`, `trn`) capabilities MUST be bound with multiplicity `1`.
+- `revoke(c)` ends the authority of a unique capability c (typestate: any later use of c is rejected); `revise(c, T)` trades a unique c for the capability type T, which it MUST subsume (attenuation only); `consume(x)` is x and ends x's lifetime on its path. Capabilities have no runtime value.
+- Memory-mapped I/O (freestanding targets only; choices.md C20): `mmio_read8/16/32/64 c a`, `mmio_write8/16/32/64 c a v` and `mmio_barrier c` (`! {mmio}`) need a live `cap<MMIO(base, len), …>` variable `c` granting R (read), W (write) or either (barrier); `base ≤ a`, `a + w ≤ base + len` and `a mod w = 0` are proof obligations. Each access is one volatile machine load or store of its width, never removed or reordered with another access, fence or call.
+- The SBI builtins run only while the function holds a live `cap<SBI>` granting `X` (one not yet revoked, revised, consumed or handed on as a unique value).
 - A textual string from untrusted data MUST NOT grant authority (`hiagentsec`).
-- Capabilities support linear `revoke` with dynamic authority state typechecked at the use site; session endpoints and MMIO capabilities may be temporarily granted and revoked.
 
 ### 2.8 Refinement provenance, temporal, and bitemporal types
 
@@ -577,9 +598,9 @@ Capabilities:
 
 ### 2.9 Proof automation
 
-Allowed tactics: `omega`, `simp`, `induction`, `cases`, `coinduction`, `refl`, `assumption`, `rewrite`, `exact`, `smt`, `cegis`, `mcts`, `sketch`, `component`.
+Allowed tactics: `omega`, `linarith`, `smt`, `cegis`, `simp`, `rewrite`, `unfold`, `exact`, `induction`, `cases`, `refl`, `assumption`, `have`, `congr`, `intro`. `unfold (f a₁ … aₙ)` unfolds that application (a builtin's by its axioms) whether or not its case is decided, reverting the hypotheses that mention it into the goal first; `intro x` proves a universal `∀ v ∈ [lo, hi], φ` by φ at a fresh `x` with `lo ≤ x ≤ hi` (the kernel rule `intro`). `have (law a₁ … aₙ)` takes sums and differences as arguments, an Int for a Nat parameter under the premise that it is non-negative, and the builtin law `string_ext s t` (strings are extensional: `string_eq s t = 1`, or their lengths differ, or some byte differs). The refinement logic has no coinductive predicates, so there is no coinduction rule; proof search over tactic scripts (§ mcts-proof-search) and synthesis from sketches and components (§48) are passes and tools, not tactics.
 
-`induction x` works over `Nat` and every inductive type or family, building the motive from the goal; `cases x` is case analysis. `simp` rewrites with the named laws, the hypotheses (the induction hypothesis included) and the equation lemmas of total recursive functions, simplifying each case under its condition; `exact l` closes a goal by the laws `l`. A proof with no tactics left is completed automatically (hypotheses, arithmetic, simplification, case analysis on data variables).
+The arithmetic tactics are distinct decision procedures whose certificates the same kernel replays: `linarith` refutes over ℚ (Farkas combinations; integrality only tightens strict comparisons), `omega` decides linear integer arithmetic completely (cuts, splits, the Omega test) without instantiating universal hypotheses, `smt` asks the external solvers (the declaration's `solver` contract, else the installed one of z3 and cvc5; it fails when none is installed) and searches the kernel certificate from their unsat core, reporting their model as a counterexample, and `cegis` instantiates universal hypotheses counterexample-guided (`choices.md` C8). `induction x` works over `Nat` and every inductive type or family, building the motive from the goal; `cases x` is case analysis. `simp` rewrites with the named laws, the hypotheses (the induction hypothesis included) and the equation lemmas of total recursive functions, simplifying each case under its condition; `exact l` closes a goal by the laws `l`. A proof with no tactics left is completed automatically (hypotheses, the automatic decision procedure — omega with quantifier instantiation by E-matching, functional congruence and product lemmas — simplification, case analysis on data variables).
 
 Automation rules:
 
@@ -587,7 +608,7 @@ Automation rules:
 2. Every proposal MUST be rechecked by the kernel before admission.
 3. Failed attempts are stored with diagnostic proofs for `failed-attempt-reuse`.
 4. Examples elaborates to refinements; example consistency is not correctness (`synthesis-soundness-check` is mandatory).
-5. Proof budgets (`proof_budget`) bound search deterministically.
+5. Proof budgets (`proof_budget n`) bound search deterministically: a declaration's tactic proofs take at most n search steps (a tactic, a rewrite attempt, a refutation node).
 
 ### 2.10 Built-in type constructors
 
@@ -603,13 +624,11 @@ User-defined constructors MUST be canonicalized into one of these kinds or be re
 
 ### 2.11 Standard effect-label catalog
 
-In addition to generic user labels, the following labels MUST have built-in semantics:
+Any label orders rows by inclusion. The following labels also have built-in semantics:
 
-`io`, `div`, `time`, `trace`, `cov`, `boundcheck_debug`, `asan_shadow`, `state<S>`, `exn<E>`, `alloc<R>`, `atom<L>`, `net<S>`, `contract<S>`, `blame<E>`, `stm<I,C>`, `transaction<I,L>`, `crypto_protocol<M,A>`, `fairness<M,A,Y,ε,D>`, `agent_action<C,P>`, `enclave<A,I>`, `shader<Stage,G,U>`, `qec<C>`, `dqc<N,E>`, `analog<ODE,Ev,Clk>`, `hls<T,A>`, `lineage<K,V>`, `temporal<LTL>`, `tla<Spec>`, `stream<R,B,C>`, `storage<C,L,S>`, `qos<QoS>`, `approx<QoS>`, `reliability<R>`.
+`io` (standard output and the operating system; excluded by `no_syscall`), `ffi` (a call of a C function, §5.6), `div` (possible non-termination; exempts the function from the termination check), `exn<E>` and `throw` (abnormal exit), `alloc` (heap allocation; excluded by `no_alloc`), `state<World>` (the world-passing state of effectful arrows), `net` and `sbi` (system and supervisor calls; excluded by `no_syscall`), `atom` (atomic blocks) and `shared` (shared memory), both excluded by `no_race`, and `par` (spawning threads). `io`, `div`, `exn`, `alloc`, `state`, `net` and `atom` are reserved words; the others are identifiers.
 
 Labels MAY mention term-level refinements and grades (for example `exn<E(v)>`); the row solver MUST handle dependent labels.
-
-The `contract<Spec>` effect has defined on-violation behavior selected by the handler: `trap`, `degrade`, or `escalate`. It is a declared effect, never an implicit assertion.
 
 
 ---
@@ -619,16 +638,25 @@ The `contract<Spec>` effect has defined on-violation behavior selected by the ha
 
 - Every dynamic allocation belongs to exactly one region.
 - A region has `base`, `size`, `alignment`, `state ∈ {Open, Sealed}`, and a linear `RegionToken`.
-- `region r where e` opens `r`; exiting resets it. `reset r` is the only deallocation operation for bulk storage.
-- `drop x` deallocates a single linear value at its last use.
+- `region r where e` opens `r`; exiting resets it. `reset r` is the only deallocation operation for bulk storage. When `e`'s value may hold memory the region allocated, exiting evacuates it first: the objects the value reaches in the region are copied once each (sharing is preserved), slid down to the region's base, and the region is reset just past them; the allocation grade of such a region is three times its body's plus 16 bytes (the copies, a forwarding bitmap of one bit per word, the result slot). A closure is copied with what it captured; a value holding a channel endpoint or a shared array, which other threads may hold, keeps the region's memory.
+- `drop x` deallocates a single unique linear value at its last use (§3.2).
+- Allocation addresses are unspecified, and an allocation no value, call, store or result can reach is unobservable: an implementation may elide it, with its stores and its arena-exhaustion trap (choices.md C2). Resource grades bound the allocations the source performs, so they remain upper bounds.
 
 ### 3.2 Ownership and multiplicity
 
 | Multiplicity | Runtime representation | Reclamation |
 |---|---|---|
 | `0` | none | n/a |
-| `1` | owned pointer/value with linear token | `drop` at last use |
+| `1` | owned pointer/value with linear token | `drop` at last use when unique |
 | `ω` | copyable value | never dynamically reclaimed unless inside a region |
+
+Linearity restricts the future: a `1` binder is consumed at most once. It does not make its value unique: QTT admits an unrestricted value at a linear parameter (`1 ≤ ω`), so other bindings may still refer to it. **Uniqueness** is the guarantee about the past that in-place reuse needs — no other reference to the value exists (Marshall, Vollmer & Orchard, *Linearity and Uniqueness: An Entente Cordiale*, ESOP 2022). A value is unique when it is
+
+- fresh: built by an allocating array or matrix builtin, a closure, or a constructor, pair or injection whose owned components (the fields declared at multiplicity `1`, every component of a pair or injection) are unique;
+- received through a unique binding: a linear binder bound to a unique value — a `let 1`, a linear parameter every call passes a unique value, a linear pattern variable of an owned field of a unique scrutinee; or
+- the result of an in-place update of a unique array, or of a call of a function every result of which is unique.
+
+Binding a value at `ω` shares it irreversibly. Which linear parameters are unique is the greatest fixed point of "every call passes a unique value" over the program's direct calls, after each direct call that passes a shared value to a linear parameter is redirected to a clone of the callee whose parameters are not unique (so one shared caller does not make every caller copy); a function a caller outside them may reach (the entry, an exported or externally linked function, one with an attribute, one used as a value or partially applied) has none. QTT linearity together with uniqueness proves alias freedom: an update of a unique array (`array_set`), its release at its last read, and an atomic section whose arrays are all unique act in place; an update of a value that is linear but shared copies it, as `array_set` always may. The kernel computes the uniqueness facts and rejects any in-place form acting on a value that is not unique; allocation grades count an update of a unique array as free and any other as a copy. A match on a unique local may build the constructor an arm returns in the matched cell (cell reuse): the arm's pattern read the old fields, the new value is of the same data type with no more fields, the arm evaluates at most one such construction and refers to the scrutinee nowhere else; the kernel re-checks every match so marked.
 
 ### 3.3 Representation
 
@@ -745,7 +773,7 @@ Pass manager rules:
 1. Topologically sort passes by declared dependencies (`Registry.Order`); among ready passes the document order decides.
 2. Each pass result MUST carry a certificate checked as above, or be recorded as declined or unverified with its reason, or fail with a structured diagnostic.
 3. A pass MAY decline a function; reason MUST be recorded in the manifest.
-4. `--opt=0` disables optimization passes but keeps all checks; the default is `--opt=4`, every pass (A15). A level's plan (`passes.Plan`) runs a backend pass exactly when the backend runs one of its stages at that level (`backend.StagesAt`).
+4. `--opt=0` disables optimization passes but keeps all checks and the mandatory lowerings: proof erasure and the uniqueness-based in-place update (`inplace-update`: an update of a uniquely owned array, or a constructor built in the cell of the unique value its match consumed, reuses its memory), which fixes a program's asymptotic cost, so every level runs such a program in the same complexity; the default is `--opt=4`, every pass (A15). A level's plan (`passes.Plan`) runs a backend pass exactly when the backend runs one of its stages at that level (`backend.StagesAt`).
 5. A pass MUST NOT decline or truncate work for compile time or a small expected gain (A15); only memory bounds, termination bounds and binary cost models may limit it.
 
 ### 4.4 Optimization contract
@@ -755,7 +783,7 @@ Pass manager rules:
 - Superoptimization candidates MUST be validated under the function precondition.
 - No transformation may introduce GC, RC, write barriers, finalizers, or safepoints.
 - No transformation may introduce run-time work whose inputs are known at compile time (A14): CPU-feature checks, dispatch between code versions for different machines, or guards for facts that are already proved. Instruction selection MUST use the target CPU's features (§5.1) and MUST NOT emit a fallback for machines without them.
-- The four mandatory optimizer capabilities from `IMPLEMENTATION.md` §11.2 are `cfg-egraph`, whole-module e-graph inlining, tensor rewrite rules, and persistent/versioned e-graphs. LLM-guided strategy/rewrite synthesis is **optional** and disabled by default; it is enabled only by `--llm-strategy` recorded in `choices.md`. Generated strategies are untrusted and MUST be SMT- or kernel-proven before entering the law set; any enabled capability MUST emit a validation certificate.
+- The four mandatory optimizer capabilities from `implementation.md` §11.2 are `cfg-egraph`, whole-module e-graph inlining, tensor rewrite rules, and persistent/versioned e-graphs. LLM-guided strategy/rewrite synthesis is **optional** and disabled by default; it is enabled only by `--llm-strategy` recorded in `choices.md`. Generated strategies are untrusted and MUST be SMT- or kernel-proven before entering the law set; any enabled capability MUST emit a validation certificate.
 
 ### 4.5 Performance model
 
@@ -775,7 +803,7 @@ Performance is a first-class correctness-adjacent obligation. Every emitted arti
 | `safety_checks` | Nat | emitted hardware safety checks |
 | `no_gc_rc` | Bool | MUST be true |
 
-Per-domain optimization targets are inherited from `IMPLEMENTATION.md` §§13–52 and MUST be encoded as grade instances (§2.6). The pass manager minimizes a weighted sum of grades, where weights are declared in the build file and content-hashed.
+Per-domain optimization targets are inherited from `implementation.md` §§13–52 and MUST be encoded as grade instances (§2.6). The pass manager minimizes a weighted sum of grades, where weights are declared in the build file and content-hashed.
 
 
 
@@ -783,9 +811,9 @@ Per-domain optimization targets are inherited from `IMPLEMENTATION.md` §§13–
 
 HILANG's primary release backend is `hilang/internal/backend`, a custom stack that
 consumes CORE terms directly and exploits the language's semantic facts instead
-of lowering to a generic compiler IR first. Native ELF emission and LLVM IR
-emission remain selectable output paths, but they are no longer the source of
-optimization decisions.
+of lowering to a generic compiler IR first. LLVM IR emission is a selectable output path
+(`--backend=llvm`) whose input is the backend's optimized MIR, so the
+optimization decisions are the backend's on both paths.
 
 The backend pipeline is:
 
@@ -797,15 +825,23 @@ The backend pipeline is:
 2. **SSA construction** — CORE expressions are lowered to basic blocks with
    virtual registers, explicit control-flow edges, and typed terminators.
 3. **Semantic optimization** — whole-module small-worker inlining, equality-saturation-style rewrites, dominator-based constant propagation, SSA CSE/GVN/PRE, algebraic identities, strength reduction, self tail-call elimination, dead-code elimination, refinement-informed check removal, and effect-directed cold-path block layout.
-4. **Register allocation** — call-aware live-interval allocation at optimization levels 1–3 and PBQP reductions with R1/R2/RN rules at level 4, with a reserved callee-saved register for values live across calls, move coalescing, constant rematerialization, a legality fallback, and spill slots when pressure exceeds the available registers.
+4. **Register allocation** — call-aware live-interval allocation at optimization levels 1–3 and PBQP reductions with R1/R2/RN rules at level 4, with callee-saved registers preferred for values live across calls, move coalescing, constant rematerialization, and spill slots when pressure exceeds the available registers.
 5. **Instruction selection and encoding** — target-specific x86-64, AArch64, RISC-V64, eBPF, and Wasm encoders emit compact machine code or modules with relocated branches and aligned frames; block layout separates cold paths using effect rows.
 
-Research basis: e-graphs/equality saturation (`egg`, egglog, DialEgg) supply the rewrite architecture; SSA and multi-level IR design follow MLIR/GlobalISel rationale; live-interval linear scan and PBQP reductions follow mainstream register allocators used by LLVM and Cranelift; algebraic-effect compilation research informs the use of effect rows as optimization and layout facts. The release implementation includes bounded typed equality saturation with cost-based extraction, persistent, versioned per-function e-graph/saturation/extraction queries, effect-aware GVN/PRE, fixed-point SSA optimization with natural-loop LICM and BDD-proven bounded superoptimization, call-aware linear scan, PBQP reductions, closed tail-resumptive and explicit multi-shot handler lowering, and all 52 executable semantic domain suites via `hitest --domains`.
+Research basis: e-graphs/equality saturation (`egg`, egglog, DialEgg) supply the rewrite architecture; SSA and multi-level IR design follow MLIR/GlobalISel rationale; live-interval linear scan and PBQP reductions follow mainstream register allocators used by LLVM and Cranelift; algebraic-effect compilation research informs the use of effect rows as optimization and layout facts. The release implementation includes bounded typed equality saturation with cost-based extraction, persistent, versioned per-function e-graph/saturation/extraction queries, effect-aware GVN/PRE, fixed-point SSA optimization with natural-loop LICM and BDD-proven bounded superoptimization, call-aware linear scan, PBQP reductions, closed tail-resumptive and explicit multi-shot handler lowering, and the 48 semantic suites of `hitest --domains` (4 foundational, one per domain tool).
+
+**Proper tail calls (normative).** A call in tail position MUST replace the
+caller's activation on every target, at every optimization level and on both
+backends, so any chain of tail calls — self or mutual, including through a
+tail-resumptive handler operation — runs in bounded stack (choices.md C23).
+Native code jumps after tearing the frame down (callee-pops stack arguments),
+Wasm uses `return_call`, the LLVM path `musttail` (under `tailcc`, or a uniform
+prototype on RISC-V), and eBPF jumps within one function.
 
 Backend selection is explicit via `--backend=custom|llvm`. The default
 is `custom`; release ELF artifacts are produced through the custom backend and
-the existing deterministic ELF writer. `llvm` emits LLVM IR and native object
-files through the preserved LLVM path. The custom backend emits x86-64, AArch64, RISC-V64, eBPF, and complete Wasm32/Wasm64 modules; all nine target triples are served by the semantic backend path.
+the existing deterministic ELF writer. `llvm` emits LLVM IR and, through `llc`/`ld.lld`, Linux
+executables for x86-64, AArch64 and RISC-V. The custom backend emits x86-64, AArch64, RISC-V64, eBPF, and complete Wasm32/Wasm64 modules; it serves all ten target triples of §5.1.
 ---
 
 ## 5. Target ABIs and binary formats
@@ -821,6 +857,7 @@ files through the preserved LLVM path. The custom backend emits x86-64, AArch64,
 | `aarch64-unknown-none-elf` | custom freestanding | exception vectors from `handler interrupt<n>` |
 | `riscv64-unknown-none-elf` | custom freestanding | SBI calls via `cap<SBI>` |
 | `wasm32-wasi` | WebAssembly MVP + WASI | stack machine, 32-bit linear memory |
+| `wasm32-wasi-threads` | WebAssembly + threads + WASI (wasi-threads) | shared linear memory imported from the host; `spawn` is a real thread (`thread-spawn`, `wasi_thread_start`) |
 | `wasm64-wasi` | WebAssembly memory64 + WASI | 64-bit linear memory |
 | `bpfel-unknown-none` | eBPF | r1–r5 arguments, r0 return |
 
@@ -836,13 +873,13 @@ A target is a triple plus a CPU. `--target-cpu=SPEC` names the CPU, where `SPEC`
 
 `ibt` and `shstk` (CET; cpuinfo `ibt`, `user_shstk`) do not change the ISA level: with `ibt` every indirect-branch target starts with `endbr64` and the ELF GNU property claims IBT; with `shstk` it claims SHSTK. Without them nothing is claimed.
 
-`native` is the default and resolves from the host's `/proc/cpuinfo` to the features above; it MUST be rejected when the triple's architecture or OS differs from the host's (cross and freestanding builds MUST name a CPU). Wasm and eBPF triples MUST reject `--target-cpu`: their instruction sets are fixed by the triple. The resolved feature list MUST be hashed into the compilation's query keys and recorded in the manifest. Instruction selection per feature is normative in `IMPLEMENTATION.md` §5.1.
+`native` is the default and resolves from the host's `/proc/cpuinfo` to the features above; it MUST be rejected when the triple's architecture or OS differs from the host's (cross and freestanding builds MUST name a CPU). Wasm and eBPF triples MUST reject `--target-cpu`: their instruction sets are fixed by the triple. The resolved feature list MUST be hashed into the compilation's query keys and recorded in the manifest. Instruction selection per feature is normative in `implementation.md` §5.1.
 
 ### 5.2 HILANG handler ABI
 
-No register is reserved for a handler environment (choices.md C11): every register outside the encoders' scratch set is allocatable (scratch: x86_64 R10/R11; aarch64 X8, X16, X17 — X16/X17 are AAPCS64's intra-procedure scratch; riscv64 t0–t2; bpfel r4/r5). Wasm keeps table index 0 for the handler table.
+No register is reserved for a handler environment (choices.md C11): every register outside the encoders' scratch set is allocatable (scratch: x86_64 R10/R11; aarch64 X8, X16, X17 — X16/X17 are AAPCS64's intra-procedure scratch; riscv64 t0–t2; bpfel r4/r5). Wasm's funcref table holds only address-taken functions (choices.md C22).
 
-Handlers are resolved at compile time (choices.md C8): `perform op(v)` runs the clause of the handler the evidence specialization selects, in place for a tail-resumptive clause, so no handler record and no handler environment exist at run time. A clause reached by yielding receives the continuation as a value (a defunctionalized closure); `resume k v` runs it under the re-installed handler.
+Handlers are resolved at compile time (choices.md C17): `perform op(v)` runs the clause of the handler the evidence specialization selects, in place for a tail-resumptive clause, so no handler record and no handler environment exist at run time. A clause reached by yielding receives the continuation as a value (a defunctionalized closure); `resume k v` runs it under the re-installed handler.
 
 ### 5.3 Stack frame layout
 
@@ -879,6 +916,10 @@ Build-id: BLAKE2b-256 of the final manifest.
 - Interrupt vectors declared via `handler h (caps…) : interrupt<n> where op fire => body`; vector table emitted in `.text.vectors` (choices.md C15). Vector n is the x86-64 IDT vector (0–255), the AArch64 exception table entry (0–15; 2 KiB aligned, 16 × 128 B, `VBAR_EL1`), or for RISC-V the vectored `stvec` entry (0: every exception; n: interrupt cause n). Generated stubs save and restore the caller-saved registers (and the exception return state) around the call of the handler, which is an ordinary function. The handler's parameters are capabilities only, and its body may only perform `sbi`. A vector without a handler halts with code 78. Freestanding x86-64 code uses no red zone.
 - RISC-V SBI calls (`std::sbi`; the builtins `sbi_call`/`sbi_value`) are accepted only in a function holding a `cap<SBI>` parameter, which only the platform grants, to the entry or to an interrupt handler.
 
+### 5.6 C foreign functions
+
+On the hosted native targets a bodiless `@[extern("c")]` / `@[extern("c", "sym")]` function, whose row contains `ffi`, is a C function called by the platform C ABI of §5.1 (SysV AMD64, AAPCS64, RISC-V LP64D), linked statically from C objects and archives (`hic --link`); `variadic(n)` marks a variadic C function with n fixed parameters. `@[export("c", "sym")]` defines the C symbol `sym` for a HILANG function and `c_function f` is the C function pointer of the top-level function `f`. Parameter types map to C types exactly (`Int` int64_t, an `Int` refined to exactly the range of int8_t … uint32_t that type, `Bool` _Bool, `Float` double, `String` and `Array` pointers, a structure of scalars a struct by value, `A -> B` a callback with an environment); anything else is rejected at the declaration. A linked program starts in a startup object that installs thread-local storage, the stack-protector canary and the `.init_array` constructors. Freestanding targets have no C runtime and reject foreign functions. The decisions are recorded in `choices.md` C21; std::ffi provides C pointers and byte buffers C writes into.
+
 ---
 
 ## 6. Runtime model
@@ -907,11 +948,11 @@ All tools are Go binaries; all diagnostics MUST be emitted as JSON on stderr and
 
 | Command | Required flags | Exit codes |
 |---|---|---|
-| `hic` | `--target=<triple>` `--emit=asm\|obj\|elf\|llvm\|check` (`check`: front and middle end, no code generation; the output is the manifest) `--library` `--separate` `--opt=0..4` `--solver=z3\|cvc5\|both` `--freestanding` `--image=bin\|hex` `--compile-contracts` `--explain` `--llm-strategy` | 0 ok, 1 type error, 2 proof failure, 3 target error, 4 internal |
-| `hibuild` | `--config=BUILD.hi` `--cache=<dir>` `--remote=<url>` | 0 ok, 1 plan error, 2 action failure, 3 cache error |
+| `hic` | `--target=<triple>` `--emit=asm\|obj\|elf\|llvm\|check` (`check`: front and middle end, no code generation; the output is the manifest) `--library` `--separate` `--opt=0..4` `--solver=z3\|cvc5\|both\|kernel` `--freestanding` `--image=bin\|hex` `--arena=<bytes>[K\|M\|G]` (freestanding: the arena size, choices.md C6) `--explain` `--llm-strategy` | 0 ok, 1 type error, 2 proof failure, 3 target error, 4 internal |
+| `hibuild` | `--config=BUILD.hi` `--remote=<url>` | 0 ok, 1 plan error, 2 action failure, 3 cache error |
 | `hils` | `--stdio` or `--port=<n>` | 0 clean exit |
 | `hidap` | `--port=<n>` | 0 clean exit |
-| `hitest` | `--suite=<path>` `--cross=<triples>` | 0 pass, 1 fail |
+| `hitest` | `--suite=<path>` `--module-path=<dir>` `--cross=<triples>` | 0 pass, 1 fail |
 | `hifmt` | `--check\|--write` | 0 ok, 1 diff |
 | `hilint` | `--level=warn\|error` | 0 ok, 1 findings |
 | `hidoc` | `--out=<dir>` | 0 ok |
@@ -919,7 +960,7 @@ All tools are Go binaries; all diagnostics MUST be emitted as JSON on stderr and
 | `himanifest` | `verify\|show <artifact>` | 0 valid, 1 invalid |
 | all other `hi*` binaries | tool-specific | 0 ok, 1 error |
 
-`--compile-contracts` emits executable monitors from `requires`/`ensures` before the implementation is compiled; the monitor hashes are part of the artifact manifest. `--explain` emits structured JSON explanations of inference and proof decisions and is part of the stable `pkg/api` surface.
+`requires`/`ensures` contracts are discharged statically: every call proves its callee's `requires` and every body its own `ensures` (§2.3), so a contract never needs a run-time monitor and `hic` has no flag to emit one. `--explain` emits structured JSON explanations of inference and proof decisions and is part of the stable `pkg/api` surface.
 
 Diagnostic JSON schema:
 
@@ -936,9 +977,9 @@ Diagnostic JSON schema:
 
 `file` is the source path as given to the tool (the content hash only for a module whose path is unknown), `line`/`col` are 1-based (columns count Unicode code points) and locate `lo`; `lo`/`hi` are the byte range. A diagnostic without a source location has an empty `file` and zero fields. Messages carry no location prefix. Exit codes are derived from diagnostic codes, never from message text.
 
-`hic` writes its output only after a successful compilation (to a temporary file renamed into place), so a failed compilation leaves no output file. Several inputs compile to one output only when they form one program: every input but one is imported by another (resolved through `--module-path`); otherwise `hic` fails with `E.HIC.PROGRAMS`.
+`hic` writes its output only after a successful compilation (to a temporary file renamed into place), so a failed compilation leaves no output file. Several inputs compile to one output only when they form one program: every input but one is imported by another (resolved through `--module-path`); otherwise `hic` fails with `E.HIC.PROGRAMS`. A source inside a workspace — the nearest directory at or above it holding a `hi.pkg` manifest — also imports the workspace's modules (the workspace directory is searched after `--module-path`) and the packages its manifest requires, resolved offline from `hi.lock` and the packages `hibuild` vendored into the workspace's store directory (its manifest's `workspace(cache = …)`, default `.hicache`; `hibuild` keeps its CAS, action cache and provenance there and has no flag for it); an import of a package the manifest does not require is `E.PACKAGES`, and a package not yet vendored is an error telling the user to run `hibuild`.
 
-`himanifest verify` extracts the CBOR manifest from the ELF note `.note.hilang.manifest` (or the Wasm custom section `hilang.manifest`), checks the build-id against the manifest digest, and re-checks every certificate independently of the compiler (`pkg/manifest`): the kernel replays the embedded elaborated CORE module, each pass certificate is re-derived from its proof, each backend validation certificate's claims are re-checked from the embedded payloads, and the certificate-chain digest and the sealed translation-validation certificate are recomputed. `--source <file>` additionally checks the source's content address.
+`himanifest verify` extracts the CBOR manifest from the ELF note `.note.hilang.manifest` (or the Wasm custom section `hilang.manifest`), checks the build-id against the manifest digest, and re-checks every certificate independently of the compiler (`pkg/manifest`): the kernel replays the embedded elaborated CORE module, each pass certificate is re-derived from its proof, each backend validation certificate's claims are re-checked from the embedded payloads (each distinct payload is embedded once, in the validation section; the `backend_report` field lists the backend's validation records with their claims, which address the payloads, never the payload bytes again), and the certificate-chain digest and the sealed translation-validation certificate are recomputed. `--source <file>` additionally checks the source's content address.
 
 ### 7.2 LSP server
 
@@ -947,7 +988,7 @@ MUST support: `textDocument/didChange`, `publishDiagnostics`, `hover` (type, eff
 Semantic answers come from the elaborated and kernel-checked CORE module, never from surface text:
 
 - `hover` shows the inferred type of the term or binder under the cursor, the binder's multiplicity, and the effect row and grade the elaborator inferred; on a declaration, its elaborated signature with inferred row and grade; on the span of a proof obligation, its proof state (hypotheses, goal, status, solver, certificate).
-- `definition` and `references` resolve names through the module's scopes and follow imports into the files the module loader read (module `a::b` is `a/b.hi` on the module path: the document's directory, the workspace root, then the configured directories).
+- `definition` and `references` resolve names through the module's scopes and follow imports into the files the module loader read (module `a::b` is `a/b.hi` on the module path: the document's directory, the workspace root, then the configured directories; a module of a package the document's `hi.pkg` workspace requires is read from that package, as `hic` does). A fetched package's file exists only in the package store: its URI is `hipkg:///<package>/<path>?workspace=<dir>`, the server declares the `hipkg` scheme in `workspace.textDocumentContent` and serves its text by `workspace/textDocumentContent` (LSP 3.18), and an opened package document elaborates against the packages of its workspace.
 - `inlayHint` shows the inferred type and multiplicity of `let` binders and the inferred effect row and grade of functions that declare none.
 - `semanticTokens` marks multiplicity-0 binders and their uses as `ghost` and the text of tactic proofs and proof notes as `proof`.
 - `publishDiagnostics` carries every syntax error of the multi-error parse, or the elaboration or kernel error, plus coverage warnings, open obligations and `//!` proof notes.
@@ -964,22 +1005,23 @@ MUST support: breakpoints, step in/out/over, stack trace, scoped variables, and 
 - **Stepping.** `next` single-steps to the first statement of another line, runs a call to its return address (in the calling frame, so recursion does not stop early) and stops in the caller when the function returns; `stepIn` also stops at the entry of a called function that has line information; `stepOut` runs to the return address in the caller's frame. Frames are identified by their canonical frame address from `.eh_frame`. An inlined call is a frame of its own within its caller's: `next` steps over its code like a call, leaving its code returns from it, `stepOut` runs until its code is left, and a stop at the entry of inlined calls shows them not entered yet (the caller at the call), each `stepIn` entering one without running code; a function breakpoint stops in the function it names.
 - **Threads.** Every thread the program creates is traced; a stop stops all of them (all-stop), and a breakpoint another thread hit meanwhile is hit again when it resumes. `pause` stops a running program.
 - **Stack and variables.** `stackTrace` unwinds with the `.eh_frame` call frame information (callee-saved registers restored per frame) and gives each frame's source position from the line table; the inlined calls containing a frame's code are frames inside it, each caller at the call's position. `Locals` are the DWARF parameters (of an inlined call, its abstract origin's, located by its concrete entries) read from the registers and stack slots their location lists name at the frame's pc (`<optimized out>` outside every range, `<unavailable>` for a register a caller frame cannot recover), formatted by their elaborated type, followed by the erased (multiplicity 0) parameters, which have no run-time value.
-- **HILANG scopes.** `Proof` (contracts, and the proof obligations of the function's body with how each was discharged), `EffectRow`, `Grade` (the function's grade and the program's grade bounds) and `Region` (declared regions and the lexical regions active at the stop) come from the elaborated CORE module and grades in the binary's `.note.hilang.manifest`; source positions are mapped only when the source file on disk still has the compiled content address.
+- **HILANG scopes.** `Proof` (contracts, and the proof obligations of the function's body with how each was discharged), `EffectRow`, `Grade` (the function's grade and the program's grade bounds) and `Region` (the lexical regions active at the stop) come from the elaborated CORE module and grades in the binary's `.note.hilang.manifest`; source positions are mapped only when the source file on disk still has the compiled content address.
 - **Output and exit.** The program's stdout and stderr are forwarded as `output` events while it runs; `exited` carries its exit status (128 + n when signal n killed it), including the C2 trap codes.
 
 ### 7.4 Build tool
 
-- Config language: Starlark subset (`canonical/starlark`).
+- Config language: Starlark (`go.starlark.net`).
 - CAS blobs are content-addressed and relocatable: `hibuild` materializes the same store into a project-local directory, shared daemon store, or remote mount without changing action hashes. REAPI workers for x86_64/aarch64/riscv64 are interchangeable action executors. Frontend (Starlark) and backend (executor) remain separate processes.
 - Action key: BLAKE2b-256 of canonical CBOR of `{inputs, outputs, tools, env, platform, flags}`.
 - CAS: BLAKE2b-256 addressed blobs, zstd compressed.
-- Remote: Bazel Remote API v2 + HTTP CAS fallback.
+- Remote: Bazel Remote API v2 + HTTP CAS fallback, with SHA-256 wire digests (choices.md C7).
 - Sandbox: Linux namespaces + seccomp; no network; read-only toolchain.
 - Persistent workers: one `hic --worker` per (tool hash, platform).
-- Lockfile: `hi.lock` with source hashes, tool hashes, solver versions, target triples.
+- Packages: a `hi.pkg` manifest (`package(name, version)`, `require(name, version, path | git + commit | url + sha256)`, and in a workspace's manifest `workspace(cache)`, its store directory) per package and workspace; minimal version selection; fetched trees vendored into the CAS by tree digest; module `p::…` belongs to package `p` and is importable where `p` is required (implementation.md §6.2).
+- Lockfile: `hi.lock` with every package version read (source, tree digest, selection), source hashes, tool hashes, solver versions, target triples.
 - Provenance: SLSA v1.1 attestation in `.note.hilang.manifest`.
-- `hibuild` (`internal/build`): BUILD files are Starlark; `load("@std//rules:hi.bzl", ...)` resolves to an embedded prelude defining `hi_library`, `hi_binary` and `hi_test`, and `action(name, srcs, outs, cmd, env)` declares a sandboxed command. HILANG rules run on a persistent `hic --worker` per (hic digest, platform), started inside the sandbox and sent every source and importable module in its requests. The platform in each key is the target triple with the resolved CPU features. Outputs are materialized from the CAS by digest, so a workspace at another path gets the same keys and hits. `--remote` is a cache: REAPI v2 (`grpc://`) or the bazel-remote HTTP protocol (`http://`, `/ac/` + `/cas/`). `--remote-exec` (repeatable) sends actions to REAPI v2 Execution endpoints in turn: interchangeable workers. HILANG rules there run `hic --request`, the worker protocol as one command, with the executor's own hic. The executor must have the same hic digest, which a platform property pins. `hibuild serve --listen ADDR --root DIR` is such an endpoint: Capabilities, CAS, ByteStream, ActionCache and Execution, running actions in the Linux sandbox. Digests are BLAKE2b-256, carried as described in choices.md C7. Every binary embeds its action's provenance (build definition and builder, independent of the executor) under the manifest key `provenance`, and `himanifest verify` checks it. The Linux sandbox is a pivot_root into a directory holding only the declared inputs, with read-only `/usr` and devices, a private `/tmp`, an empty environment except the hashed variables, `no_new_privs` and a seccomp filter failing `socket(2)` for every family but `AF_UNIX` (amd64, arm64). Each provenance statement records what was enforced. A cache hit records only that this build observed no execution. Solvers in provenance are those the compilations reported using. `hi_library` `size` budgets bound the executable-section bytes of dependent binaries; other budget values are recorded in the library interface, not checked.
-- Release bundle: host `hi*` binaries, pinned solver/LLVM hashes, three Linux sysroots, freestanding startup and linker scripts for x86_64/aarch64/riscv64, the standard law library, and a reproducibility report.
+- `hibuild` (`internal/build`): BUILD files are Starlark; `load("@std//rules:hi.bzl", ...)` resolves to an embedded prelude defining `hi_library`, `hi_binary` and `hi_test`, `load("@p//dir:file.bzl", ...)` to a file of required package `p`, and `action(name, srcs, outs, cmd, env)` declares a sandboxed command. HILANG rules run on a persistent `hic --worker` per (hic digest, platform), started inside the sandbox and sent every source and importable module in its requests. The platform in each key is the target triple with the resolved CPU features. Outputs are materialized from the CAS by digest, so a workspace at another path gets the same keys and hits. `--remote` is a cache: REAPI v2 (`grpc://`) or the bazel-remote HTTP protocol (`http://`, `/ac/` + `/cas/`). `--remote-exec` (repeatable) sends actions to REAPI v2 Execution endpoints in turn: interchangeable workers. HILANG rules there run `hic --request`, the worker protocol as one command, with the executor's own hic. The executor must have the same hic digest, which a platform property pins. `hibuild serve --listen ADDR --root DIR` is such an endpoint: Capabilities, CAS, ByteStream, ActionCache and Execution, running actions in the Linux sandbox. Digests are BLAKE2b-256, carried as described in choices.md C7. Every binary embeds its action's provenance (build definition and builder, independent of the executor) under the manifest key `provenance`, and `himanifest verify` checks it. The Linux sandbox is a pivot_root into a directory holding only the declared inputs, with read-only `/usr` and devices, a private `/tmp`, an empty environment except the hashed variables, `no_new_privs` and a seccomp filter failing `socket(2)` for every family but `AF_UNIX` (amd64, arm64). Each provenance statement records what was enforced. A cache hit records only that this build observed no execution. Solvers in provenance are those the compilations reported using. `hi_library` `size` budgets bound the executable-section bytes of dependent binaries; other budget values are recorded in the library interface, not checked.
+- Release bundle (`hibuild release`, `internal/verify/release.go`): the host `hi*` binaries, the standard library sources with `std-manifest.json`, strictly verified x86-64 freestanding images (`.elf`, `.bin`, `.hex`), a reproducibility report, a CycloneDX 1.5 SBOM, a SLSA v1.1 provenance attestation over every artifact, and `SHA256SUMS`/`BLAKE2BSUMS`.
 
 ### 7.5 Complete tool inventory
 
@@ -1001,7 +1043,7 @@ Specialized tools (all MUST exist; each follows the CLI contract in §7.1):
 | `hiproto`, `hifair`, `hiagentsec`, `hitx` | protocol verification, fairness, agent security, transactions |
 | `hisynth`, `hishift`, `hidistributed`, `hiparse`, `hihls` | verified synthesis, distribution shift, distributed verification, parsers, HLS |
 
-Total: 55 tool binaries. The authoritative list is the audit table in `IMPLEMENTATION.md` §12.1; this table is an index.
+Total: 55 tool binaries. The authoritative list is `cmd/hi*` (`verify.DiscoverTools`); this table is an index.
 
 
 ---
@@ -1018,7 +1060,15 @@ The kernel is the only trusted component. It MUST implement:
 4. Effect-row well-formedness.
 5. Termination-metric validation.
 
-The kernel MUST be under 10,000 lines of Go and MUST NOT call an SMT solver.
+The kernel is exactly the code admission runs: every declaration reachable from `core.Check` (and `core.CheckAndDecode`). It MUST be under 10,000 lines of Go and MUST NOT call an SMT solver: no reachable code may use `internal/solver` or `os/exec`.
+
+**Trusted boundary.** Admission's verdict rests on checking alone (de Bruijn's criterion). What a search finds is recorded in the module as a certificate that admission (`core.Check`) checks, so a bug in a search can make the compiler reject a program but never make the kernel admit an invalid one:
+
+- Termination: the certificate is each recursive function's measure, its `decreases` metric — written in the source, or found by the measure search (`internal/core/termsearch.go`) and recorded by the elaborator. The kernel checks the measure (`termination.go`) and rejects a recursive function that records none; the pass driver records the measures of the functions a pass creates (certification, below).
+- Proof steps: a rewrite with a law, by a builtin's axioms or by unfolding a definition names the application it rewrites, and an unfolding also names the calls whose definitions its matches evaluate to select an arm. Choosing them (the first instance in the goal, smart unfolding, which calls evaluate) is the tactic's search (`tactics.go`); the kernel checks the named step, splits the goal over all the cases of the definition or axioms, and simplifies the result.
+- Arithmetic: the decision procedures produce certificates that the kernel replays (§8.2). Every arithmetic question admission asks — a verification condition, a comparison the simplification after a rewrite decides, the argument conditions of a law, the premises of a `have`, a decrease goal without a recorded proof, a resource bound's side conditions, an absurd dependent case, a representation hint's bounds — is settled by an obligation the module records, proving the question's goal under hypotheses among the question's (`internal/core/oracle.go`); a question no obligation settles is answered no where checking decides it, and fails where checking requires it. Certification (`CertifyAdmission`, `internal/core/certify_admission.go`) runs admission's checks with search, recording a certificate for each question it proves and a measure for each recursive function without one, until a run records nothing new; elaboration certifies the module it produces and the pass driver every module a pass rewrites. A module missing a certificate or a measure is rejected.
+
+**Measure.** The trusted base is computed, not listed (`internal/verify/tcb.go`). A conservative call graph over the module's packages, built with `go/types`, starts at the entry points: a reference to a function, method, type, variable or constant from a reachable declaration reaches it, whether called or used as a value; a package variable also reaches whatever any assignment anywhere stores in it; a method of a reachable type is reached when exported or when a reachable call goes through an interface method of its name; a package with reachable code runs its `init` functions. The size is the source lines of the reachable declarations — a function from `func` to its closing brace, a type, variable or constant specification whole, without doc comments; the standard library and third-party modules are not counted. It covers every check admission runs, wherever it is implemented — type, proof, linearity and termination checking, inductive families and positivity, coverage, effect rows, grades and resources, sessions and capabilities, verification-condition generation, the refinement logic, the builtins' axioms, lawful classes, certificate replay, wire decoding. Admission runs no search, so the searches lie outside it, with the rest of the code admission never runs: the tactics and decreasing_by scripts, the measure search, the arithmetic decision procedures (only their certificates' replay is inside), certification, encoding whole modules, the decoding entry points of the passes and tools, and proof erasure (`erase.go`), which the erasure pass's relation re-derives from the admitted module (§8.3). The conformance audit reports the measured size (`SEC-8.1`), and `TestKernelTrustedBaseReachesNoSolver` fails when a solver or process execution becomes reachable.
 
 ### 8.2 Solver integration
 
@@ -1029,9 +1079,9 @@ The kernel MUST be under 10,000 lines of Go and MUST NOT call an SMT solver.
 
 ### 8.3 Translation validation
 
-Every pass emitting IR MUST produce a `ReflCert` proving semantic preservation under the function precondition. Validator uses SMT with the same solver pair. Failure aborts compilation.
+Every pass emitting IR MUST produce a `ReflCert` whose claims justify its change under the function's facts. Each claim's proof payload is re-checked by the checker of its relation (for the backend's stages and machine code, value-graph proofs, `internal/vg`); a change no claim proves is recorded `unverified`, which `--strict` rejects.
 
-A `ReflCert` is a canonical-CBOR record with fields `version`, `function_hash`, `pass_name`, `before_ir`, `after_ir`, `precondition_hash`, `claims: []Claim`, `solver_certificates: []Hash`, `kernel_check: Hash`. Each `Claim` states an equivalence or refinement relation and carries its SMT proof certificate. The verifier rechecks every claim and the final hash chain before admitting the artifact.
+A `ReflCert` (`internal/cert`) is a canonical-CBOR record of a version, the function, the pass, the before and after IR digests, the precondition digest, its claims and its solver certificates. Each `Claim` names a relation, the before and after digests it relates, the solver, and the content address of its proof payload. `himanifest verify` re-checks every claim from the payloads the artifact embeds and recomputes the hash chain.
 
 ### 8.4 Test suites
 
@@ -1039,8 +1089,8 @@ A `ReflCert` is a canonical-CBOR record with fields `version`, `function_hash`, 
 |---|---|
 | `unit` | parser, elaborator, kernel, IR passes |
 | `golden` | source→IR→binary snapshots with hashes |
-| `execution` | native x86_64 ELF, QEMU aarch64/riscv64, Wasm/eBPF and freestanding images in ISA simulators with device models |
-| `differential` | custom semantic backend vs LLVM path vs direct emitter |
+| `execution` | native x86_64 ELF; aarch64/riscv64 under qemu-user and freestanding images under qemu-system where installed; x86-64 freestanding images in the built-in emulator with UART/IDT/exit device models; Wasm under node; eBPF in the built-in verifier and VM |
+| `differential` | custom semantic backend vs LLVM path; native code vs the reference interpreter on unoptimized MIR |
 | `property` | QuickCheck-style generators from refinements |
 | `metamorphic` | relations from §25.3 |
 | `fuzz` | structured parser/IR/ELF fuzzing |
@@ -1057,7 +1107,7 @@ Two builds from identical inputs and different parallelism MUST produce byte-ide
 
 ### 8.6 Domain-by-domain correctness and performance obligations
 
-Each row MUST have a dedicated test suite and a manifest grade report. `IMPLEMENTATION.md` section numbers are normative for the transformation text.
+Each row MUST have a dedicated test suite and a manifest grade report. `implementation.md` section numbers are normative for the transformation text.
 
 | § | Domain | Correctness obligation | Performance obligation / test |
 |---|---|---|---|
@@ -1116,6 +1166,7 @@ cmd/hi*/         55 standalone CLI binaries (one directory per tool)
 internal/
   backend/       custom semantic SSA backend (MIR/LIR), e-graph, PBQP/linear-scan regalloc, superoptimizer, encoders, machine-code validator
   build/         Starlark evaluation, action graph, Linux sandbox, CAS, REAPI v2
+  blobstore/     on-disk content-addressed blob store (local CAS, vendored packages, REAPI server store)
   bv/            BDD bit-vector equivalence solver
   cbor/          canonical RFC 8949 CBOR codec
   cert/          digest-bound proof and translation-validation certificates
@@ -1123,15 +1174,16 @@ internal/
   compiler/      driver, pass orchestration, external solver invocation
   core/          CORE AST, trusted kernel, elaboration, unification, QTT, effects, mid-end, proof checker
   dap/           DAP server (ptrace + DWARF 5 + manifest scopes)
-  domains/       80+ dedicated domain subpackages covering §§13–52
+  domains/       89 dedicated domain subpackages covering §§13–52
   hash/          BLAKE2b-256 content addressing
   ir/            shared IR wire envelopes
-  laws/          rewrite law catalog
   link/          deterministic linker
+  lint/          CORE lints with fix-its
   lsp/           LSP server
   pass/          pass framework and certificate interfaces
-  passes/        530-pass inventory, registry, and generator (passes.json)
-  presburger/    Fourier–Motzkin + Farkas + Omega-test solver
+  passes/        529-pass inventory, registry, and generator (passes.json)
+  pkgs/          packages: manifests, minimal version selection, vendoring, hi.lock
+  presburger/    Omega-test integer decision procedure
   query/         content-addressed query engine and CAS
   solver/        out-of-process Z3/cvc5 SMT-LIB2 client
   stdlib/        embedded stdlib indexer
@@ -1142,7 +1194,7 @@ internal/
 pkg/api/         embedding API for agent tooling
 pkg/hash/        BLAKE2b, canonical CBOR, Merkle helpers
 pkg/manifest/    artifact manifest and independent verifier
-std/             82 embedded HILANG standard library modules (*.hi)
+std/             89 embedded HILANG standard library modules (*.hi)
 benchmarks/      matched HILANG, C, and Rust benchmark kernels
 testdata/        corpora, cross-target programs, fuzz seeds
 ```
@@ -1191,6 +1243,8 @@ External tools (`z3`, `cvc5`, `llc`/`ld.lld`) are invoked as subprocesses rather
 | 12 | `hibuild`, relocatable CAS/REAPI, interchangeable workers, sandbox, lockfiles | hermetic distributed build with remote cache hits |
 | 13 | `hils`, `hidap`, `hitest`, `hidoc`, `hirepl`, `himanifest` | editor shows proof state and ghost variables end-to-end |
 | 14 | Full verification/performance gates, reliability grades in manifest, self-hosting | release manifests validate; compiler builds itself |
+
+Phase 14's self-hosting is staged. Stage `hi1` is the front end written in HILANG (`testdata/bootstrap/hi1`): UTF-8 validation and NFC normalization, the lexer and layout pass, the parser, and the canonical encoding of the concrete syntax tree (`internal/syntax.Encode`, including the BLAKE2b file hash) or of the syntax errors. The Go-built `hic` compiles it, and it MUST write byte for byte what `internal/syntax` writes, with the same exit status, for every source under `testdata` and `std`, for inputs that fail each way the front end can fail (invalid UTF-8, bad escapes, unterminated literals and comments, unbalanced delimiters, layout and parse errors), and for truncations of sources; `hiboot --verify` builds it with both rebuilt `hic` binaries and runs that differential on the tree. The elaborator, the kernel and the backend are not yet written in HILANG, so the compiler does not yet build itself: the conformance audit records SEC-10-SELFHOST as partial.
 
 ### 10.1 HI0 definition
 
@@ -1274,18 +1328,18 @@ hi_binary(
 ### 12.3 CLI transcript
 
 ```text
-$ hic --target x86_64-unknown-linux-gnu --emit=elf --opt=4 --solver=both -o tool search.hi
-checked  18 obligations (z3:18 cvc5:18 agreement:18)
-erased   4 proofs, 0 runtime bytes
-passes   530/530 validated
+$ hic --target x86_64-unknown-linux-gnu --emit=elf --opt=4 --solver=kernel -o tool testdata/search.hi
+hic: compiled 1 file(s)
+  testdata/search.hi -> elf (6 obligations)
+  passes: 26 transformed, 51 checked, 15 domain, 437 declined, 0 unverified
 ```
 
 ### 12.4 Definition of fully implemented
 
 HILANG is fully implemented when:
 
-1. All 530 named passes (20 frontend + 510 mid-end/post-link) are implemented and produce checked validation certificates; until then the manifest records each unimplemented pass as declined.
-2. All nine target triples produce runnable binaries.
+1. All 529 named passes (20 frontend + 509 mid-end/post-link) are implemented and produce checked validation certificates; until then the manifest records each unimplemented pass as declined.
+2. All ten target triples of §5.1 produce runnable binaries.
 3. Every acceptance test in §10 passes.
 4. `himanifest verify` succeeds on every released binary.
 5. No emitted binary contains GC, RC, write barriers, finalizers, or safepoints.
@@ -1300,7 +1354,7 @@ HILANG is fully implemented when:
 The authoritative pass list is the union of (a) `docs/spec/implementation.md` §4.3 rows of the form `| F<n> | \`name\` | … |` and (b) rows in §4.4 and §§13–52 whose first column is a backtick-quoted pass name. The compiler MUST:
 
 1. Generate `passes.json` by parsing those tables (canonical JSON, sorted by name): `go generate ./internal/passes` writes `internal/passes/passes.json`, which the registry embeds, and `docs/reference/pass-classification.md`; a test re-parses the document and requires both to be current.
-2. Verify the count: 20 frontend passes + 510 mid-end/post-link passes = **530** total.
+2. Verify the count: 20 frontend passes + 509 mid-end/post-link passes = **529** total.
 3. Implement each pass according to its relation (§4.3) and the transformation text in `docs/spec/implementation.md`; a pass without an implementation is declined with that reason, never reported as run.
 4. Attach a checked validation certificate to every pass result that transformed, checked or analysed the module.
 5. Record declines and unverified results with reasons in the manifest.
@@ -1325,19 +1379,24 @@ The library is HILANG source (the directory `std/`, embedded in the compiler): m
 
 | Module | Contents |
 |---|---|
-| `std::prelude` | opens `bool nat int option result eq ord list fin vect io` |
+| `std::prelude` | opens `bool nat int option result eq ord list fin vect io float` |
 | `std::bool`, `std::nat`, `std::int` | connectives; `pred monus minNat maxNat isEven`; `abs signum minInt maxInt clamp` with result refinements; semiring/ring/order laws as theorems |
 | `std::option`, `std::result` | `Option a`, `Result e a` and their combinators |
-| `std::eq`, `std::ord` | classes `Eq` (default `ne`) and `Ord extends Eq` (defaults `lt ge gt`); instances for Int, Nat, Bool; `maxOf minOf`; order laws |
-| `std::list` | `List a`: `length map filter foldl foldr append reverse head sum anyOf allOf elem insertSorted sort take dropFirst replicate compose occurrences isSorted`; `Eq (List a)`; laws `append_nil append_assoc length_append`, `map_fusion` (an `@[law]` the optimizer applies), `sort_permutes sort_sorted` |
+| `std::eq`, `std::ord` | lawful classes `Eq` (default `ne`; laws `eq_refl eq_symm eq_trans ne_eq`) and `Ord extends Eq` (defaults `lt ge gt`; laws `le_total le_trans le_antisymm lt_def ge_def gt_def`); instances for Int, Nat, Bool, Char (and `Eq String`), each proving the laws; `maxOf minOf`; Int order lemmas |
+| `std::list` | `List a`: `length map filter foldl foldr append reverse head sum anyOf allOf elem insertSorted sort take dropFirst replicate compose occurrences isSorted`; `Eq (List a)`; laws at every element type `append_nil append_assoc length_append map_append length_map foldr_append filter_append`, `map_fusion` (an `@[law]` the optimizer applies at any type), `sort_permutes` (every `Eq` and `Ord`) and `sort_sorted` (every lawful `Ord`, from `le_total` and `le_trans`); `eqList` proves the `Eq` laws from its element's |
 | `std::fin`, `std::vect` | `Fin n`; `Vect n a`: `vhead vtail` (non-empty by type) `vmap vsum vtoList` |
-| `std::array`, `std::string`, `std::stream` | element-typed arrays `Array a` (`replicate zeros size at update`, Int sums), bounds-checked; UTF-8 byte strings; generator streams (`Gen s`, `takeGen nth from`) |
+| `std::array`, `std::stream` | element-typed arrays `Array a` (`replicate zeros size at update`, Int sums), bounds-checked; generator streams (`Gen s`, `takeGen nth from`) |
+| `std::char` | `Char` (a Unicode scalar value): `code fromCode isScalar replacement`, ASCII classes and case mapping, `isWhitespace digitValue utf8Width toString` |
+| `std::string` | UTF-8 byte strings: `byteLength byteAt concat slice equals isEmpty`; lossy decoding `decodeAt foldChars chars charCount isValidUtf8`; the linear `Builder` (`builder addByte addString addChar addInt build`, amortized O(1) appends in place) with `fromChar fromChars showInt`; `parseInt` (exact over Int, None outside it); `startsWith endsWith indexOf contains` (Rabin–Karp), `split lines trim trimStart trimEnd join`; byte order `compare` and `Ord String`; laws of length, bytes, concatenation, slicing and parsing |
+| `std::hash`, `std::hashmap` | lawful class `Hash extends Eq` (`hashOf`, law `hash_eq`: equal values hash alike; instances Int, Nat, Bool, Char, String; deterministic wyhash v4 `hashWord hashBytes`); `HashMap k v`: open addressing with linear probing at most 7/8 full, backward-shift removal, each slot's full hash cached: `empty size isEmpty lookup lookupOr member insert remove fold toList keys values fromList`, updated in place when used linearly |
+| `std::vec` | growable vectors `Vec a` (one buffer, doubling): `empty size capacity isEmpty push get getOr set last dropLast clear reserve pushAll fromList toList foldl map append`, updated in place when used linearly; laws `size_empty size_push get_push_last` |
 | `std::effects` | effects `State Exn Counter Trace Atom Contract AgentAction` and handlers `runState runCounter catchExn ignoreTrace degradeContract allowActions` |
-| `std::io` | the native effect `Io` (`write writeInt read readAll`); its default handler at the entry makes direct system calls through a static standard-output buffer (choices.md C12). The class `Display a` (`display : Int -> a -> () ! {Io}`) with instances for String, Int, Nat, Bool and `List a`; `print println eprint eprintln` take any `Display` value and are specialised to its instance (no dictionary, no indirect call). Functions: `print println eprint eprintln readStdin readAllStdin` |
+| `std::io` | the native effect `Io` (`write writeInt writeChar read readAll poll`, and `open close put stat unlink rename mkdir readDir args environ clock sleep exit` behind std::os); its default handler at the entry makes direct system calls — Linux natively, WASI preview1 on Wasm — through a static standard-output buffer (choices.md C18). The class `Display a` (`display : Int -> a -> () ! {Io}`) with instances for String, Int, Nat, Bool, Char and `List a`; `print println eprint eprintln` take any `Display` value and are specialised to its instance (no dictionary, no indirect call). Functions: `print println eprint eprintln readStdin readAllStdin` |
+| `std::os` | files (`openRead createFile openAppend closeFile writeString readToEnd readFile writeFile appendFile fileSize isDirectory isFile exists modifiedTime removeFile removeDir renamePath createDir listDir`), the command line (`arguments programName`), the environment (`environment lookupEnv`), clocks (`now monotonic`), `sleepNanos sleepMillis exitWith`; failures are `Result IoError a` (`IoError`: `NotFound PermissionDenied AlreadyExists IsADirectory NotADirectory DirectoryNotEmpty BadDescriptor NoSpace InvalidArgument OtherError`, codes the Linux errno numbers on every target) |
 | `std::math` | classes `Semigroup Monoid Group Ring` with Int instances and their laws; `mpower power gcd isqrt` (`isqrt n * isqrt n ≤ n` proved); `power_zero`, `power_one`, `gcd_zero_*` |
-| `std::verify` | e-graph laws (`law add_zero` …) the optimizer uses in a program importing the module; lemmas for proofs |
+| `std::verify` | e-graph laws (`@[law] theorem add_zero` …) the optimizer uses in a program importing the module; lemmas for proofs |
 | `std::platform` | popcount/clz/ctz, atomics, float conversions and square root over the target intrinsics |
-| `std::persistent` | persistent maps (path-copying search trees); laws `lookup_insert insert_insert`; the measured family `Persistent DS M` with class `Measured` (instances `sizeMeasured totalMeasured`, monoid laws), smart constructor `bin`, `pinsert plookup pmeasure`; effect `Persist` (update histories the §34.3 checks read) |
+| `std::persistent` | `PMap v`: persistent maps from Int keys, big-endian Patricia tries (shape fixed by the key set, depth ≤ 64, one path copied per update; ascending folds): `empty singleton insert insertWith lookup lookupOr member delete adjust bindings isEmpty foldBindings entries entryKeys entryValues fromEntries unionLeft mapValues`, laws `lookup_empty lookup_insert insert_insert`; the measured family `Persistent DS M` (a Patricia trie from Int to Int whose branches cache their measure, combined in key order) with class `Measured` (instances `sizeMeasured totalMeasured`, monoid laws), smart constructor `bin`, `pinsert plookup pmeasure pmeasureBelow remeasure`, laws `plookup_pinsert pmeasure_bin`; `PVec a`: radix-balanced persistent vectors (leaves of 32 elements under 4-way inner nodes, a tail of the last 1–32): `vempty vsize vget vgetOr vpush vset vpop vlast vpushAll vfromList vtoList vfoldl`; effect `Persist` (update histories the §34.3 checks read) |
 | `std::bitemporal` | `Bitemporal T V Tx` histories of `Fact`s, newest record first; `asOf validAt bitemporalAt` return the distinct types `Valid T`, `Tx T` and `Option T`; erasure laws `bitemporal_asOf bitemporal_validAt` |
 | `std::codec` | class `Codec` (instances `plainCodec deltaCodec rleCodec`, each with its proved round trip); the family `Compressed T C`; `Column` with `store storeDelta storeRle values columnSum columnCountBelow` and their laws |
 | `std::table` | `Table Row` over structure rows; `select project sumBy joinOn` and the fused loops `selectSumBy selectProject` with the fusion laws |
@@ -1366,12 +1425,20 @@ The library is HILANG source (the directory `std/`, embedded in the compiler): m
 | `std::parallel` | pipeline workloads: `Op Device Link Reshard Workload` and layouts `Sharding` |
 | `std::consensus` | `Consensus FaultModel Guarantee` (`Crash Byzantine`, `Agreement`): `replicas faults quorum decides crashSafe byzantineSafe`; quorum-intersection laws |
 | `std::transaction` | `Transaction Isolation Policy` (levels `Serializable Snapshot ReadCommitted ReadUncommitted`, policies `Abort Wait`) over persistent maps: `commit andThen`; laws `commit_empty commit_andThen read_own_write` |
+| `std::task` | structured task trees `Tree` (`Work Par Scope`) and their meaning `run`: `live` gives every scope its token of three Shared words (cancellation flag, failure count, task-local value) before anything runs, so a scope reaches its own token and its nested scopes' through the tree; `cancelled taskLocal`; graded cancellation past a scope's failure budget |
+| `std::float`, `std::vector`, `std::field` | `Display Float`, the shortest round-tripping decimal (Schubfach, choices.md C14); whole-array maps, zips, folds and sums that `vector-fuse` fuses into one loop; the prime field F_p, p = 2^61 − 1, of `@[zk]` and `@[ivc]` circuits |
+| `std::ffi`, `std::bpf`, `std::sbi` | C pointers and the byte buffers HILANG lends C (choices.md C21); eBPF program contexts, maps and the helpers behind the native effect `Bpf` (C19); the SBI v2.0 calls of `riscv64-unknown-none-elf` (C15) |
+| `std::genref`, `std::heap`, `std::pmem`, `std::lens`, `std::refcap` | generational references (a stale read exits 79); heaps of one-word cells with separation-logic specifications; persistent memory and crash consistency; lawful lenses; Pony-style reference capabilities |
+| `std::stm`, `std::ledger`, `std::dataflow`, `std::pim` | software transactional memory over `Shared` words; ledgers of linear assets; timely and differential dataflow graphs; processing-in-memory placement |
+| `std::ad`, `std::snn`, `std::quantum`, `std::analog`, `std::embedded`, `std::hw` | forward-mode differentiation (`jvp`) of `@[grad]` functions; spiking neural networks; programs over linear qubits; hybrid analog/mixed-signal models; synchronous dataflow, reactors, intermittent task chains and floating-point error specifications; the HLS (`@[hls]`) and CGRA (`@[cgra]`) targets |
+| `std::secure`, `std::tee`, `std::protocol`, `std::privacy`, `std::shader` | secure-compilation components and trust boundaries; enclave interfaces; Dolev–Yao protocol models and their implementations; differential-privacy releases and budgets; GPU shaders over typed coordinate frames |
+| `std::driver`, `std::replay`, `std::debuginfo`, `std::codegen`, `std::synth` | device register maps, MMIO windows and protocol state machines; deterministic record and replay; optimization records for debugging optimized code; learned code-generation advice the compiler validates; synthesis problems from examples, sketches and grammars |
 
 Every module outside the library opens `std::prelude` implicitly; the module attribute `@[no_prelude]` opts out (bootstrap and freestanding code). `@[open] import p` makes the names of `p` (and of what it opened) usable unqualified, below the module's own declarations and the builtins; a short name two opened modules both define must be qualified. A module keeps only the library declarations it reaches (by reference, instance resolution or a proof's citation), so a program that uses nothing from the library elaborates to exactly the CORE — and the binary — it would without it. Imported declarations, the library's included, are linked under their qualified names and re-certified with the importing module, so its manifest carries their certificates. Operations are resolved by name across a program: a program that imports `std::effects` or `std::session` does not declare operations of the same names.
 
 ## Appendix C — Coverage matrix for core sections
 
-| `IMPLEMENTATION.md` section | Specification section |
+| `implementation.md` section | Specification section |
 |---|---|
 | §0–§1 goals/axioms | §0, §2.6, §4.5 |
 | §2 research foundation | §0.6, §2.6–2.11, §8.6 |

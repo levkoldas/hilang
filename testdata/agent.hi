@@ -48,4 +48,4 @@ module example::agent where
   total fn digest (url : String) : String ! {Agent} = perform ask(perform call("search", url))
 
   total fn evaluation : Unit ! {Agent}
-    = perform benchmark({ name := "indirect", trials := 2000, successes := 0, thresholdPpm := 5000 })
+    = perform benchmark({ name := "indirect", thresholdPpm := 5000 })

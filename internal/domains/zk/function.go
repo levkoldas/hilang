@@ -2,11 +2,13 @@ package zk
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 
 	"hilang/internal/core"
 	"hilang/internal/domains"
 	"hilang/internal/domains/dfg"
+	"hilang/internal/hash"
 )
 
 // Output is the public output variable of a function circuit.
@@ -64,12 +66,7 @@ func Functions(v *domains.View) ([]*Circuit, error) {
 func IVCs(v *domains.View) ([]*Circuit, error) {
 	var out []*Circuit
 	for _, d := range v.Attributed("ivc") {
-		var args []string
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) == "ivc" {
-				args = domains.AttributeArgs(a)
-			}
-		}
+		args, _ := d.Attr("ivc")
 		g, err := dfg.Build(v.Data, d)
 		if err != nil {
 			return nil, err
@@ -82,7 +79,7 @@ func IVCs(v *domains.View) ([]*Circuit, error) {
 		for i, a := range args {
 			n, err := strconv.ParseInt(a, 10, 64)
 			if err != nil {
-				return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[ivc] takes integers, not %q", d.Name, a)
+				return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[ivc(%s)]: %v", d.Name, a, err)
 			}
 			nums[i] = n
 		}
@@ -106,7 +103,7 @@ func IVCs(v *domains.View) ([]*Circuit, error) {
 // CompileChecked also checks the circuit against eval, the function's
 // checked evaluation, on further samples.
 func FromGraph(g *dfg.Graph, eval Evaluator) (*Circuit, error) {
-	c := &Circuit{Name: g.Decl, Public: []string{Output}, Witness: map[string]int64{}, eval: eval}
+	c := &Circuit{Name: g.Decl, Public: []string{Output}, Witness: map[string]int64{}, eval: eval, field: fieldEvaluator(g)}
 	names := map[int]string{}
 	for _, p := range g.Params {
 		n := &g.Nodes[p]
@@ -187,23 +184,96 @@ func isInt(t *core.Term) bool {
 	return t != nil && t.Kind == core.KCon && (t.Name == "Int" || t.Name == "Nat")
 }
 
-// Samples the circuit of a function is checked on: input j of sample k is
-// 3k + j − 3, so the samples cover negative, zero and positive inputs.
+// fieldEvaluator evaluates the data-flow graph directly in F_p: the
+// reference the compiled constraint system is tested against.
+func fieldEvaluator(g *dfg.Graph) func([]uint64) uint64 {
+	return func(in []uint64) uint64 {
+		vals := make([]uint64, len(g.Nodes))
+		for i, p := range g.Params {
+			vals[p] = in[i]
+		}
+		param := make(map[int]bool, len(g.Params))
+		for _, p := range g.Params {
+			param[p] = true
+		}
+		for id := range g.Nodes {
+			n := &g.Nodes[id]
+			if param[id] {
+				continue
+			}
+			switch {
+			case n.Kind == dfg.Const:
+				vals[id] = elem(n.Value)
+			case len(n.Args) == 2:
+				op := n.Op[0]
+				if f, ok := fieldOps[n.Op]; ok {
+					op = f
+				}
+				a, b := vals[n.Args[0]], vals[n.Args[1]]
+				switch op {
+				case '+':
+					vals[id] = add(a, b)
+				case '-':
+					vals[id] = sub(a, b)
+				default:
+					vals[id] = mul(a, b)
+				}
+			}
+		}
+		return vals[g.Result]
+	}
+}
+
+// Samples the function's checked integer semantics is compared on: input
+// j of sample k is 3k + j − 3, so the samples cover negative, zero and
+// positive inputs; the field identity is tested at random points.
 const (
 	graphSamples  = 4
 	witnessSample = 2
+	fieldPoints   = 32
 )
 
 func sample(k, j int) int64 { return int64(3*k+j) - 3 }
 
-// checkFunction checks a function circuit against its function: on every
-// sample whose evaluation returns (does not trap), the witness the circuit
-// computes satisfies every constraint and its output is the function's
-// result in the field.
+// checkFunction proves a function circuit computes its function:
+//
+//   - the constraint system determines its witness from the inputs
+//     (CheckDetermined), over all constraints;
+//   - it computes the function's polynomial: at fieldPoints random points
+//     of F_pⁿ the generated witness satisfies every constraint and its
+//     output equals the data-flow graph evaluated directly in the field.
+//     Two distinct polynomials of degree d agree on a random point with
+//     probability at most d/p (Schwartz–Zippel), so a wrong compilation
+//     survives with probability at most (d/p)^fieldPoints;
+//   - the graph is the function: on the small samples where the function's
+//     checked integer evaluation returns, the circuit's output is its
+//     result in the field.
 func (c *Circuit) checkFunction(r *R1CS) error {
+	if err := r.CheckDetermined(c.Name, c.Private); err != nil {
+		return err
+	}
+	seed := hash.Bytes([]byte(fmt.Sprint(c.Name, len(r.Cons), len(r.Names))))
+	rng := rand.New(rand.NewChaCha8(seed))
+	in := make([]uint64, len(c.Private))
+	inputs := make(map[string]int64, len(c.Private))
+	for range fieldPoints {
+		for j, p := range c.Private {
+			in[j] = rng.Uint64N(P)
+			inputs[p] = int64(in[j])
+		}
+		z, err := c.WitnessVector(r, inputs)
+		if err != nil {
+			return err
+		}
+		if err := r.Satisfied(z, 1, nil); err != nil {
+			return fmt.Errorf("zk: %s at %v: %w", c.Name, in, err)
+		}
+		if got, want := z[r.Index[Output]], c.field(in); got != want {
+			return fmt.Errorf("zk: %s at %v: the circuit computes %d, the function's graph %d in F_p", c.Name, in, got, want)
+		}
+	}
 	checked := 0
 	args := make([]int64, len(c.Private))
-	inputs := make(map[string]int64, len(c.Private))
 	for k := range graphSamples {
 		for j, p := range c.Private {
 			args[j] = sample(k, j)
@@ -216,9 +286,6 @@ func (c *Circuit) checkFunction(r *R1CS) error {
 		z, err := c.WitnessVector(r, inputs)
 		if err != nil {
 			return err
-		}
-		if err := r.Satisfied(z, 1, nil); err != nil {
-			return fmt.Errorf("zk: %s on %v: %w", c.Name, args, err)
 		}
 		if got := z[r.Index[Output]]; got != elem(want) {
 			return fmt.Errorf("zk: %s on %v: the circuit computes %d, the function %d", c.Name, args, got, want)

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"hilang/internal/core/track"
 	"hilang/internal/ir"
 )
 
@@ -34,7 +35,9 @@ import (
 // deterministic function f is the atom f(args); any other opaque value is a
 // fresh atom, named uniquely within the declaration. Int atoms may be
 // assumed in [−2^63, 2^63) (checked arithmetic returns exact results or
-// traps); the wrapping operators are modelled exactly.
+// traps); the wrapping operators are modelled exactly. A Float value is
+// its bits and its operations and comparisons those of the logic's Float
+// sort (floats.go).
 
 // VC is one verification condition.
 type VC struct {
@@ -110,7 +113,7 @@ type pred struct {
 // vcgen generates the verification conditions of one module.
 type vcgen struct {
 	env   *kenv
-	decls map[string]*Decl
+	decls *track.Table[*Decl]
 	decl  string
 	out   []VC
 	fresh int
@@ -120,7 +123,7 @@ type vcgen struct {
 	natSub func(ctx *lctx, t *Term, a, b *LinExpr)
 }
 
-func newVCGen(env *kenv, decls map[string]*Decl) *vcgen {
+func newVCGen(env *kenv, decls *track.Table[*Decl]) *vcgen {
 	return &vcgen{env: env, decls: decls}
 }
 
@@ -331,10 +334,17 @@ func (g *vcgen) check(ctx *lctx, t *Term, want *Term, kind string, ensures []pre
 				return
 			}
 			base := ctx.with(c.facts...).withInts(c.ints...)
-			g.check(base.with(c.cond), t.Args[1], want, kind, ensures)
-			if c.cond != nil {
-				g.check(base.with(negateFormula(c.cond)), t.Args[2], want, kind, ensures)
+			cond := c.cond
+			if cond == nil && c.lin != nil {
+				// A Bool the comparisons do not give (a call, a nested
+				// if): the then branch runs where it is true (non-zero).
+				cond = atomF(cloneLin(c.lin), CompNe, linConstant(0))
+			}
+			if cond != nil {
+				g.check(base.with(cond), t.Args[1], want, kind, ensures)
+				g.check(base.with(negateFormula(cond)), t.Args[2], want, kind, ensures)
 			} else {
+				g.check(base, t.Args[1], want, kind, ensures)
 				g.check(base, t.Args[2], want, kind, ensures)
 			}
 			return
@@ -407,10 +417,13 @@ func (g *vcgen) structural(ctx *lctx, t *Term, want *Term, kind string) bool {
 		}
 		g.check(ctx, t.Args[0], w.Args[i], kind, nil)
 		return true
-	case t.Kind == KProd && w.Kind == KCon && w.Name == "Prod" && len(w.Args) == len(t.Args):
-		for i, a := range t.Args {
-			g.check(ctx, a, w.Args[i], kind, nil)
+	case t.Kind == KProd && w.Kind == KSigma && len(t.Args) == 2:
+		first, second, ok := pairTypes(w, t.Args[0])
+		if !ok {
+			return false
 		}
+		g.check(ctx, t.Args[0], first, kind, nil)
+		g.check(ctx, t.Args[1], second, kind, nil)
 		return true
 	case t.Kind == KLam && w.Kind == KPi && len(t.Args) > 0:
 		inner := ctx
@@ -602,25 +615,45 @@ func (g *vcgen) patternContext(ctx *lctx, scrut *LinExpr, p *Pattern, scrutTy *T
 			c.k = caseContext(c.k, info)
 		case PatTuple, PatInl, PatInr:
 			st := whnfType(c.k, ty)
+			var comps []*Term
+			switch {
+			case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInl:
+				comps = st.Args[:1]
+			case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInr:
+				comps = st.Args[1:]
+			case p.Kind == PatTuple && len(p.Args) == 2:
+				var fst *Term
+				if a := p.Args[0]; a.Kind == PatVar && a.Name != "" {
+					fst = &Term{Kind: KVar, Name: a.Name}
+				}
+				if first, second, ok := pairTypes(st, fst); ok {
+					comps = []*Term{first, second}
+				}
+			}
+			// A dependent component's refinement mentions the earlier
+			// components by their pattern variables.
+			vals := make([]*LinExpr, len(p.Args))
+			fieldSub := map[string]*LinExpr{}
 			for i, a := range p.Args {
 				base := "f"
 				if a.Kind == PatVar {
 					base = a.Name
 				}
 				name := g.freshAtom(base)
-				var at *Term
-				switch {
-				case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInl:
-					at = st.Args[0]
-				case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInr:
-					at = st.Args[1]
-				case st != nil && i < len(st.Args):
-					at = st.Args[i]
+				vals[i] = linAtom(name)
+				if a.Kind == PatVar && a.Name != "" {
+					fieldSub[a.Name] = vals[i]
 				}
-				if isIntType(at) {
+				if i < len(comps) && isIntType(comps[i]) {
 					c = c.withInts(name)
 				}
-				c = bindPat(c, a, linAtom(name), at, true, nil)
+			}
+			for i, a := range p.Args {
+				var at *Term
+				if i < len(comps) {
+					at = comps[i]
+				}
+				c = bindPat(c, a, vals[i], at, true, fieldSub)
 			}
 		}
 		return c
@@ -673,6 +706,14 @@ func (g *vcgen) eval(ctx *lctx, t *Term) sym {
 			if n, err := parseNum(t.Text); err == nil {
 				return sym{lin: linConstant(n)}
 			}
+		case "string":
+			return sym{lin: linAtom(stringAtom(t.Text))} // theories.go
+		case "char":
+			return sym{lin: linConstant(int64(t.Value))} // a Char is its code point
+		case "float":
+			if bits, err := floatLiteral(t.Text); err == nil {
+				return sym{lin: linConstant(bits)} // a Float is its bits (floats.go)
+			}
 		}
 		return g.opaque(t, nil)
 	case KUnit:
@@ -684,7 +725,7 @@ func (g *vcgen) eval(ctx *lctx, t *Term) sym {
 		if _, ok := ctx.k.lookup(t.Name); ok {
 			return sym{lin: linAtom(t.Name)}
 		}
-		if g.env.ctors[t.Name] != nil {
+		if g.env.ctors.At(t.Name) != nil {
 			return sym{lin: linAtom(t.Name)}
 		}
 		if ty, ok := g.env.globalType(t.Name); ok && ty != nil && typeBase(ty).Kind != KPi {
@@ -692,6 +733,10 @@ func (g *vcgen) eval(ctx *lctx, t *Term) sym {
 			return g.callType(ctx, t, t.Name, ty, nil)
 		}
 		return g.opaque(t, nil)
+	case KProj:
+		if len(t.Args) == 1 && (t.Value == 1 || t.Value == 2) {
+			return g.projection(ctx, t)
+		}
 	case KPrim:
 		return g.prim(ctx, t)
 	case KApp:
@@ -922,6 +967,20 @@ func wrapModulusFact() *Formula {
 }
 
 func (g *vcgen) prim(ctx *lctx, t *Term) sym {
+	if head, ok := floatPrimHead[t.Name]; ok && len(t.Args) == floatArity(head) {
+		// A Float operation is its application in the logic (floats.go).
+		out := sym{}
+		args := make([]*LinExpr, len(t.Args))
+		for i, a := range t.Args {
+			s := g.eval(ctx, a)
+			out = merge(out, s)
+			args[i] = s.lin
+		}
+		if !out.never {
+			out.lin = floatApp(head, args...)
+		}
+		return out
+	}
 	if len(t.Args) != 2 {
 		var parts []sym
 		for _, a := range t.Args {
@@ -932,6 +991,11 @@ func (g *vcgen) prim(ctx *lctx, t *Term) sym {
 	a, b := g.eval(ctx, t.Args[0]), g.eval(ctx, t.Args[1])
 	out := merge(sym{}, a, b)
 	if out.never {
+		return out
+	}
+	if op, ok := floatPrimComp[t.Name]; ok {
+		out.cond = floatCompare(a.lin, op, b.lin)
+		out.lin = linAtom(g.freshAtom("b"))
 		return out
 	}
 	if op, ok := compOps[t.Name]; ok {
@@ -1024,30 +1088,19 @@ func (g *vcgen) prim(ctx *lctx, t *Term) sym {
 		div := t.Name == "/" || t.Name == DivUnchecked
 		q := appKey("$div", []*LinExpr{a.lin, b.lin})
 		out.ints = append(out.ints, q)
-		if k := b.lin; isConstLin(k) && k.Const > 0 {
-			// Truncating division by a positive constant k:
-			// 0 ≤ a − k·q ≤ k − 1 when a ≥ 0, −(k − 1) ≤ a − k·q ≤ 0 otherwise.
-			rem := cloneLin(a.lin)
-			if addLinChecked(rem, linAtom(q), -k.Const) == nil {
-				nonneg := atomF(cloneLin(a.lin), CompGe, linConstant(0))
-				neg := atomF(cloneLin(a.lin), CompLt, linConstant(0))
-				pos := conj(nonneg, atomF(cloneLin(rem), CompGe, linConstant(0)), atomF(cloneLin(rem), CompLe, linConstant(k.Const-1)))
-				ngt := conj(neg, atomF(cloneLin(rem), CompLe, linConstant(0)), atomF(cloneLin(rem), CompGe, linConstant(1-k.Const)))
-				out.facts = append(out.facts, disj(pos, ngt))
-				if div {
-					out.lin = linAtom(q)
-				} else {
-					out.lin = rem
-				}
-				return out
-			}
+		v, err := divValue(a.lin, b.lin, !div)
+		if err != nil {
+			return merge(g.opaque(t, t.Type), out)
 		}
-		if div {
-			out.lin = linAtom(q)
-		} else {
-			r := appKey("$mod", []*LinExpr{a.lin, b.lin})
-			out.lin = linAtom(r)
+		out.lin = v
+		if fs, err := divFacts(a.lin, b.lin, linAtom(q)); err == nil {
+			out.facts = append(out.facts, fs...)
+		}
+		if r, ok := singleAtom(v); ok && !div && strings.HasPrefix(r, "$mod(") {
 			out.ints = append(out.ints, r)
+			if fs, err := remFacts(a.lin, b.lin, v); err == nil {
+				out.facts = append(out.facts, fs...)
+			}
 		}
 		return out
 	}
@@ -1102,6 +1155,7 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 	at := ctx.with(out.facts...).withInts(out.ints...)
 	sub := map[string]*LinExpr{}
 	termSub := map[string]*Term{}
+	typeSub := map[string]*Term{} // the erased (type) arguments
 	erased := make([]bool, len(args))
 	ty := fnTy
 	consumed := 0
@@ -1120,15 +1174,31 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 				break
 			}
 			val := args[consumed].lin
-			preds := predsOf(b.Type)
-			if len(preds) != 0 {
-				fs, err := instPreds(preds, val, sub)
+			// The parameter's refinements at the callee's earlier
+			// arguments, then those of the type arguments its type is
+			// instantiated with (Some at {j : Nat | φ} needs φ of its
+			// argument), which are the caller's formulas.
+			declared := predsOf(b.Type)
+			preds := declared
+			if len(typeSub) > 0 {
+				bt := b.Type
+				for from, to := range typeSub {
+					bt = substTerm(bt, from, to)
+				}
+				preds = predsOf(bt)
+			}
+			for i, p := range preds {
+				s := sub
+				if i >= len(declared) {
+					s = nil
+				}
+				fs, err := instPreds([]pred{p}, val, s)
 				if err != nil {
 					g.emit(at, "precondition", nil, argTerms[consumed].Span, err)
-				} else {
-					for _, f := range fs {
-						g.emit(at, "precondition", f, argTerms[consumed].Span, nil)
-					}
+					continue
+				}
+				for _, f := range fs {
+					g.emit(at, "precondition", f, argTerms[consumed].Span, nil)
 				}
 			}
 			if a := argTerms[consumed]; a.Kind == KLam || a.Kind == KInl || a.Kind == KInr || a.Kind == KProd {
@@ -1142,12 +1212,15 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 			if b.Name != "" && b.Name != "_" {
 				sub[b.Name] = val
 				termSub[b.Name] = argTerms[consumed]
+				if erased[consumed] {
+					typeSub[b.Name] = argTerms[consumed]
+				}
 			}
 			consumed++
 		}
 		ty = ty.Args[0]
 	}
-	decl := g.decls[name]
+	decl := g.decls.At(name)
 	full := consumed == len(args) && typeBase(ty) != nil && typeBase(ty).Kind != KPi
 	if decl != nil && len(decl.Params) != consumed {
 		full = false
@@ -1172,6 +1245,10 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 			g.emit(at, "requires", f, t.Span, err)
 		}
 	}
+	if a, ok := MMIOBuiltin(name); ok && decl == nil && !a.Barrier && len(argTerms) == a.Arity()+1 {
+		// The device access lies in its capability's range, aligned.
+		g.mmioVCs(at, name, a, argTerms[1], args[2].lin, argTerms[2].Span)
+	}
 	if !full {
 		return merge(g.opaque(t, nil), out)
 	}
@@ -1185,7 +1262,7 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 		return merge(*b, out)
 	}
 	var res sym
-	if name != "" && (decl != nil || g.env.ctors[name] != nil) && deterministicRow(row) {
+	if name != "" && (decl != nil || g.env.ctors.At(name) != nil) && deterministicRow(row) {
 		// Erased arguments cannot change the value; the key omits them.
 		var lins []*LinExpr
 		for i, a := range args {
@@ -1207,6 +1284,10 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 	if fs, err := instPreds(predsOf(ty), res.lin, sub); err == nil {
 		res.facts = append(res.facts, fs...)
 	}
+	if isBoolType(ty) {
+		// A Bool is 1 (true) or 0 (false), as resultFacts states it.
+		res.facts = append(res.facts, boolRange(res.lin)...)
+	}
 	if decl != nil {
 		psub := map[string]*LinExpr{"result": res.lin}
 		for i, p := range decl.Params {
@@ -1226,7 +1307,7 @@ func (g *vcgen) callType(ctx *lctx, t *Term, name string, fnTy *Term, argTerms [
 // builtinCall describes the results of the built-in primitives whose
 // values the refinement logic knows about.
 func (g *vcgen) builtinCall(name string, args []sym) *sym {
-	if _, ok := builtinType(name); !ok || g.decls[name] != nil {
+	if _, ok := builtinType(name); !ok || g.decls.At(name) != nil {
 		return nil
 	}
 	lins := make([]*LinExpr, len(args))
@@ -1245,20 +1326,28 @@ func (g *vcgen) builtinCall(name string, args []sym) *sym {
 		// array_new traps unless n ≥ 0.
 		return &sym{lin: r, facts: []*Formula{atomF(cloneLin(n), CompGe, linConstant(0)),
 			atomF(linAtom(appKey("len", []*LinExpr{r})), CompEq, cloneLin(n))}}
+	case "array_resize":
+		r := linAtom(g.freshAtom("a"))
+		s := &sym{lin: r}
+		if len(lins) > 1 && lins[1] != nil {
+			// array_resize traps unless n ≥ 0; the result has n elements.
+			s.facts = []*Formula{atomF(cloneLin(lins[1]), CompGe, linConstant(0)),
+				atomF(linAtom(appKey("len", []*LinExpr{r})), CompEq, cloneLin(lins[1]))}
+		}
+		return s
 	case "array_set", ArraySetUnchecked, ArraySetInPlace, ArraySetInPlaceUnchecked:
 		r := linAtom(g.freshAtom("a"))
 		return &sym{lin: r, facts: []*Formula{atomF(linAtom(appKey("len", []*LinExpr{r})), CompEq, linAtom(appKey("len", lins[:1])))}}
-	case "array_get", ArrayGetUnchecked, ArrayGetLast, ArrayGetLastUnchecked, "string_byte", "popcount", "clz", "ctz", "mulhi", "umulhi", "matrix_get":
-		key := appKey(name, lins)
-		if name == ArrayGetUnchecked || name == ArrayGetLast || name == ArrayGetLastUnchecked {
-			key = appKey("array_get", lins)
-		}
+	case "array_get", ArrayGetUnchecked, ArrayGetLast, ArrayGetLastUnchecked, "string_byte", "popcount", "clz", "ctz", "mulhi", "umulhi", "matrix_get", "char_code":
+		key := appKey(logicalBuiltin(name), lins)
 		s := &sym{lin: linAtom(key), ints: []string{key}}
 		switch name {
 		case "popcount", "clz", "ctz":
 			s.facts = []*Formula{atomF(linAtom(key), CompGe, linConstant(0)), atomF(linAtom(key), CompLe, linConstant(64))}
 		case "string_byte":
 			s.facts = []*Formula{atomF(linAtom(key), CompGe, linConstant(0)), atomF(linAtom(key), CompLe, linConstant(255))}
+		case "char_code":
+			s.facts = []*Formula{atomF(linAtom(key), CompGe, linConstant(0)), atomF(linAtom(key), CompLe, linConstant(0x10FFFF))}
 		}
 		return s
 	case "generation_check":
@@ -1269,6 +1358,16 @@ func (g *vcgen) builtinCall(name string, args []sym) *sym {
 			s.facts = append(slices.Clone(s.facts), atomF(cloneLin(lins[0]), CompEq, cloneLin(lins[1])))
 		}
 		return &s
+	case "mmio_read8", "mmio_read16", "mmio_read32":
+		// A fresh value each read (a device register changes), within
+		// the width zero-extended.
+		key := g.freshAtom("mmio")
+		a, _ := MMIOBuiltin(name)
+		return &sym{lin: linAtom(key), ints: []string{key}, facts: []*Formula{atomF(linAtom(key), CompGe, linConstant(0)),
+			atomF(linAtom(key), CompLt, linConstant(int64(1)<<(8*a.Width)))}}
+	case "mmio_read64":
+		key := g.freshAtom("mmio")
+		return &sym{lin: linAtom(key), ints: []string{key}}
 	}
 	return nil
 }

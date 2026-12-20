@@ -8,15 +8,15 @@ const MaxOpt = 4
 // alwaysStages run at every optimization level: lowering, the checks, the
 // representation and memory lowering, and code generation.
 var alwaysStages = []string{
-	stageBuild, stageFlow, stageCT, stageNoAlloc, stageAndNot, stageOverflow, stageSSA, stageTypes,
+	stageBuild, stageTailCalls, stageFlow, stageCT, stageNoAlloc, stageBPFStack, stageAndNot, stageOverflow, stageSSA, stageTypes,
 	stageRegions, stageReclaimDrop, stageReclaimRegion, stageReclaimAlign, stageReclaimImplicit,
-	stageLower, stageLayout, stageRegalloc, stageSize, stageLIR, stageEncode, stageCFProtect,
+	stageTestBranch, stageLower, stageLayout, stageRegalloc, stageSize, stageLIR, stageEncode, stageCFProtect,
 }
 
 // optimizeStages are the stages of Optimize (opt ≥ 1).
 var optimizeStages = []string{
 	stageCFG, stageVector, stageSCCP, stageRanges, stageMemory, stageAegraph, stageCalls,
-	stageIndvars, stageUnroll, stageDCE, stageInline, stagePipeline, stageSchedule,
+	stageIndvars, stageUnroll, stageDCE, stageInline, stagePipeline, stageSchedule, stageCallSummary,
 }
 
 // StagesAt returns the stages Emit runs at optimization level opt: the

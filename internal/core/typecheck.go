@@ -7,13 +7,13 @@ import (
 	"hilang/internal/ir"
 )
 
-// The kernel's bidirectional type checker (IMPLEMENTABLE-SPEC.md §2.3).
+// The kernel's bidirectional type checker (specification.md §2.3).
 // check(Γ, e, A) pushes a known type into λ, let, if, match, injections
 // and pairs; everywhere else it synthesizes and compares by subsumption:
-// definitional equality (NbE, nbe.go), universe cumulativity
-// (Type u ≤ Type v for u ≤ v), Never below every type, and the bases of
-// refinement types (the refinements themselves are verification
-// conditions, vcgen.go).
+// definitional equality (NbE, nbe.go), subeffecting on function types
+// (subArrow), universe cumulativity (Type u ≤ Type v for u ≤ v), Never
+// below every type, and the bases of refinement types (the refinements
+// themselves are verification conditions, vcgen.go).
 //
 // Universes: Type u : Type (u+1); Prop and SProp : Type 0. A Π whose
 // codomain is a proposition is a proposition (Prop is impredicative);
@@ -53,10 +53,73 @@ func subsumes(k *kenv, got, want *Term) bool {
 	return false
 }
 
+// subArrow decides subeffecting between function types (SUBSUME): got
+// may stand where want is expected when, binder by binder, the
+// multiplicities and implicitness agree, want's domain may stand for
+// got's (contravariance), got's latent row is included in want's
+// (Γ ⊢ ρ₁ ≤ ρ₂, rowIncludes) and got's codomain may stand for want's.
+// Every position other than an arrow compares by definitional equality,
+// so refinements and the arguments of type constructors stay invariant.
+// The relation is structural, so the check stays syntax-directed and
+// decidable. A function's representation does not depend on its row:
+// the evidence translation follows the closures that reach each call
+// (evidence.go), not their declared rows, so a use at a larger row needs
+// no coercion in CORE; the larger row only over-approximates what the
+// call performs.
+func subArrow(k *kenv, got, want *Term) bool {
+	g, w := whnfType(k, unwrapComputation(got)), whnfType(k, unwrapComputation(want))
+	gb, gr, ok := piHead(g)
+	wb, wr, ok2 := piHead(w)
+	if !ok || !ok2 || g.Kind != KPi || w.Kind != KPi {
+		return false
+	}
+	if gb.Mult != wb.Mult || gb.Implicit != wb.Implicit || gb.Instance != wb.Instance {
+		return false
+	}
+	if !rowIncludes(latentRow(w), latentRow(g)) || !withinType(k, wb.Type, gb.Type) {
+		return false
+	}
+	// The codomains, under one binder of want's domain whose name is
+	// free in neither arrow.
+	name := wb.Name
+	if gb.Name != wb.Name {
+		base := wb.Name
+		if !named(base) {
+			base = gb.Name
+		}
+		if named(base) {
+			name = alphaFresh(base, g, w, nil)
+			if named(gb.Name) {
+				gr = substTerm(gr, gb.Name, &Term{Kind: KVar, Name: name})
+			}
+			if named(wb.Name) {
+				wr = substTerm(wr, wb.Name, &Term{Kind: KVar, Name: name})
+			}
+		}
+	}
+	inner := k
+	if named(name) {
+		inner = k.bind(name, wb.Type, wb.Mult)
+	}
+	return withinType(inner, gr, wr)
+}
+
+// named reports whether a binder name binds anything.
+func named(name string) bool { return name != "" && name != "_" }
+
+// withinType is the subtyping of a position inside a function type:
+// definitional equality, or subeffecting when both are arrows.
+func withinType(k *kenv, got, want *Term) bool {
+	return defEqIn(k, got, want) || subArrow(k, got, want)
+}
+
 func mismatch(k *kenv, t, got, want *Term) error {
 	g, w := whnfType(k, unwrapComputation(got)), whnfType(k, unwrapComputation(want))
 	if g != nil && w != nil && g.Kind == KType && w.Kind == KType {
 		return typeError(t.Span, "universe inconsistency: %s has type %s, which is not contained in %s", t, g, w)
+	}
+	if g != nil && w != nil && g.Kind == KCap && w.Kind == KCap {
+		return typeError(t.Span, "%s: %s", t, capMismatch(k, g, w))
 	}
 	return typeError(t.Span, "expected %s but found %s", unwrapComputation(want), unwrapComputation(got))
 }
@@ -114,11 +177,19 @@ func check(k *kenv, t *Term, want *Term) (*Term, error) {
 			return w, nil
 		}
 	case KProd:
-		if prod := whnfType(k, w); prod != nil && prod.Kind == KCon && prod.Name == "Prod" && len(prod.Args) == len(t.Args) {
-			for i, a := range t.Args {
-				if _, err := check(k, a, prod.Args[i]); err != nil {
-					return nil, err
-				}
+		// The constructor of a dependent pair: the second component's
+		// type has the first component for the binder.
+		if sigma := whnfType(k, w); len(t.Args) == 2 && sigma != nil && sigma.Kind == KSigma {
+			first, _, ok := pairTypes(sigma, nil)
+			if !ok {
+				return nil, typeError(t.Span, "malformed Σ type %s", sigma)
+			}
+			if _, err := check(k, t.Args[0], first); err != nil {
+				return nil, err
+			}
+			_, second, _ := pairTypes(sigma, t.Args[0])
+			if _, err := check(k, t.Args[1], second); err != nil {
+				return nil, err
 			}
 			return w, nil
 		}
@@ -197,6 +268,9 @@ func checkMatch(k *kenv, t *Term, want *Term) (*Term, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkElimination(k, t, scrutTy, want); err != nil {
+		return nil, err
+	}
 	for _, c := range t.Cases {
 		inner, absurd, err := patternContext(k, c.Pattern, unwrapComputation(scrutTy), t.Args[0])
 		if err != nil {
@@ -225,7 +299,7 @@ func patternContext(k *kenv, p *Pattern, scrutTy *Term, scrut *Term) (*kenv, boo
 	case PatWildcard, PatLiteral:
 		return k, false, nil
 	case PatCtor:
-		if k.ctorInfo[p.Name] == nil {
+		if k.ctorInfo.At(p.Name) == nil {
 			if len(p.Args) == 0 && (p.Name == "()" || p.Name == "Unit" || p.Name == "true" || p.Name == "false") {
 				return k, false, nil
 			}
@@ -255,27 +329,42 @@ func patternContext(k *kenv, p *Pattern, scrutTy *Term, scrut *Term) (*kenv, boo
 		return inner, ci.absurd, nil
 	case PatInl, PatInr, PatTuple:
 		st := whnfType(k, scrutTy)
-		var parts []*Term
+		var parts, subs []*Term
 		switch {
-		case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind != PatTuple:
+		case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind != PatTuple && len(p.Args) == 1:
 			if p.Kind == PatInl {
 				parts = st.Args[:1]
 			} else {
 				parts = st.Args[1:]
 			}
-		case st != nil && st.Kind == KCon && st.Name == "Prod" && p.Kind == PatTuple:
-			parts = st.Args
+			subs = []*Term{nil}
+		case st != nil && st.Kind == KSigma && p.Kind == PatTuple && len(p.Args) == 2:
+			// The second component's type has the first component for
+			// the binder: the variable the pattern binds it to, or the
+			// scrutinee's projection.
+			var fst *Term
+			if scrut != nil {
+				subs = []*Term{{Kind: KProj, Value: 1, Args: []*Term{scrut}}, {Kind: KProj, Value: 2, Args: []*Term{scrut}}}
+				fst = subs[0]
+			} else {
+				subs = []*Term{nil, nil}
+			}
+			if a := p.Args[0]; a.Kind == PatVar && a.Name != "" {
+				fst = &Term{Kind: KVar, Name: a.Name, Span: a.Span}
+			}
+			first, second, ok := pairTypes(st, fst)
+			if !ok {
+				return nil, false, typeError(p.Span, "malformed Σ type %s", st)
+			}
+			parts = []*Term{first, second}
 		default:
 			return nil, false, typeError(p.Span, "pattern %s does not match a value of type %s", patternShape(p), scrutTy)
-		}
-		if len(p.Args) > len(parts) {
-			return nil, false, typeError(p.Span, "pattern has %d components, the type %d", len(p.Args), len(parts))
 		}
 		inner := k
 		for i, a := range p.Args {
 			var absurd bool
 			var err error
-			inner, absurd, err = patternContext(inner, a, parts[i], nil)
+			inner, absurd, err = patternContext(inner, a, parts[i], subs[i])
 			if err != nil || absurd {
 				return inner, absurd, err
 			}
@@ -346,8 +435,10 @@ func infer(k *kenv, t *Term) (*Term, error) {
 		return nil, typeError(t.Span, "unbound variable %s", t.Name)
 	case KLit:
 		switch t.Name {
-		case "string", "char":
+		case "string":
 			return con("String"), nil
+		case "char":
+			return con("Char"), nil
 		case "bool":
 			return boolType(), nil
 		case "float":
@@ -422,7 +513,12 @@ func infer(k *kenv, t *Term) (*Term, error) {
 			return nil, err
 		}
 		return s.term(), nil
-	case KGrade, KRow, KSess, KCap:
+	case KCap:
+		if err := checkCapType(k, t); err != nil {
+			return nil, err
+		}
+		return &Term{Kind: KType}, nil
+	case KGrade, KRow, KSess:
 		return &Term{Kind: KType}, nil
 	case KLam:
 		if len(t.Binds) == 0 || len(t.Args) == 0 {
@@ -517,41 +613,42 @@ func infer(k *kenv, t *Term) (*Term, error) {
 		if first == nil {
 			first = con("Never")
 		}
+		if err := checkElimination(k, t, scrutTy, first); err != nil {
+			return nil, err
+		}
 		out := cloneTerm(first)
 		out.Effect, out.Grade = row, grade
 		return out, nil
 	case KProd:
-		if len(t.Args) < 2 {
-			return nil, typeError(t.Span, "product needs two components")
+		if len(t.Args) != 2 {
+			return nil, typeError(t.Span, "a pair has two components, not %d", len(t.Args))
 		}
-		out := &Term{Kind: KCon, Name: "Prod"}
-		for _, a := range t.Args {
-			ty, err := infer(k, a)
-			if err != nil {
-				return nil, err
-			}
-			out.Args = append(out.Args, unwrapComputation(ty))
+		first, err := infer(k, t.Args[0])
+		if err != nil {
+			return nil, err
 		}
-		return out, nil
+		second, err := infer(k, t.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		return pairType(unwrapComputation(first), unwrapComputation(second)), nil
 	case KProj:
-		if len(t.Args) != 1 || t.Value == 0 {
-			return nil, typeError(t.Span, "projection requires an index")
+		if len(t.Args) != 1 || (t.Value != 1 && t.Value != 2) {
+			return nil, typeError(t.Span, "a projection takes component 1 or 2 of a pair")
 		}
 		ty, err := infer(k, t.Args[0])
 		if err != nil {
 			return nil, err
 		}
 		ty = whnfType(k, unwrapComputation(ty))
-		switch {
-		case ty != nil && ty.Kind == KCon && ty.Name == "Prod" && int(t.Value) <= len(ty.Args):
-			return ty.Args[t.Value-1], nil
-		case ty != nil && ty.Kind == KSigma && len(ty.Binds) > 0:
-			if t.Value == 1 {
-				return ty.Binds[0].Type, nil
-			}
-			return substTerm(ty.Args[0], ty.Binds[0].Name, &Term{Kind: KProj, Value: 1, Args: t.Args}), nil
+		first, second, ok := pairTypes(ty, &Term{Kind: KProj, Value: 1, Args: t.Args})
+		if !ok {
+			return nil, typeError(t.Span, "cannot project %s, which is not a Σ type", ty)
 		}
-		return nil, typeError(t.Span, "cannot project %s", ty)
+		if t.Value == 1 {
+			return first, nil
+		}
+		return second, nil
 	case KPerform:
 		return inferPerform(k, t)
 	case KHandle:
@@ -563,7 +660,7 @@ func infer(k *kenv, t *Term) (*Term, error) {
 			return nil, err
 		}
 		if len(t.Args) > 1 && t.Args[1].Kind == KVar {
-			if _, ok := k.globals[t.Args[1].Name]; !ok {
+			if _, ok := k.globals.Get(t.Args[1].Name); !ok {
 				return nil, typeError(t.Span, "unknown handler %s", t.Args[1].Name)
 			}
 		}
@@ -688,6 +785,9 @@ func infer(k *kenv, t *Term) (*Term, error) {
 		}
 		return sum, nil
 	case KPrim:
+		if isAuthorityPrim(t.Name) {
+			return inferAuthorityPrim(k, t)
+		}
 		if ty, ok, err := inferPrim(k, t); ok || err != nil {
 			return ty, err
 		}
@@ -707,12 +807,16 @@ func infer(k *kenv, t *Term) (*Term, error) {
 				return nil, err
 			}
 			out := cloneTerm(unwrapComputation(ty))
-			out.Effect = rowUnion(ty.Effect, Row{Labels: []string{"atom<L>"}})
+			out.Effect = rowUnion(ty.Effect, atomicRow)
 			return out, nil
 		}
 		return unitType(), nil
 	case KTick:
-		return unitType(), nil
+		// `tick e` is e, charged one unit of cost (the elaborator's grade).
+		if len(t.Args) != 1 {
+			return nil, typeError(t.Span, "tick takes one computation")
+		}
+		return infer(k, t.Args[0])
 	}
 	return nil, typeError(t.Span, "kernel does not recognize term kind %s", t.Kind)
 }
@@ -721,7 +825,7 @@ func infer(k *kenv, t *Term) (*Term, error) {
 // builtin (Type 0) or a data family, whose telescope types the arguments
 // dependently.
 func inferTypeCon(k *kenv, t *Term) (*Term, error) {
-	if info := k.data[t.Name]; info != nil {
+	if info := k.data.At(t.Name); info != nil {
 		if len(t.Args) != len(info.tele) {
 			return nil, typeError(t.Span, "%s takes %d arguments, given %d", t.Name, len(info.tele), len(t.Args))
 		}
@@ -738,7 +842,7 @@ func inferTypeCon(k *kenv, t *Term) (*Term, error) {
 		return info.sort, nil
 	}
 	if !isBuiltinTypeName(t.Name) {
-		if g, ok := k.globals[t.Name]; !ok || g == nil {
+		if g, ok := k.globals.Get(t.Name); !ok || g == nil {
 			return nil, typeError(t.Span, "unknown type constructor %s", t.Name)
 		}
 	}
@@ -789,9 +893,7 @@ func inferApp(k *kenv, t *Term) (*Term, error) {
 		if hasOpenRow(paramTy) {
 			// Row variables are instantiated from the argument's rows.
 			if at, err := infer(k, t.Args[i]); err == nil {
-				if err := rowInstantiation(paramTy, at, rows); err != nil {
-					return nil, typeError(t.Args[i].Span, "%v", err)
-				}
+				rowInstantiation(paramTy, at, rows)
 				paramTy = substRows(paramTy, rows)
 			}
 		}
@@ -804,6 +906,9 @@ func inferApp(k *kenv, t *Term) (*Term, error) {
 		grade = gradeSeq(grade, argTy.Grade)
 		current = result
 		i++
+	}
+	if err := checkRowBounds(rows, k.native.At); err != nil {
+		return nil, typeError(t.Span, "%v", err)
 	}
 	out := substRows(cloneTerm(current), rows)
 	out.Effect, out.Grade = rowSubst(row, rows), grade

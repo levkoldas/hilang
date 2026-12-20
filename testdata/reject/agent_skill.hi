@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=12 message="skill autopay needs capability money, which is not approved"
 module example::agent_skill where
   @[open] import std::agent
 

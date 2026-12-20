@@ -3,37 +3,65 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"hash/maphash"
 
+	"hilang/internal/hash"
 	"hilang/internal/ir"
 )
 
 // Decoder keeps the last decoded CORE program for one pass pipeline. The
-// incoming payloads and returned ModuleData must be treated as immutable.
-// Use DecodeData when an independently owned tree is needed.
+// returned ModuleData is shared with later decodes and must be treated as
+// immutable. Use DecodeData when an independently owned tree is needed.
+//
+// Decoding is incremental by content: a declaration whose encoding is
+// byte-identical to one of the last program's is neither validated nor
+// decoded again, and the new program shares its decoded tree. Decoding a
+// declaration is a function of its bytes alone (a CBOR item is
+// self-delimiting and declFromMap reads nothing outside it), so the shared
+// tree is exactly what decoding it again would produce.
 type Decoder struct {
-	input  []byte
-	fields [][]byte // the raw key/value pairs of the last program
+	last   []byte    // the payload last decoded or matched (Decode's identity check)
+	addr   hash.Hash // its verified content address, or zero (decodeAddressed)
+	fields [][]byte  // the raw key/value pairs of the last program
 	module *ModuleData
+	decls  []decodedDecl // the last program's declarations, in order
+	// byRaw indexes decls by a hash of their encoding, built on the first
+	// declaration a decode does not find at its position.
+	byRaw map[uint64]int
 }
 
-// Decode reuses the last program only if the payload's fields are
-// byte-identical to it.
-func (d *Decoder) Decode(data []byte) (*ModuleData, error) {
-	if n := len(d.input); n != 0 {
-		if len(data) == n && &data[0] == &d.input[0] {
-			return d.module, nil
-		}
-		if d.matchesFields(data) {
-			d.input = data
-			return d.module, nil
-		}
+// decodedDecl is one declaration of the last program: its encoding (a
+// slice of the decoder's copy of that program's payload) and its tree.
+type decodedDecl struct {
+	raw    []byte
+	decl   Decl
+	digest hash.Hash // hash.Bytes(raw), once declDigests computed it
+}
+
+var declSeed = maphash.MakeSeed()
+
+// decodeAddressed is Decode for a payload whose content address h was
+// just verified against its bytes. It recognises the last program by its
+// address, never by memory, and compares declarations with its own copy
+// of the last payload, so changes to any payload's bytes after the call
+// cannot make it reuse a tree those bytes no longer encode.
+func (d *Decoder) decodeAddressed(data []byte, h hash.Hash) (*ModuleData, error) {
+	if d.module != nil && d.addr == h && h != (hash.Hash{}) {
+		return d.module, nil
 	}
-	md, err := decodeData(data, d)
-	if err != nil {
-		return nil, err
+	return d.decode(data, h)
+}
+
+func (d *Decoder) decode(data []byte, h hash.Hash) (*ModuleData, error) {
+	if d.module == nil || !d.matchesFields(data) {
+		md, err := decodeData(bytes.Clone(data), d)
+		if err != nil {
+			return nil, err
+		}
+		d.module = &md
 	}
-	d.input, d.module = data, &md
-	return &md, nil
+	d.last, d.addr = data, h
+	return d.module, nil
 }
 
 // matchesFields reports whether data is a map of exactly the remembered
@@ -57,9 +85,37 @@ func (d *Decoder) matchesFields(data []byte) bool {
 	return r.off == len(data)
 }
 
-// rememberFields records ranges from the validated tape, without walking
-// the nested payload twice when a new program is decoded.
-func (d *Decoder) rememberFields(root wireValue) {
+// knownDecl is the index of the last program's declaration whose encoding
+// begins data at position i of the declarations or at the position after
+// the last one reused (cursor), or -1. A CBOR item is self-delimiting, so
+// an encoding that prefixes data is the item there.
+func (d *Decoder) knownDecl(data []byte, i, cursor int) int {
+	for _, k := range [2]int{i, cursor} {
+		if k < len(d.decls) && bytes.HasPrefix(data, d.decls[k].raw) {
+			return k
+		}
+	}
+	return -1
+}
+
+// declWithRaw is the index of the last program's declaration encoded as
+// raw, or -1.
+func (d *Decoder) declWithRaw(raw []byte) int {
+	if d.byRaw == nil {
+		d.byRaw = make(map[uint64]int, len(d.decls))
+		for k := range d.decls {
+			d.byRaw[maphash.Bytes(declSeed, d.decls[k].raw)] = k
+		}
+	}
+	if k, ok := d.byRaw[maphash.Bytes(declSeed, raw)]; ok && bytes.Equal(d.decls[k].raw, raw) {
+		return k
+	}
+	return -1
+}
+
+// remember records the decoded program's fields and declarations from
+// the validated tape, without walking the nested payload twice.
+func (d *Decoder) remember(root wireValue, md *ModuleData) {
 	clear(d.fields)
 	d.fields = d.fields[:0]
 	r := root.reader
@@ -69,6 +125,36 @@ func (d *Decoder) rememberFields(root wireValue) {
 		d.fields = append(d.fields, r.data[start:stop])
 		k = next
 	}
+	decls := make([]decodedDecl, 0, len(md.Decls))
+	if v := (wireMap{root}).lookup("decls"); len(md.Decls) > 0 {
+		i := 0
+		for item := range v.values {
+			start, stop := r.items[item.index].offset, r.items[item.next().index].offset
+			dd := decodedDecl{raw: r.data[start:stop], decl: md.Decls[i]}
+			if k, ok := r.reused[item.index]; ok {
+				dd.digest = d.decls[k].digest
+			}
+			decls = append(decls, dd)
+			i++
+		}
+	}
+	d.decls, d.byRaw = decls, nil
+}
+
+// declDigests are the content digests of the last program's
+// declarations, in order: equal digests are equal encodings, hence equal
+// decoded trees. A declaration shared with an earlier program keeps the
+// digest computed then.
+func (d *Decoder) declDigests() []hash.Hash {
+	out := make([]hash.Hash, len(d.decls))
+	for i := range d.decls {
+		dd := &d.decls[i]
+		if dd.digest == (hash.Hash{}) {
+			dd.digest = hash.Bytes(dd.raw)
+		}
+		out[i] = dd.digest
+	}
+	return out
 }
 
 // DecodeData decodes a CORE/ELAB module payload.
@@ -79,23 +165,21 @@ func DecodeData(data []byte) (ModuleData, error) {
 func decodeData(data []byte, cache *Decoder) (ModuleData, error) {
 	r := borrowCBOR(data)
 	defer r.release()
-	v, err := r.document()
+	var v wireValue
+	var err error
+	if cache == nil {
+		v, err = r.document()
+	} else {
+		v, err = r.moduleDocument(cache)
+	}
 	if err != nil {
 		return ModuleData{}, err
 	}
 	md, err := moduleFromMap(v)
 	if err == nil && cache != nil {
-		cache.rememberFields(v)
+		cache.remember(v, &md)
 	}
 	return md, err
-}
-
-// Decode decodes an ir.Module payload, verifying its IR layer.
-func Decode(m ir.Module) (ModuleData, error) {
-	if m.IR != ir.CORE && m.IR != ir.ELAB {
-		return ModuleData{}, fmt.Errorf("core: module IR %s is not CORE/ELAB", m.IR)
-	}
-	return DecodeData(m.Data)
 }
 
 func moduleFromMap(v wireValue) (ModuleData, error) {
@@ -116,7 +200,7 @@ func moduleFromMap(v wireValue) (ModuleData, error) {
 	if md.Spans, err = wireSlice(m.lookup("spans"), "spans", spanFromMap); err != nil {
 		return md, err
 	}
-	if md.Decls, err = wireSlice(m.lookup("decls"), "decls", declFromMap); err != nil {
+	if md.Decls, err = wireSlice(m.lookup("decls"), "decls", moduleDecl); err != nil {
 		return md, err
 	}
 	if md.Obligations, err = wireSlice(m.lookup("obligations"), "obligations", obligationFromMap); err != nil {
@@ -348,6 +432,9 @@ func termFromMap(v wireValue) (*Term, error) {
 }
 
 func bindingFromMap(v wireValue) (*Binding, error) {
+	if isNull(v) {
+		return nil, nil
+	}
 	m, err := asMap(v, "binding")
 	if err != nil {
 		return nil, err
@@ -581,6 +668,9 @@ func formulaFromMap(v wireValue) (*Formula, error) {
 	if f.Text, err = fieldString(m, "text"); err != nil {
 		return nil, err
 	}
+	if f.Var, err = fieldString(m, "var"); err != nil {
+		return nil, err
+	}
 	if s := m.lookup("span"); !isNull(s) {
 		if f.Span, err = spanFromMap(s); err != nil {
 			return nil, err
@@ -731,6 +821,15 @@ func diagnosticFromMap(v wireValue) (Diagnostic, error) {
 		}
 	}
 	return d, nil
+}
+
+// moduleDecl decodes one of the module's declarations, or shares the
+// last program's tree of one whose encoding the tape skipped as unchanged.
+func moduleDecl(v wireValue) (Decl, error) {
+	if k, ok := v.reader.reused[v.index]; ok {
+		return v.reader.known.decls[k].decl, nil
+	}
+	return declFromMap(v)
 }
 
 func declFromMap(v wireValue) (Decl, error) {

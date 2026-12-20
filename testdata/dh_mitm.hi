@@ -1,0 +1,17 @@
+// expect-error: E.PASS kernel-code=domain-protocol line=14 message="B#3 ends run(exp(g, x#1, y#3)) with no distinct earlier begin"
+module example::dh_mitm where
+  @[open] import std::protocol
+
+  /// Plain Diffie–Hellman claiming agreement and secrecy: nothing
+  /// authenticates the shares, so the active attacker completes B's run
+  /// with a share A never agreed on (dy-adversary-check rejects the end
+  /// event with the attack), or answers with its own share g^e and learns
+  /// the key.
+  total fn plain : SecurityProtocol
+    = { fresh := Cons "x" (Cons "y" Nil), longterm := Nil, known := Nil,
+        secrets := Cons (Exp (Exp (Name "g") (Name "x")) (Name "y")) Nil,
+        roles := Cons { name := "A", steps := Send (Exp (Name "g") (Name "x")) (Recv (Exp (Name "g") (Name "y")) (Begin "run" (Exp (Exp (Name "g") (Name "x")) (Name "y")) Stop)) }
+                 (Cons { name := "B", steps := Recv (Exp (Name "g") (Name "x")) (Send (Exp (Name "g") (Name "y")) (End "run" (Exp (Exp (Name "g") (Name "x")) (Name "y")) Stop)) } Nil) }
+
+  total fn models (u : Unit) : Unit ! {CryptoProtocol}
+    = perform verify(plain)

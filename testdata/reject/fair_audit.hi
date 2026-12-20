@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-fair line=12 message="audit: 40 decisions certify a parity gap of at most 0.762 with confidence 0.9500, not"
 module example::fair_audit where
   @[open] import std::list
   @[open] import std::dist

@@ -31,9 +31,19 @@ func Defunctionalize(md ModuleData) (ModuleData, int, error) {
 		globals: map[string]*closure{},
 		arities: map[int]bool{},
 		partial: map[partialKey]*closure{},
+		entries: map[int]bool{},
 	}
 	out := md
 	out.Decls = append([]Decl(nil), md.Decls...)
+	// The closure ABI (closureabi.go): exported functions with closure
+	// parameters get their wrappers; another object's are declarations
+	// only, their code being that object's.
+	d.splitClosureExports(&out)
+	for i := range out.Decls {
+		if decl := &out.Decls[i]; decl.Kind == "fn" && slices.Contains(decl.Modifiers, ModifierExtern) && passesClosures(decl) {
+			decl.Body, decl.Clauses = nil, nil
+		}
+	}
 	for i := range out.Decls {
 		if out.Decls[i].Kind == "fn" {
 			d.fns[out.Decls[i].Name] = &out.Decls[i]
@@ -78,14 +88,24 @@ func Defunctionalize(md ModuleData) (ModuleData, int, error) {
 	if created == 0 {
 		return out, 0, nil
 	}
+	entries := d.closureEntries()
 	applies, err := d.applyFunctions()
 	if err != nil {
 		return md, 0, err
 	}
 	out.Decls = append(out.Decls, d.dataDecl())
 	out.Decls = append(out.Decls, applies...)
+	out.Decls = append(out.Decls, entries...)
 	return out, created, nil
 }
+
+// FnDataName is the data type of defunctionalized closures, and
+// FnOpaque the type of a closure field whose value's type is not known (a
+// word that may hold an address of any kind).
+const (
+	FnDataName = fnDataName
+	FnOpaque   = "Fn%opaque"
+)
 
 const (
 	fnDataName  = "Fn%"
@@ -94,16 +114,20 @@ const (
 )
 
 // closure is one constructor of Fn%: a lambda with its captured variables,
-// a top-level function used as a value, or a partial application of
-// another closure.
+// a top-level function used as a value, a partial application of another
+// closure, or a closure another object passed in by the closure ABI
+// (imported: fields code% and env%; closureabi.go).
 type closure struct {
-	name   string
-	fields []string // bound by the constructor's pattern
-	arity  int      // arguments still expected
-	lambda *Term    // lambda closures: the rewritten lambda
-	global string   // top-level function closures
-	base   *closure // partial applications: the applied closure
-	caps   []string // partial applications: captured argument fields
+	name     string
+	fields   []string // bound by the constructor's pattern
+	types    []*Term  // each field's type; nil where it is not known
+	arity    int      // arguments still expected
+	lambda   *Term    // lambda closures: the rewritten lambda
+	global   string   // top-level function closures
+	base     *closure // partial applications: the applied closure
+	caps     []string // partial applications: captured argument fields
+	imported bool
+	row      Row // imported closures: the declared row of their type
 }
 
 type partialKey struct {
@@ -117,6 +141,7 @@ type defunc struct {
 	globals  map[string]*closure
 	partial  map[partialKey]*closure
 	arities  map[int]bool // argument counts of apply% functions to emit
+	entries  map[int]bool // argument counts of closure ABI entries to emit
 }
 
 // Only membership matters to defunctionalization. A shadowing binder
@@ -267,10 +292,15 @@ func (d *defunc) term(t *Term, scope *defuncScope) (*Term, error) {
 			}
 		}
 		sort.Strings(fields)
-		c := d.newClosure(&closure{fields: fields, arity: len(t.Binds), lambda: &lam})
+		c := d.newClosure(&closure{fields: fields, types: occurrenceTypes(&lam, fields), arity: len(t.Binds), lambda: &lam})
 		return construct(c, fields), nil
 	case KApp:
 		if len(t.Args) == 0 {
+			return t, nil
+		}
+		if _, ok := CFunctionTarget(t); ok {
+			// c_function f names a top-level function, not a value: its
+			// C-callable wrapper is the backend's (ffi.go).
 			return t, nil
 		}
 		edit := defuncEdit{t: t}
@@ -288,6 +318,15 @@ func (d *defunc) term(t *Term, scope *defuncScope) (*Term, error) {
 		head := t.Args[0]
 		if head.Kind == KVar && d.isGlobalFn(head.Name, scope) {
 			if fn := d.fns[head.Name]; len(args) == len(fn.Params) || hasImplicit(fn) {
+				if passesClosures(fn) {
+					// Each closure argument crosses as the address of
+					// its closure ABI entry and itself (closureabi.go).
+					for _, k := range ClosureParams(fn) {
+						if k > 0 {
+							d.entries[k], d.arities[k] = true, true
+						}
+					}
+				}
 				return edit.term(), nil
 			}
 			return d.applyCall(varTerm(d.globalClosure(head.Name).name), args), nil
@@ -389,8 +428,62 @@ func (d *defunc) partialOf(c *closure, k int) *closure {
 		p.caps = append(p.caps, fmt.Sprintf("%s%%c%d", p.name, i))
 	}
 	p.fields = append(append([]string(nil), c.fields...), p.caps...)
+	base := make([]*Term, len(c.fields))
+	copy(base, c.types)
+	p.types = append(base, d.paramTypes(c)[:k]...)
 	d.partial[key] = p
 	return p
+}
+
+// paramTypes is the type of each argument closure c still expects; nil
+// where it is not known (another object's closure).
+func (d *defunc) paramTypes(c *closure) []*Term {
+	out := make([]*Term, c.arity)
+	switch {
+	case c.lambda != nil:
+		for i, b := range c.lambda.Binds {
+			if i < len(out) && b != nil {
+				out[i] = b.Type
+			}
+		}
+	case c.global != "":
+		for i, p := range d.fns[c.global].Params {
+			if i < len(out) && p != nil {
+				out[i] = p.Type
+			}
+		}
+	case c.base != nil:
+		base := d.paramTypes(c.base)
+		copy(out, base[len(base)-c.arity:])
+	}
+	return out
+}
+
+// occurrenceTypes is the type of each variable of names in t, read off
+// its occurrences; nil for a variable no occurrence gives a type.
+func occurrenceTypes(t *Term, names []string) []*Term {
+	at := make(map[string]int, len(names))
+	for i, n := range names {
+		at[n] = i
+	}
+	out := make([]*Term, len(names))
+	var walk func(*Term)
+	walk = func(t *Term) {
+		if t == nil {
+			return
+		}
+		if i, ok := at[t.Name]; ok && t.Kind == KVar && out[i] == nil && t.Type != nil {
+			out[i] = t.Type
+		}
+		for _, a := range t.Args {
+			walk(a)
+		}
+		for _, c := range t.Cases {
+			walk(c.Body)
+		}
+	}
+	walk(t)
+	return out
 }
 
 // saturated is the body of closure c applied to exactly c.arity
@@ -410,6 +503,8 @@ func saturated(c *closure, args []*Term) *Term {
 			caps = append(caps, varTerm(n))
 		}
 		return saturated(c.base, append(caps, args...))
+	case c.imported:
+		return indirectCall(c, args)
 	default:
 		return &Term{Kind: KApp, Args: append([]*Term{varTerm(c.global)}, args...)}
 	}
@@ -496,14 +591,19 @@ func (d *defunc) applyFunctions() ([]Decl, error) {
 	return decls, nil
 }
 
-// dataDecl declares Fn% with one constructor per closure; field types are
-// machine words.
+// dataDecl declares Fn% with one constructor per closure. Each field is a
+// machine word typed by the captured value's type (what the backend's
+// evacuation copies a closure by), or by FnOpaque where that is not known.
 func (d *defunc) dataDecl() Decl {
 	decl := Decl{Kind: "data", Name: fnDataName}
 	for _, c := range d.closures {
 		ty := &Term{Kind: KCon, Name: fnDataName}
 		for i := len(c.fields) - 1; i >= 0; i-- {
-			ty = &Term{Kind: KPi, Binds: []*Binding{{Name: c.fields[i], Mult: ir.Unrestricted, Type: &Term{Kind: KCon, Name: "Int"}}}, Args: []*Term{ty}}
+			field := &Term{Kind: KCon, Name: FnOpaque}
+			if i < len(c.types) && c.types[i] != nil {
+				field = c.types[i]
+			}
+			ty = &Term{Kind: KPi, Binds: []*Binding{{Name: c.fields[i], Mult: ir.Unrestricted, Type: field}}, Args: []*Term{ty}}
 		}
 		decl.Ctors = append(decl.Ctors, &Ctor{Name: c.name, Type: ty})
 	}

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-attest line=7 message="pinned material std::int has digest"
 /// Rejected by provenance-verify: the pinned digest of std::int is not the
 /// library module the toolchain resolves.
 module example::provenance_pin where

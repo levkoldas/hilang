@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ltl line=12 message="spec: shield of stuck: ltl: shield deadlocks in state (& (G (& (! Open) (X Open))) Open)"
 module example::ltl_shield_deadlock where
   @[open] import std::temporal
 

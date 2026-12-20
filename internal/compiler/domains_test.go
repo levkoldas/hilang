@@ -82,7 +82,7 @@ func TestDomainPassClassesInCompilation(t *testing.T) {
 	// domain transforms the program's declarations ask for (its LTL
 	// monitor and shield, ranked data, supervisor and QoS monitor) and
 	// check-erasure, which erases proofs at every level.
-	runtimeManifest, rep, err := Compile(read("runtime.hi"), Options{Emit: "check", Solver: "z3", Opt: 0})
+	runtimeManifest, rep, err := Compile(read("runtime.hi"), Options{Emit: "check", Solver: "z3", Opt: 0, OptSet: true})
 	if err != nil {
 		t.Fatalf("runtime.hi: %v (%v)", err, rep.Diagnostics)
 	}
@@ -153,7 +153,7 @@ func TestPolyExtractPreservesResult(t *testing.T) {
 	}
 	rewrites := func(src []byte) int {
 		t.Helper()
-		_, rep, err := Compile(src, Options{Emit: "check", Solver: "z3", Opt: 0})
+		_, rep, err := Compile(src, Options{Emit: "check", Solver: "z3", Opt: 0, OptSet: true})
 		if err != nil {
 			t.Fatalf("%v (%v)", err, rep.Diagnostics)
 		}

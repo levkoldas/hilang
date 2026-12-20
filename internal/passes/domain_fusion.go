@@ -199,7 +199,7 @@ func emitLitmus(v *domains.View) ([]byte, error) {
 	}
 	var b strings.Builder
 	for _, g := range gs {
-		machine, err := litmusMachine(*v.Data, g)
+		machine, err := litmusMachine(v, g)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +217,7 @@ func emitLitmus(v *domains.View) ([]byte, error) {
 
 // contractBoundaries reports the contract boundaries of the module: every
 // call of a function with requires or ensures contracts from another
-// function, where --compile-contracts places its checks.
+// function, whose contracts the kernel discharges statically there.
 func contractBoundaries(v *domains.View) (domainOutcome, bool, error) {
 	bs := contractCalls(v)
 	if len(bs) == 0 {

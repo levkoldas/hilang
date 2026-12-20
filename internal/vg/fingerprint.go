@@ -51,17 +51,64 @@ const (
 	fpGamma
 )
 
-var fpOps = map[string]uint8{"and": fpAnd, "or": fpOr, "xor": fpXor, "andn": fpAndn,
-	"add": fpAdd, "sub": fpSub, "mul": fpMul, "mulhi": fpMulHi, "shl": fpShl, "sar": fpSar,
-	"seteq": fpSet, "setne": fpSet, "setlt": fpSet, "setle": fpSet, "setgt": fpSet, "setge": fpSet,
-	"gamma": fpGamma}
+// fpOpOf is the term operation of a node operation: for a comparison,
+// set is its index into fpSets.
+func fpOpOf(op string) (t uint8, set uint64, ok bool) {
+	switch op {
+	case "and":
+		return fpAnd, 0, true
+	case "or":
+		return fpOr, 0, true
+	case "xor":
+		return fpXor, 0, true
+	case "andn":
+		return fpAndn, 0, true
+	case "add":
+		return fpAdd, 0, true
+	case "sub":
+		return fpSub, 0, true
+	case "mul":
+		return fpMul, 0, true
+	case "mulhi":
+		return fpMulHi, 0, true
+	case "shl":
+		return fpShl, 0, true
+	case "sar":
+		return fpSar, 0, true
+	case "seteq":
+		return fpSet, fpEq, true
+	case "setne":
+		return fpSet, fpNe, true
+	case "setlt":
+		return fpSet, fpLt, true
+	case "setle":
+		return fpSet, fpLe, true
+	case "setgt":
+		return fpSet, fpGt, true
+	case "setge":
+		return fpSet, fpGe, true
+	case "gamma":
+		return fpGamma, 0, true
+	}
+	return 0, 0, false
+}
 
-var fpSets = []string{"eq", "ne", "lt", "le", "gt", "ge"}
+// Comparisons of an fpSet term, indices into fpSets.
+const (
+	fpEq = iota
+	fpNe
+	fpLt
+	fpLe
+	fpGt
+	fpGe
+)
+
+var fpSets = [...]string{fpEq: "eq", fpNe: "ne", fpLt: "lt", fpLe: "le", fpGt: "gt", fpGe: "ge"}
 
 // fpExpandable reports whether the fingerprint cone expands nd; shifts
 // expand only by a constant (konst).
 func fpExpandable(nd *Node, konst func(int32) (uint64, bool)) bool {
-	op, ok := fpOps[nd.Op]
+	op, _, ok := fpOpOf(nd.Op)
 	switch {
 	case !ok:
 		return false
@@ -124,16 +171,16 @@ func fpEval(t *fpTerm, x, y, z uint64) uint64 {
 		return v
 	}
 	var holds bool
-	switch fpSets[t.val] {
-	case "eq":
+	switch t.val {
+	case fpEq:
 		holds = x == y
-	case "ne":
+	case fpNe:
 		holds = x != y
-	case "lt":
+	case fpLt:
 		holds = int64(x) < int64(y)
-	case "le":
+	case fpLe:
 		holds = int64(x) <= int64(y)
-	case "gt":
+	case fpGt:
 		holds = int64(x) > int64(y)
 	default:
 		holds = int64(x) >= int64(y)
@@ -156,7 +203,7 @@ type fpScratch struct {
 	terms   []fpTerm
 	exprs   []bv.Expr
 	nodes   []fpNodeState
-	buckets map[[fpVectors]uint64]int
+	buckets idTable // signature hash → one-based index into order
 	order   []fpBucket
 	key     []byte
 	cone    []int32
@@ -338,52 +385,89 @@ func (w *fpScratch) probeRound(terms []fpTerm, cone []int32, vals [][fpProbes]ui
 			}
 		default:
 			a := &vals[w.probe[tt.a]]
-			var b, c *[fpProbes]uint64
+			b, c := &fpZeros, &fpZeros
 			if tt.b >= 0 {
 				b = &vals[w.probe[tt.b]]
 			}
 			if tt.c >= 0 {
 				c = &vals[w.probe[tt.c]]
 			}
-			for p := range fpProbes {
-				var y, z uint64
-				if b != nil {
-					y = b[p]
-				}
-				if c != nil {
-					z = c[p]
-				}
-				out[p] = fpEval(tt, a[p], y, z)
-			}
+			fpEvalProbes(tt, out, a, b, c)
 		}
 	}
 	return true
 }
 
-var fpWorkspaces = sync.Pool{New: func() any {
-	return &fpScratch{buckets: make(map[[fpVectors]uint64]int)}
-}}
+// fpZeros stands for an absent operand of a probe evaluation.
+var fpZeros [fpProbes]uint64
+
+// fpEvalProbes is fpEval over every probe, the operation dispatched once.
+func fpEvalProbes(t *fpTerm, out, a, b, c *[fpProbes]uint64) {
+	switch t.op {
+	case fpAnd:
+		for p := range out {
+			out[p] = a[p] & b[p]
+		}
+	case fpOr:
+		for p := range out {
+			out[p] = a[p] | b[p]
+		}
+	case fpXor:
+		for p := range out {
+			out[p] = a[p] ^ b[p]
+		}
+	case fpAndn:
+		for p := range out {
+			out[p] = a[p] &^ b[p]
+		}
+	case fpAdd:
+		for p := range out {
+			out[p] = a[p] + b[p]
+		}
+	case fpSub:
+		for p := range out {
+			out[p] = a[p] - b[p]
+		}
+	case fpMul:
+		for p := range out {
+			out[p] = a[p] * b[p]
+		}
+	case fpShl:
+		s := t.val & 63
+		for p := range out {
+			out[p] = a[p] << s
+		}
+	case fpSar:
+		s := t.val & 63
+		for p := range out {
+			out[p] = uint64(int64(a[p]) >> s)
+		}
+	case fpGamma:
+		for p := range out {
+			if a[p] != 0 {
+				out[p] = b[p]
+			} else {
+				out[p] = c[p]
+			}
+		}
+	default:
+		for p := range out {
+			out[p] = fpEval(t, a[p], b[p], c[p])
+		}
+	}
+}
 
 // fingerprint applies the rule to the first n nodes.
-func (p *prover) fingerprint(n int32, konst map[int32]uint64, members *classMembers) bool {
-	w := fpWorkspaces.Get().(*fpScratch)
-	terms := w.terms[:0]
+func (p *prover) fingerprint(n int32, members *classMembers) bool {
+	// The scratch lives with the prover, whose pool bounds what it retains.
+	w := &p.fpWork
+	terms := slices.Grow(w.terms[:0], int(n))
 	order := w.order[:0]
 	states := slices.Grow(w.nodes[:0], len(p.nodes))[:len(p.nodes)]
-	defer func() {
-		// Reuse typical proof buffers without retaining unusually large graphs.
-		if cap(terms) > 4096 || cap(states) > 4096 {
-			return
-		}
-		clear(states)
-		clear(w.buckets)
-		w.terms, w.nodes, w.order = terms[:0], states[:0], order[:0]
-		fpWorkspaces.Put(w)
-	}()
-	constOf := func(x int32) (uint64, bool) {
-		v, ok := konst[p.find(x)]
-		return v, ok
-	}
+	clear(states)
+	defer func() { w.terms, w.nodes, w.order = terms[:0], states[:0], order[:0] }()
+	konst := &p.konst
+	constOf := p.constOfClass
 	// A class's term is built once, at the depth of its first visit (the
 	// scan order is fixed, so the cut is deterministic; any cut is sound).
 	// Constants can share a term at any depth. Exact proofs still visit
@@ -407,13 +491,14 @@ func (p *prover) fingerprint(n int32, konst map[int32]uint64, members *classMemb
 	var classTerm func(c int32, depth int) int32
 	nodeTerm := func(m int32, depth int) int32 {
 		nd := &p.nodes[m]
-		t := fpTerm{op: fpOps[nd.Op], a: classTerm(nd.Kids[0], depth-1), b: -1, c: -1}
+		op, set, _ := fpOpOf(nd.Op)
+		t := fpTerm{op: op, a: classTerm(nd.Kids[0], depth-1), b: -1, c: -1}
 		switch t.op {
 		case fpShl, fpSar:
 			t.val, _ = constOf(nd.Kids[1])
 			t.val &= 63
 		case fpSet:
-			t.val = uint64(slices.Index(fpSets, nd.Op[3:]))
+			t.val = set
 			t.b = classTerm(nd.Kids[1], depth-1)
 		case fpGamma:
 			t.b, t.c = classTerm(nd.Kids[1], depth-1), classTerm(nd.Kids[2], depth-1)
@@ -435,7 +520,7 @@ func (p *prover) fingerprint(n int32, konst map[int32]uint64, members *classMemb
 	}
 	classTerm = func(c int32, depth int) int32 {
 		c = p.find(c)
-		if v, ok := konst[c]; ok {
+		if v, ok := konst.at(c); ok {
 			if t := states[c].memo; t != 0 {
 				return t - 1
 			}
@@ -471,21 +556,35 @@ func (p *prover) fingerprint(n int32, konst map[int32]uint64, members *classMemb
 	}
 	// Link candidates by node ID, keeping both bucket and member order.
 	// The proof-call budget makes that order part of the proof's behavior.
-	buckets := w.buckets
+	// Buckets are found by a hash of the signature; a bucket whose first
+	// node has another signature moves the probe to the next key.
+	buckets := &w.buckets
+	buckets.reset(int(n))
 	for i := range n {
 		if !fpExpandable(&p.nodes[i], constOf) {
 			continue
 		}
 		t := nodeTerm(i, fpDepth)
 		states[i].term = t
-		s := terms[t].sig
-		if j, ok := buckets[s]; ok {
-			b := &order[j]
-			states[b.last-1].next = i + 1
-			b.last = i + 1
-		} else {
-			buckets[s] = len(order)
-			order = append(order, fpBucket{first: i + 1, last: i + 1})
+		s := &terms[t].sig
+		h := uint64(fnvOffset)
+		for _, v := range s {
+			h = fnvWord(h, v)
+		}
+		for {
+			slot := buckets.slot(h)
+			j := buckets.valAt(slot) - 1
+			if j < 0 {
+				buckets.setSlot(slot, h, int32(len(order))+1)
+				order = append(order, fpBucket{first: i + 1, last: i + 1})
+				break
+			}
+			if b := &order[j]; terms[states[b.first-1].term].sig == *s {
+				states[b.last-1].next = i + 1
+				b.last = i + 1
+				break
+			}
+			h++
 		}
 	}
 	changed := false
@@ -647,10 +746,61 @@ func (w *fpScratch) fpEqual(terms []fpTerm, x, y int32) bool {
 			fpRemember(key, false)
 			return false
 		}
-		ok = bv.ProveEqual(a, b, fpLimit)
+		ok = w.setsAbstractedEqual(terms, x, y) || bv.ProveEqual(a, b, fpLimit)
 	}
 	fpRemember(key, ok)
 	return ok
+}
+
+// setsAbstractedEqual proves terms x and y equal with every comparison
+// term replaced by a fresh 0/1 variable v ∧ 1, one per term (a term is
+// one value). An identity for every 0/1 value of the variables holds in
+// particular for the comparisons' own values. The BDD of a choice on a
+// conjunction of word comparisons repeats the comparisons' bits under
+// each of the 64 result bits and outgrows its budget, while two choice
+// trees on the same disjoint conditions, nested in either order (the
+// paths of a branch chain the two programs number differently), are
+// equal over the conditions as propositions. It declines (false) when
+// neither side compares.
+func (w *fpScratch) setsAbstractedEqual(terms []fpTerm, x, y int32) bool {
+	vars := map[int32]*bv.Expr{}
+	built := map[int32]*bv.Expr{}
+	var expr func(t int32) *bv.Expr
+	expr = func(t int32) *bv.Expr {
+		if out := built[t]; out != nil {
+			return out
+		}
+		tt := &terms[t]
+		var out *bv.Expr
+		switch tt.op {
+		case fpAtom:
+			out = bv.Var(int(w.atomVar[tt.val]))
+		case fpConst:
+			out = bv.Const(tt.val)
+		case fpSet:
+			out = vars[t]
+			if out == nil {
+				out = bv.Bin("and", bv.Var(w.atoms+len(vars)), bv.Const(1))
+				vars[t] = out
+			}
+		case fpShl:
+			out = bv.Shift("shl", expr(tt.a), tt.val)
+		case fpSar:
+			out = bv.Shift("sar", expr(tt.a), tt.val)
+		case fpGamma:
+			out = bv.Select(expr(tt.a), expr(tt.b), expr(tt.c))
+		case fpMulHi:
+			out = bv.MulHi(expr(tt.a), expr(tt.b))
+		case fpAndn:
+			out = bv.Bin("and", expr(tt.a), bv.Not(expr(tt.b)))
+		default:
+			out = bv.Bin(fpBinNames[tt.op], expr(tt.a), expr(tt.b))
+		}
+		built[t] = out
+		return out
+	}
+	a, b := expr(x), expr(y)
+	return len(vars) > 0 && bv.ProveEqual(a, b, fpLimit)
 }
 
 // fpBitwiseEqual decides x = y exhaustively when both are bitwise: each
@@ -765,7 +915,10 @@ const fpRef = 0xFF
 func (w *fpScratch) appendTerm(dst []byte, terms []fpTerm, id int32) []byte {
 	if !w.visit(id) {
 		// Saturate: past fpMaxTree the size only has to stay too large.
-		w.count = min(w.count+int(w.size[id]), 2*fpMaxTree)
+		// The count never decreases (first visits count past the cap):
+		// a lowered count would make the size of a term still being
+		// walked negative, and a later reference to it undercount.
+		w.count = max(w.count, min(w.count+int(w.size[id]), 2*fpMaxTree))
 		return binary.AppendUvarint(append(dst, fpRef), uint64(w.first[id]))
 	}
 	w.first[id] = w.firstVisits

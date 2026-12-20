@@ -31,7 +31,7 @@ const (
 	genLiveFn = genModule + "genLive"
 )
 
-// GenerationalRef is generational-ref (IMPLEMENTATION.md §14.3) over the
+// GenerationalRef is generational-ref (implementation.md §14.3) over the
 // std::genref references a module uses. It proves epoch monotonicity —
 // std::genref::genFree, the one write of a generation table, adds one
 // with checked arithmetic (so a generation never wraps back), and no

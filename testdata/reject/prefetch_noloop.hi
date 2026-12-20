@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-layout line=4 message="first: @[prefetch] needs a loop: the function never calls itself"
 module reject::prefetch_noloop where
   /// A prefetch needs a loop: this function never calls itself.
   @[prefetch]

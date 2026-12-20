@@ -21,16 +21,11 @@ import (
 // DiagCode is the diagnostic code of the type-level checks.
 const DiagCode = "domain-types"
 
-// attrArg is the single argument of attribute name on d, or "".
+// attrArg is the one argument of the registered attribute name on d, which
+// carries it.
 func attrArg(d *core.Decl, name string) string {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			if args := domains.AttributeArgs(a); len(args) == 1 {
-				return args[0]
-			}
-		}
-	}
-	return ""
+	args, _ := d.Attr(name)
+	return args[0]
 }
 
 // fields are the runtime binders of a constructor type, in order.

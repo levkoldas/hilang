@@ -61,21 +61,15 @@ func Extract(v *domains.View) (*Program, bool, error) {
 	r := typed.Reader{V: v, Code: DiagCode}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if strings.Contains(d.Name, "::") || !hasAttr(d, "component") {
+		if strings.Contains(d.Name, "::") || !d.HasAttr("component") {
 			continue
 		}
-		if d.Kind != "fn" || len(d.Params) != 0 || d.Body == nil {
+		if len(d.Params) != 0 || d.Body == nil {
 			return nil, true, domains.Diagnostic(DiagCode, d.Span, "component %s must be a function without parameters", d.Name)
 		}
 		c := Component{Decl: d}
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) == "equivalent" {
-				args := domains.AttributeArgs(a)
-				if len(args) != 1 {
-					return nil, true, domains.Diagnostic(DiagCode, d.Span, "@[equivalent] names one component")
-				}
-				c.Equivalent = append(c.Equivalent, args[0])
-			}
+		for _, args := range d.AttrEach("equivalent") {
+			c.Equivalent = append(c.Equivalent, args[0])
 		}
 		g.Components = append(g.Components, c)
 	}
@@ -114,30 +108,12 @@ func Extract(v *domains.View) (*Program, bool, error) {
 	return g, true, nil
 }
 
-func hasAttr(d *core.Decl, name string) bool {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return true
-		}
+// domainOf is the @[domain(name)] of d, "" without one.
+func domainOf(d *core.Decl) string {
+	if args, ok := d.Attr("domain"); ok {
+		return args[0]
 	}
-	return false
-}
-
-func attrString(d *core.Decl, name string) (string, bool) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) != name {
-			continue
-		}
-		args := domains.AttributeArgs(a)
-		if len(args) != 1 {
-			return "", false
-		}
-		if s, err := strconv.Unquote(args[0]); err == nil {
-			return s, true
-		}
-		return args[0], true
-	}
-	return "", false
+	return ""
 }
 
 func (g *Program) component(name string) *Component {
@@ -586,7 +562,7 @@ func (g *Program) CheckCapabilities() (map[string]any, error) {
 		if strings.Contains(caller.Name, "::") || caller.Body == nil {
 			continue
 		}
-		from, _ := attrString(caller, "domain")
+		from := domainOf(caller)
 		var bad error
 		typed.Walk(caller.Body, func(t *core.Term) {
 			if bad != nil {
@@ -597,7 +573,7 @@ func (g *Program) CheckCapabilities() (map[string]any, error) {
 			if callee == nil || callee.Kind != "fn" {
 				return
 			}
-			to, _ := attrString(callee, "domain")
+			to := domainOf(callee)
 			if from == to {
 				return
 			}

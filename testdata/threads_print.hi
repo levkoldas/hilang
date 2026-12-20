@@ -1,0 +1,16 @@
+module example::threads_print where
+  @[open] import std::io
+
+  // Writes line n times, each a single write: the lines of threads
+  // writing at once come in any order, but each arrives whole.
+  partial fn lines (line : String) (n : Int) : Int
+    = if n ≤ 0 then 0 else let u = print line in lines line (n - 1)
+
+  partial fn main : ()
+    = let t0 = spawn (fn (k : Int) => lines "thread 0: the quick brown fox jumps over the lazy dog\n" k) 20000 in
+      let t1 = spawn (fn (k : Int) => lines "thread 1: pack my box with five dozen liquor jugs\n" k) 20000 in
+      let t2 = spawn (fn (k : Int) => lines "thread 2: sphinx of black quartz, judge my vow\n" k) 20000 in
+      let t3 = spawn (fn (k : Int) => lines "thread 3: how vexingly quick daft zebras jump\n" k) 20000 in
+      let m = lines "main: the five boxing wizards jump quickly\n" 20000 in
+      let r = join t0 + join t1 + join t2 + join t3 in
+      print "done\n"

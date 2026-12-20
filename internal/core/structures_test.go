@@ -250,7 +250,7 @@ func TestMutualRecursionAndInduction(t *testing.T) {
 	md := checkedModule(t, mutualSource)
 	k := moduleEnv(md)
 	// The joint recursor: Π (two motives) (three minor premises) (x : Tree) → motive₀ x.
-	ty := k.globals["Tree.rec"]
+	ty := k.globals.At("Tree.rec")
 	var binders []string
 	for ty != nil && ty.Kind == KPi {
 		binders = append(binders, ty.Binds[0].Name)
@@ -262,7 +262,7 @@ func TestMutualRecursionAndInduction(t *testing.T) {
 	if ty.Kind != KApp || ty.Args[0].Name != "$motive0" {
 		t.Fatalf("Tree.rec result %s", ty)
 	}
-	if ty := k.globals["Forest.rec"]; ty == nil {
+	if ty := k.globals.At("Forest.rec"); ty == nil {
 		t.Fatal("no Forest.rec")
 	}
 }
@@ -285,14 +285,17 @@ func TestMutualRejections(t *testing.T) {
 }
 
 func TestQuantifiersAndFormulaSpans(t *testing.T) {
+	// A quantifier's range may be symbolic (choices.md C8).
 	ok := "module t::q where\n  fn f (x : {v : Int | ∀ i < 3, v ≥ i}) : {r : Int | r ≥ 2} = x\n" +
-		"  fn g (x : {v : Int | ∃ i : Fin 2, v = i}) : {r : Int | r ≤ 1} = x\n"
+		"  fn g (x : {v : Int | ∃ i : Fin 2, v = i}) : {r : Int | r ≤ 1} = x\n" +
+		"  fn h (n : Int) (x : {v : Int | ∀ i < n, v ≥ i}) : Int = x\n"
 	if _, err := elaborateAndCheck(ok); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ src, want, at string }{
-		{"module t::q where\n  fn f (n : Int) (x : {v : Int | ∀ i < n, v ≥ i}) : Int = x\n", "outside the decidable fragment", "∀ i < n, v ≥ i"},
-		{"module t::q where\n  fn f (x : {v : Int | v / 2 ≥ 0}) : Int = x\n", "outside the refinement logic", "v / 2"},
+		{"module t::q where\n  fn f (s : Int) (x : {v : Int | ∀ i ∈ s, v ≥ i}) : Int = x\n", "membership is not in the logic", "∀ i ∈ s, v ≥ i"},
+		{"module t::q where\n  fn f (x : {v : Int | ∃ i : Bool, v ≥ 0}) : Int = x\n", "its domain is not Fin n, Nat or Int", "∃ i : Bool, v ≥ 0"},
+		{"module t::q where\n  fn f (x : {v : Int | v +% 2 ≥ 0}) : Int = x\n", "outside the refinement logic", "v +% 2"},
 		{"module t::q where\n  fn f (x : Int) : Int\n    requires x ≥ 0 ∧ x ∈ 3\n    = x\n", "membership", "x ∈ 3"},
 	} {
 		_, err := elaborateAndCheck(c.src)

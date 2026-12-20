@@ -2,6 +2,7 @@ package verify
 
 import (
 	"bytes"
+	"cmp"
 	"debug/elf"
 	"errors"
 	"fmt"
@@ -14,12 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"hilang/internal/codegen"
 	"hilang/internal/compiler"
 )
 
-// DefaultABPasses lists the backend optimization passes measured individually
-// by per-pass A/B ablation (disabling each stage one at a time vs full --opt=4).
-var DefaultABPasses = []string{
+const abSamples = 11
+
+var abPasses = []string{
 	"aegraph", "cfg", "sccp", "ranges", "memory", "indvars",
 	"unroll", "vectorize", "inline", "superopt", "schedule", "dce",
 }
@@ -71,17 +73,17 @@ func LoadBenchmarks(dir string) ([]BenchKernel, error) {
 // Measurement records compile-time, code-size, and execution-time statistics
 // for one (kernel, variant) build.
 type Measurement struct {
-	Kernel      string  `json:"kernel"`
-	Variant     string  `json:"variant"`
-	Exit        int     `json:"exit"`
-	CompileMs   float64 `json:"compile_ms"`
-	TextBytes   int     `json:"text_bytes"`
-	MedianNs    int64   `json:"median_ns"`
-	MinNs       int64   `json:"min_ns"`
-	MaxNs       int64   `json:"max_ns"`
-	Samples     int     `json:"samples"`
-	Skipped     bool    `json:"skipped,omitempty"`
-	SkipReason  string  `json:"skip_reason,omitempty"`
+	Kernel     string  `json:"kernel"`
+	Variant    string  `json:"variant"`
+	Exit       int     `json:"exit"`
+	CompileMs  float64 `json:"compile_ms"`
+	TextBytes  int     `json:"text_bytes"`
+	MedianNs   int64   `json:"median_ns"`
+	MinNs      int64   `json:"min_ns"`
+	MaxNs      int64   `json:"max_ns"`
+	Samples    int     `json:"samples"`
+	Skipped    bool    `json:"skipped,omitempty"`
+	SkipReason string  `json:"skip_reason,omitempty"`
 }
 
 // ABDelta compares a variant with one pass disabled (or --opt=0) against the
@@ -101,40 +103,33 @@ type ABDelta struct {
 
 // ABReport summarizes a per-pass A/B ablation run and its gate verdicts.
 type ABReport struct {
-	Baselines          []Measurement `json:"baselines"`
-	Deltas             []ABDelta     `json:"deltas"`
-	Opt4OverOpt0Geo    float64       `json:"opt4_over_opt0_geomean_speedup"`
-	HelpfulPasses      []string      `json:"helpful_passes"`
-	GatePassed         bool          `json:"gate_passed"`
-	GateFailures       []string      `json:"gate_failures,omitempty"`
+	Baselines       []Measurement `json:"baselines"`
+	Deltas          []ABDelta     `json:"deltas"`
+	Opt4OverOpt0Geo float64       `json:"opt4_over_opt0_geomean_speedup"`
+	HelpfulPasses   []string      `json:"helpful_passes"`
+	GatePassed      bool          `json:"gate_passed"`
+	GateFailures    []string      `json:"gate_failures,omitempty"`
 }
 
 // PerfReport summarizes comparative benchmarks against clang, gcc, rustc, and
 // HILANG's LLVM backend, plus gate verdicts.
 type PerfReport struct {
-	Measurements []Measurement        `json:"measurements"`
-	GeoRatios    map[string]float64   `json:"hilang_o4_vs_compiler_geomean_ratio"` // <1.0 means HILANG is faster
-	GatePassed   bool                 `json:"gate_passed"`
-	GateFailures []string             `json:"gate_failures,omitempty"`
+	Measurements []Measurement      `json:"measurements"`
+	GeoRatios    map[string]float64 `json:"hilang_o4_vs_compiler_geomean_ratio"` // <1.0 means HILANG is faster
+	GatePassed   bool               `json:"gate_passed"`
+	GateFailures []string           `json:"gate_failures,omitempty"`
 }
 
 // ELFTextSize returns the byte size of an ELF binary's .text section.
 func ELFTextSize(elfBytes []byte) int {
-	return len(elfTextBytes(elfBytes))
-}
-
-func elfTextBytes(elfBytes []byte) []byte {
 	f, err := elf.NewFile(bytes.NewReader(elfBytes))
 	if err != nil {
-		return nil
+		return 0
 	}
 	if s := f.Section(".text"); s != nil {
-		b, err := s.Data()
-		if err == nil {
-			return b
-		}
+		return int(s.Size)
 	}
-	return nil
+	return 0
 }
 
 // ELFFunctionSizes returns a map of global function symbol names to byte sizes.
@@ -171,7 +166,7 @@ func runOnceCPU(binPath string, args []string) (int, int64, error) {
 		return 0, elapsed, nil
 	}
 	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if errors.As(err, &ee) && ee.Exited() {
 		return ee.ExitCode(), elapsed, nil
 	}
 	return 0, elapsed, err
@@ -200,80 +195,58 @@ func measureBinary(binPath string, args []string, samples int) (exit int, med, m
 	return wantExit, times[len(times)/2], times[0], times[len(times)-1], nil
 }
 
-// measurePaired runs basePath and abPath interleaved (A1, B1, A2, B2, ...) so
-// both binaries observe identical CPU clock frequency, thermal state, and
-// concurrent load (eliminating drift between t=0 and t=N).
-func measurePaired(basePath, abPath string, args []string, samples int) (exitA, exitB int, medA, medB int64, err error) {
-	if samples < 1 {
-		samples = 3
-	}
-	// Warmup both.
-	exitA, _, err = runOnceCPU(basePath, args)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	exitB, _, err = runOnceCPU(abPath, args)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	aTimes := make([]int64, 0, samples)
-	bTimes := make([]int64, 0, samples)
-	for i := range samples {
-		var cA, cB int
-		var nsA, nsB int64
-		if i%2 == 0 {
-			if cA, nsA, err = runOnceCPU(basePath, args); err != nil {
-				return 0, 0, 0, 0, err
-			}
-			if cB, nsB, err = runOnceCPU(abPath, args); err != nil {
-				return 0, 0, 0, 0, err
-			}
-		} else {
-			if cB, nsB, err = runOnceCPU(abPath, args); err != nil {
-				return 0, 0, 0, 0, err
-			}
-			if cA, nsA, err = runOnceCPU(basePath, args); err != nil {
-				return 0, 0, 0, 0, err
-			}
-		}
-		if cA != exitA || cB != exitB {
-			return 0, 0, 0, 0, fmt.Errorf("nondeterministic exit code in paired run")
-		}
-		aTimes = append(aTimes, nsA)
-		bTimes = append(bTimes, nsB)
-	}
-	slices.Sort(aTimes)
-	slices.Sort(bTimes)
-	return exitA, exitB, aTimes[len(aTimes)/2], bTimes[len(bTimes)/2], nil
+type runtimePair struct {
+	base, ablated int64
 }
 
-func buildAndMeasureHilang(k BenchKernel, variant string, opt compiler.Options, samples int, tmpDir string) (Measurement, []byte, error) {
+func medianRuntimePair(pairs []runtimePair) runtimePair {
+	slices.SortFunc(pairs, func(a, b runtimePair) int {
+		return cmp.Compare(float64(a.ablated)/float64(a.base), float64(b.ablated)/float64(b.base))
+	})
+	return pairs[len(pairs)/2]
+}
+
+func measurePaired(basePath, abPath string, args []string) (int, int, runtimePair, error) {
+	paths := [2]string{basePath, abPath}
+	var exits [2]int
+	for i, path := range paths {
+		code, _, err := runOnceCPU(path, args)
+		if err != nil {
+			return 0, 0, runtimePair{}, err
+		}
+		exits[i] = code
+	}
+	var pairs [abSamples]runtimePair
+	for i := range pairs {
+		var times [2]int64
+		for j := range paths {
+			index := (i + j) % 2
+			code, ns, err := runOnceCPU(paths[index], args)
+			if err != nil {
+				return 0, 0, runtimePair{}, err
+			}
+			if code != exits[index] {
+				return 0, 0, runtimePair{}, fmt.Errorf("%s: nondeterministic exit code: got %d, first run gave %d", paths[index], code, exits[index])
+			}
+			times[index] = ns
+		}
+		pairs[i] = runtimePair{base: times[0], ablated: times[1]}
+	}
+	return exits[0], exits[1], medianRuntimePair(pairs[:]), nil
+}
+
+func buildAndMeasureHilang(b benchProgram, variant string, opt compiler.Options, samples int, tmpDir string) (Measurement, []byte, error) {
+	k := b.k
 	m := Measurement{Kernel: k.Name, Variant: variant, Samples: samples}
-	src, err := os.ReadFile(k.HIPath)
+	bin, ms, err := b.build(variant, opt)
+	m.CompileMs = ms
 	if err != nil {
-		return m, nil, err
-	}
-	host, err := HostTriple()
-	if err != nil {
-		return m, nil, err
-	}
-	opt.Target = host
-	opt.TargetCPU = "native"
-	opt.Emit = "elf"
-	opt.SourcePath = k.HIPath
-	if opt.Solver == "" {
-		opt.Solver = "both"
-	}
-	start := time.Now()
-	bin, rep, err := compiler.Compile(src, opt)
-	m.CompileMs = float64(time.Since(start).Nanoseconds()) / 1e6
-	if err != nil {
-		if opt.Backend == "llvm" && strings.Contains(err.Error(), "the LLVM path does not translate") {
+		if untranslated := (*codegen.UntranslatedError)(nil); opt.Backend == "llvm" && errors.As(err, &untranslated) {
 			m.Skipped = true
 			m.SkipReason = err.Error()
 			return m, nil, nil
 		}
-		return m, nil, fmt.Errorf("%s (%s): %w: %s", k.Name, variant, err, firstError(rep.Diagnostics))
+		return m, nil, err
 	}
 	m.TextBytes = ELFTextSize(bin)
 	binPath := filepath.Join(tmpDir, fmt.Sprintf("%s-%s", k.Name, sanitizeName(variant)))
@@ -286,6 +259,65 @@ func buildAndMeasureHilang(k BenchKernel, variant string, opt compiler.Options, 
 	}
 	m.Exit, m.MedianNs, m.MinNs, m.MaxNs = exit, med, minV, maxV
 	return m, bin, nil
+}
+
+// benchProgram is a kernel through the compiler's front end, which every
+// variant built from it shares; frontMs is the front end's time.
+type benchProgram struct {
+	k       BenchKernel
+	prog    *compiler.Program
+	frontMs float64
+}
+
+// hostOptions are opt for a native build of k: this machine, its CPU, an
+// executable, and both solvers unless opt names one.
+func hostOptions(k BenchKernel, opt compiler.Options) (compiler.Options, error) {
+	host, err := HostTriple()
+	if err != nil {
+		return opt, err
+	}
+	opt.Target, opt.TargetCPU, opt.Emit, opt.SourcePath = host, "native", "elf", k.HIPath
+	if opt.Solver == "" {
+		opt.Solver = "both"
+	}
+	return opt, nil
+}
+
+// frontendOf runs the front end on k's source.
+func frontendOf(k BenchKernel) (benchProgram, error) {
+	b := benchProgram{k: k}
+	src, err := os.ReadFile(k.HIPath)
+	if err != nil {
+		return b, err
+	}
+	opt, err := hostOptions(k, compiler.Options{})
+	if err != nil {
+		return b, err
+	}
+	start := time.Now()
+	prog, rep, err := compiler.Frontend(src, opt)
+	b.frontMs = float64(time.Since(start).Nanoseconds()) / 1e6
+	if err != nil {
+		return b, fmt.Errorf("%s: %w: %s", k.Name, err, firstError(rep.Diagnostics))
+	}
+	b.prog = prog
+	return b, nil
+}
+
+// build compiles the variant opt of b's kernel to an executable. Its
+// compile time is the shared front end's and its backend's.
+func (b benchProgram) build(variant string, opt compiler.Options) ([]byte, float64, error) {
+	opt, err := hostOptions(b.k, opt)
+	if err != nil {
+		return nil, 0, err
+	}
+	start := time.Now()
+	bin, rep, err := b.prog.Backend(opt)
+	ms := b.frontMs + float64(time.Since(start).Nanoseconds())/1e6
+	if err != nil {
+		return nil, ms, fmt.Errorf("%s (%s): %w: %s", b.k.Name, variant, err, firstError(rep.Diagnostics))
+	}
+	return bin, ms, nil
 }
 
 func buildAndMeasureExternal(k BenchKernel, variant, compilerBin string, buildArgs []string, samples int, tmpDir string) (Measurement, error) {
@@ -307,9 +339,11 @@ func buildAndMeasureExternal(k BenchKernel, variant, compilerBin string, buildAr
 		return m, fmt.Errorf("%s (%s): %w: %s", k.Name, variant, err, strings.TrimSpace(string(out)))
 	}
 	m.CompileMs = float64(time.Since(start).Nanoseconds()) / 1e6
-	if raw, err := os.ReadFile(outPath); err == nil {
-		m.TextBytes = ELFTextSize(raw)
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		return m, err
 	}
+	m.TextBytes = ELFTextSize(raw)
 	exit, med, minV, maxV, err := measureBinary(outPath, k.Args, samples)
 	if err != nil {
 		return m, err
@@ -323,15 +357,47 @@ func sanitizeName(s string) string {
 	return r.Replace(s)
 }
 
-// RunPassAB runs per-pass A/B ablation across kernels: compares full --opt=4
-// against --opt=0 and against disabling each stage in passes one by one.
-func RunPassAB(kernels []BenchKernel, passes []string, samples int) (ABReport, error) {
-	if len(passes) == 0 {
-		passes = DefaultABPasses
+func sameBenchmarkImage(a, b []byte) (bool, error) {
+	if bytes.Equal(a, b) {
+		return true, nil
 	}
-	if samples < 1 {
-		samples = 5
+	x, err := elf.NewFile(bytes.NewReader(a))
+	if err != nil {
+		return false, err
 	}
+	y, err := elf.NewFile(bytes.NewReader(b))
+	if err != nil {
+		return false, err
+	}
+	if x.FileHeader != y.FileHeader || len(x.Sections) != len(y.Sections) || !slices.EqualFunc(x.Progs, y.Progs, func(p, q *elf.Prog) bool {
+		return p.ProgHeader == q.ProgHeader
+	}) {
+		return false, nil
+	}
+	for i, s := range x.Sections {
+		t := y.Sections[i]
+		if (s.Flags|t.Flags)&elf.SHF_ALLOC == 0 {
+			continue
+		}
+		if s.SectionHeader != t.SectionHeader {
+			return false, nil
+		}
+		if s.Type == elf.SHT_NOBITS {
+			continue
+		}
+		size := uint64(min(len(a), len(b)))
+		if s.Offset > size || s.FileSize > size-s.Offset {
+			return false, fmt.Errorf("benchmark section %s exceeds file bounds", s.Name)
+		}
+		end := s.Offset + s.FileSize
+		if !bytes.Equal(a[s.Offset:end], b[s.Offset:end]) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func RunPassAB(kernels []BenchKernel) (ABReport, error) {
 	tmpDir, err := os.MkdirTemp("", "hilang-ab-")
 	if err != nil {
 		return ABReport{}, err
@@ -343,51 +409,46 @@ func RunPassAB(kernels []BenchKernel, passes []string, samples int) (ABReport, e
 	var opt0Ratios []float64
 
 	for _, k := range kernels {
-		base, baseBin, err := buildAndMeasureHilang(k, "opt=4", compiler.Options{Opt: 4, OptSet: true}, samples, tmpDir)
+		front, err := frontendOf(k)
+		if err != nil {
+			return rep, err
+		}
+		base, baseBin, err := buildAndMeasureHilang(front, "opt=4", compiler.Options{Opt: 4, OptSet: true}, abSamples, tmpDir)
 		if err != nil {
 			return rep, err
 		}
 		basePath := filepath.Join(tmpDir, fmt.Sprintf("%s-%s", k.Name, sanitizeName("opt=4")))
-		baseText := elfTextBytes(baseBin)
 		rep.Baselines = append(rep.Baselines, base)
 
-		// Helper that compiles variant and runs interleaved paired A/B timing
-		// against basePath so both see identical CPU clock & co-runner load.
 		ablate := func(variant string, opt compiler.Options) (Measurement, Measurement, error) {
-			m := Measurement{Kernel: k.Name, Variant: variant, Samples: samples}
-			src, err := os.ReadFile(k.HIPath)
+			m := Measurement{Kernel: k.Name, Variant: variant, Samples: abSamples}
+			abBin, ms, err := front.build(variant, opt)
+			m.CompileMs = ms
 			if err != nil {
 				return base, m, err
 			}
-			host, err := HostTriple()
+			same, err := sameBenchmarkImage(baseBin, abBin)
 			if err != nil {
-				return base, m, err
+				return base, m, fmt.Errorf("%s (%s): %w", k.Name, variant, err)
 			}
-			opt.Target, opt.TargetCPU, opt.Emit, opt.SourcePath, opt.Solver = host, "native", "elf", k.HIPath, "both"
-			start := time.Now()
-			abBin, crep, err := compiler.Compile(src, opt)
-			m.CompileMs = float64(time.Since(start).Nanoseconds()) / 1e6
-			if err != nil {
-				return base, m, fmt.Errorf("%s (%s): %w: %s", k.Name, variant, err, firstError(crep.Diagnostics))
+			if same {
+				return base, base, nil
 			}
-			abText := elfTextBytes(abBin)
-			m.TextBytes = len(abText)
-			if bytes.Equal(baseText, abText) {
-				m.Exit = base.Exit
-				m.MedianNs = base.MedianNs
-				return base, m, nil
-			}
+			m.TextBytes = ELFTextSize(abBin)
 			abPath := filepath.Join(tmpDir, fmt.Sprintf("%s-%s", k.Name, sanitizeName(variant)))
 			if err := os.WriteFile(abPath, abBin, 0o755); err != nil {
 				return base, m, err
 			}
-			exitA, exitB, medA, medB, err := measurePaired(basePath, abPath, k.Args, samples)
+			exitA, exitB, pair, err := measurePaired(basePath, abPath, k.Args)
 			if err != nil {
 				return base, m, err
 			}
+			if exitA != base.Exit {
+				return base, m, fmt.Errorf("%s: baseline exit changed from %d to %d", k.Name, base.Exit, exitA)
+			}
 			pairBase := base
-			pairBase.Exit, pairBase.MedianNs = exitA, medA
-			m.Exit, m.MedianNs = exitB, medB
+			pairBase.MedianNs = pair.base
+			m.Exit, m.MedianNs = exitB, pair.ablated
 			return pairBase, m, nil
 		}
 
@@ -406,7 +467,7 @@ func RunPassAB(kernels []BenchKernel, passes []string, samples int) (ABReport, e
 		}
 
 		// Individually ablate each backend optimization pass (paired interleaved).
-		for _, stage := range passes {
+		for _, stage := range abPasses {
 			pairBase, ab, err := ablate("no-"+stage, compiler.Options{
 				Opt:           4,
 				OptSet:        true,
@@ -486,19 +547,23 @@ func RunComparativePerf(kernels []BenchKernel, samples int) (PerfReport, error) 
 	ratiosByComp := map[string][]float64{}
 
 	for _, k := range kernels {
-		o4, _, err := buildAndMeasureHilang(k, "hilang-custom-O4", compiler.Options{Opt: 4, OptSet: true}, samples, tmpDir)
+		front, err := frontendOf(k)
+		if err != nil {
+			return rep, err
+		}
+		o4, _, err := buildAndMeasureHilang(front, "hilang-custom-O4", compiler.Options{Opt: 4, OptSet: true}, samples, tmpDir)
 		if err != nil {
 			return rep, err
 		}
 		rep.Measurements = append(rep.Measurements, o4)
 
-		o0, _, err := buildAndMeasureHilang(k, "hilang-custom-O0", compiler.Options{Opt: 0, OptSet: true}, samples, tmpDir)
+		o0, _, err := buildAndMeasureHilang(front, "hilang-custom-O0", compiler.Options{Opt: 0, OptSet: true}, samples, tmpDir)
 		if err != nil {
 			return rep, err
 		}
 		rep.Measurements = append(rep.Measurements, o0)
 
-		llvmM, _, err := buildAndMeasureHilang(k, "hilang-llvm-O4", compiler.Options{Opt: 4, OptSet: true, Backend: "llvm"}, samples, tmpDir)
+		llvmM, _, err := buildAndMeasureHilang(front, "hilang-llvm-O4", compiler.Options{Opt: 4, OptSet: true, Backend: "llvm"}, samples, tmpDir)
 		if err != nil {
 			return rep, err
 		}
@@ -632,12 +697,12 @@ func PerfCases(benchDir string, samples int) []Case {
 }
 
 // ABCases runs per-pass A/B ablation across benchDir and returns verify.Cases.
-func ABCases(benchDir string, samples int) []Case {
+func ABCases(benchDir string) []Case {
 	kernels, err := LoadBenchmarks(benchDir)
 	if err != nil {
 		return []Case{{Name: benchDir, Mode: "ab", Status: "fail", Detail: err.Error()}}
 	}
-	rep, err := RunPassAB(kernels, DefaultABPasses, samples)
+	rep, err := RunPassAB(kernels)
 	if err != nil {
 		return []Case{{Name: benchDir, Mode: "ab", Status: "fail", Detail: err.Error()}}
 	}

@@ -1,0 +1,8 @@
+// expect-error: E.CHECK kernel-code=core-type line=6 message="termination of the mutually recursive functions ping, pong not proved: no choice of"
+module kernel::termination_mutual where
+  // ping and pong call each other on the same n: no choice of measures
+  // decreases at every call between them.
+  mutual
+  total fn ping (n : Nat) : Nat = pong n
+  total fn pong (n : Nat) : Nat = ping n
+  end

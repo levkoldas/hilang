@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-fusion line=11 message="replicas: lastWriter is not commutative on 1 and 2"
 module example::crdt_merge where
   @[open] import std::list
 

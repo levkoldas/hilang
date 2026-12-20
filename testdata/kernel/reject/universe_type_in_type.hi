@@ -1,0 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="universe inconsistency: Type has type Type 1, which is not contained in Type"
+module kernel::universe_type_in_type where
+  // Type is not its own type: Type : Type 1.
+  total fn t : Type 0 = Type 0

@@ -2,7 +2,9 @@ package backend
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 )
@@ -39,7 +41,7 @@ func TestPlanInliningWeighsLoopsAgainstSize(t *testing.T) {
 			t.Fatalf("g has %d instructions", got)
 		}
 		start := time.Now()
-		plan, exact := planInlining(m, callGraphSCCs(m), nil)
+		plan, exact := planInlining(m, callGraphSCCs(m), nil, nil)
 		if d := time.Since(start); d > 50*time.Millisecond {
 			t.Fatalf("planning took %v", d)
 		}
@@ -93,22 +95,22 @@ func TestPlanInliningBudgetBreaksTiesByCalleeName(t *testing.T) {
 	// Replacing either call costs two extra instructions; only one fits.
 	main.Facts.SizeBudget = 16 * (functionSize(main) + 2)
 	sccs := callGraphSCCs(m)
-	got, exact := planInlining(m, sccs, nil)
+	got, exact := planInlining(m, sccs, nil, nil)
 	g, h := [2]string{"main", "g"}, [2]string{"main", "h"}
 	if !exact || len(got) != 2 || !got[g] || got[h] {
 		t.Fatalf("exact %t, plan %v; want only main→g inlined", exact, got)
 	}
-	got, exact = planInlining(m, sccs, map[string]bool{"main": true})
+	got, exact = planInlining(m, sccs, map[string]bool{"main": true}, nil)
 	if !exact || len(got) != 2 || got[g] || got[h] {
 		t.Fatalf("exact %t, plan %v; want both calls pinned", exact, got)
 	}
 }
 
-// More than inlineExactEdges edges are planned exactly by branch-and-bound.
+// A flat entry calling 24 leaves is planned exactly.
 func TestPlanInliningExactBeyondEnumeration(t *testing.T) {
 	m := wideModule()
 	start := time.Now()
-	plan, exact := planInlining(m, callGraphSCCs(m), nil)
+	plan, exact := planInlining(m, callGraphSCCs(m), nil, nil)
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("planning took %v", d)
 	}
@@ -121,13 +123,66 @@ func TestPlanInliningExactBeyondEnumeration(t *testing.T) {
 	}
 }
 
-// Branch-and-bound returns exactly the plan exhaustive enumeration picks
-// (least cost, then fewest inlined edges, then the earliest inlined), on
-// random acyclic call graphs that are not of the flat entry-and-leaves
-// shape.
+// referenceCost scores an assignment of an acyclic call graph literally by
+// the model of planInlining: Σ_alive size' + Σ_kept edges copies(caller)·6·W,
+// with copies(f) = alive(f) + Σ_inlined edges into f n·copies(caller) and
+// alive(f) = entry, export or the callee of a kept edge from code that
+// exists. +Inf when a caller that inlines something breaks its cap.
+func referenceCost(p *inlinePlanner, inline []bool) float64 {
+	n := len(p.size)
+	size := slices.Clone(p.size)
+	for _, f := range p.order {
+		grew := false
+		for k := p.byFrom[f].lo; k < p.byFrom[f].hi; k++ {
+			if ed := &p.edges[k]; inline[k] {
+				size[f] += ed.sites*size[ed.callee] - ed.argCost
+				grew = true
+			}
+		}
+		budget := p.m.Functions[f].Facts.SizeBudget
+		if grew && (size[f] > inlineCallerCap || budget > 0 && 16*size[f] > budget) {
+			return math.Inf(1)
+		}
+	}
+	alive := make([]bool, n)
+	copies := make([]float64, n)
+	if p.entry >= 0 {
+		alive[p.entry] = true
+	}
+	for _, f := range p.roots {
+		alive[f] = true
+	}
+	total := 0.0
+	for i := n - 1; i >= 0; i-- {
+		f := p.order[i]
+		if alive[f] {
+			copies[f]++
+			total += float64(size[f])
+		}
+		if copies[f] == 0 {
+			continue
+		}
+		for k := p.byFrom[f].lo; k < p.byFrom[f].hi; k++ {
+			ed := &p.edges[k]
+			if inline[k] {
+				copies[ed.callee] += copies[f] * float64(ed.sites)
+			} else {
+				alive[ed.callee] = true
+				total += copies[f] * 6 * ed.weight
+			}
+		}
+	}
+	return total
+}
+
+// The search returns exactly the plan exhaustive enumeration picks (least
+// cost, then fewest inlined edges, then the earliest inlined), whatever the
+// warm start, on random acyclic call graphs that are not of the flat
+// entry-and-leaves shape, with exports, size budgets that bind and
+// processed callers whose edges are pinned.
 func TestPlanInliningMatchesEnumeration(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 8))
-	for trial := range 60 {
+	for trial := range 400 {
 		const n = 7
 		m := &Module{Entry: "f0"}
 		for i := range n {
@@ -150,27 +205,46 @@ func TestPlanInliningMatchesEnumeration(t *testing.T) {
 			}
 			body.Term = Term{Kind: TermReturn, Value: regValue(reg)}
 			fn.Blocks = []Block{body}
+			if trial%2 == 1 && r.IntN(3) == 0 {
+				fn.Facts.SizeBudget = 16 * (functionSize(&fn) + r.IntN(120))
+			}
+			if trial%5 == 4 && i > 0 && r.IntN(3) == 0 {
+				m.Exports = append(m.Exports, fn.Name)
+			}
 			m.Functions = append(m.Functions, fn)
+		}
+		done := map[string]bool{}
+		if trial%3 == 2 {
+			for i := range n {
+				if r.IntN(4) == 0 {
+					done[m.Functions[i].Name] = true
+				}
+			}
 		}
 		sccs := callGraphSCCs(m)
 		p := newInlinePlanner(m, sccs)
 		if len(p.edges) == 0 || len(p.edges) > 16 {
 			continue
 		}
-		p.prepareScoring()
 		cur := make([]bool, len(p.edges))
 		best := make([]bool, len(p.edges))
-		bestCost := p.cost(cur)
+		bestCost := referenceCost(p, cur)
 		for mask := 1; mask < 1<<len(p.edges); mask++ {
-			for k := range cur {
+			pinned := false
+			for k, ed := range p.edges {
 				cur[k] = mask&(1<<k) != 0
+				pinned = pinned || cur[k] && done[m.Functions[ed.caller].Name]
 			}
-			if c := p.cost(cur); better(c, cur, bestCost, best) {
+			if c := referenceCost(p, cur); !pinned && better(c, cur, bestCost, best) {
 				bestCost = c
 				copy(best, cur)
 			}
 		}
-		got, exact := planInlining(m, sccs, nil)
+		warm := map[[2]string]bool{}
+		for _, ed := range p.edges {
+			warm[[2]string{m.Functions[ed.caller].Name, m.Functions[ed.callee].Name}] = r.IntN(2) == 0
+		}
+		got, exact := planInlining(m, sccs, done, warm)
 		if !exact {
 			t.Fatalf("trial %d: plan of %d edges not exact", trial, len(p.edges))
 		}

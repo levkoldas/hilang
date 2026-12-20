@@ -2,6 +2,7 @@ package zk
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"hilang/internal/core"
@@ -49,6 +50,14 @@ func TestFunctionCircuit(t *testing.T) {
 	// x = 3 (the witness sample): 27 + 9 + 5.
 	if got := z[r.Index[Output]]; got != 41 {
 		t.Fatalf("out = %d", got)
+	}
+	// A circuit that computes another polynomial (s·x + s + 6) is caught
+	// at the random field points, not only at small samples.
+	bad := *c
+	bad.Assigns = append([]Assign(nil), c.Assigns...)
+	bad.Assigns[1].Expr = bin('+', bin('+', bin('*', vr(c.Assigns[0].Target), vr("x")), vr(c.Assigns[0].Target)), num(6))
+	if _, _, err := bad.CompileChecked(); err == nil || !strings.Contains(err.Error(), "the function's graph") {
+		t.Fatalf("a miscompiled circuit: %v", err)
 	}
 }
 

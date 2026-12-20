@@ -26,8 +26,9 @@ type machineFunc struct {
 // CPU (`x86-64,+ibt`) and optimization level and decodes every function:
 // the domain passes that check properties of the real lowering (CFI
 // landing pads, the atomics' instruction sequences) read the bytes the
-// compiler emits.
-func x86Code(md core.ModuleData, cpu string, opt int) ([]machineFunc, error) {
+// compiler emits. The optimization changes the backend refused are noted
+// on v (domains.View.NoteRefused), whose module md derives from.
+func x86Code(v *domains.View, md core.ModuleData, cpu string, opt int) ([]machineFunc, error) {
 	features, err := backend.ParseCPU(backend.X86_64, cpu, nil)
 	if err != nil {
 		return nil, err
@@ -38,10 +39,11 @@ func x86Code(md core.ModuleData, cpu string, opt int) ([]machineFunc, error) {
 	}
 	engine := query.NewEngine(store)
 	backend.RegisterQueries(engine)
-	obj, _, err := backend.Emit(md, hash.Bytes(core.Encode(md)), backend.Options{Target: backend.X86_64, CPU: features, Opt: opt}, engine)
+	obj, rep, err := backend.Emit(md, hash.Bytes(core.Encode(md)), backend.Options{Target: backend.X86_64, CPU: features, Opt: opt}, engine)
 	if err != nil {
 		return nil, err
 	}
+	v.NoteRefused(rep.ChangesRefused)
 	text, err := backend.Listing(backend.X86_64, obj.Text, obj.Funcs, obj.Relocs)
 	if err != nil {
 		return nil, err
@@ -80,9 +82,10 @@ func mnemonic(inst string) (string, string) {
 // full fence: xchg with memory is locked) and mfence a fence. The machine
 // accesses are matched in order with the source's, whose locations,
 // values and registers they take.
-func litmusMachine(md core.ModuleData, g weakmem.Program) ([][]weakmem.Instr, error) {
+func litmusMachine(v *domains.View, g weakmem.Program) ([][]weakmem.Instr, error) {
 	// The pipeline compiles the module after ad-lower, which performs
 	// std::ad's native effect: no target implements it.
+	md := *v.Data
 	lowered, grads, err := fusion.Differentiate(domains.Load(&md))
 	if err != nil {
 		return nil, err
@@ -90,7 +93,7 @@ func litmusMachine(md core.ModuleData, g weakmem.Program) ([][]weakmem.Instr, er
 	if len(grads) > 0 {
 		md = *lowered
 	}
-	funcs, err := x86Code(asEntry(md, g.Decl), "x86-64", 0)
+	funcs, err := x86Code(v, asEntry(md, g.Decl), "x86-64", 0)
 	if err != nil {
 		return nil, err
 	}

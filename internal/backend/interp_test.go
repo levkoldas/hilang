@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"hilang/internal/hash"
 )
 
 // writeExecutable writes data to path as an executable under
@@ -90,10 +92,64 @@ func TestInterpreterSystemCallTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := uint64(1 << 20)
-	want := outcome{kind: outReturned, value: 5, trace: []sysEvent{{name: sysWrite, args: []uint64{1, addr, 5}}}}
+	// The bytes written are recorded; the buffer's address is not
+	// observed.
+	want := outcome{kind: outReturned, value: 5, trace: []sysEvent{{name: sysWrite, args: []uint64{1, 0, 5}, data: make([]byte, 5)}}}
 	if !o.equal(want) {
 		t.Fatalf("got %+v, want %+v", o, want)
+	}
+	want.trace[0].data[4] = 1
+	if o.equal(want) {
+		t.Fatal("other bytes written compare equal")
+	}
+}
+
+// Outcomes compare allocations through a correspondence between the two
+// runs': returning another block, one holding another word, or blocks in
+// another order differs; dropping a dead allocation, which moves the
+// blocks after it, does not.
+func TestOutcomeAllocationCorrespondence(t *testing.T) {
+	r := regValue
+	run := func(dead bool, tail ...Inst) outcome {
+		var insts []Inst
+		if dead {
+			insts = append(insts, Inst{Op: OpAlloc, Dst: r(9), A: immediate(3)})
+		}
+		insts = append(insts,
+			Inst{Op: OpAlloc, Dst: r(0), A: immediate(1)},
+			Inst{Op: OpAlloc, Dst: r(1), A: immediate(1)},
+			Inst{Op: OpStore, A: r(0), B: immediate(0), C: immediate(1)},
+			Inst{Op: OpStore, A: r(1), B: immediate(0), C: immediate(2)},
+			Inst{Op: OpAlloc, Dst: r(2), A: immediate(2)})
+		insts = append(insts, tail...)
+		m := &Module{Entry: "main", Functions: []Function{{Name: "main", Blocks: []Block{{Label: "entry", Insts: insts,
+			Term: Term{Kind: TermReturn, Value: r(2)}}}}}}
+		o, err := newInterpreter(m, nil).callOutcome(&m.Functions[0], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	pair := func(first, second int) []Inst {
+		return []Inst{
+			{Op: OpStore, A: r(2), B: immediate(0), C: r(first)},
+			{Op: OpStore, A: r(2), B: immediate(1), C: r(second)},
+		}
+	}
+	ret := func(v int) []Inst { return []Inst{{Op: OpMov, Dst: r(2), A: r(v)}} }
+	if a, b := run(false, ret(0)...), run(false, ret(1)...); a.equal(b) {
+		t.Fatal("blocks holding 1 and 2 compare equal")
+	}
+	if a, b := run(false, pair(0, 1)...), run(false, pair(1, 0)...); a.equal(b) {
+		t.Fatal("pairs of blocks in another order compare equal")
+	}
+	if a, b := run(false, pair(0, 0)...), run(false, pair(0, 1)...); a.equal(b) {
+		t.Fatal("a pair of one block twice and a pair of two blocks compare equal")
+	}
+	for _, tail := range [][]Inst{ret(0), ret(1), pair(0, 1), pair(1, 1)} {
+		if a, b := run(false, tail...), run(true, tail...); !a.equal(b) || !b.equal(a) {
+			t.Fatal("a dead allocation refutes")
+		}
 	}
 }
 
@@ -143,5 +199,65 @@ func TestInterpreterWordSpansPages(t *testing.T) {
 		if got, want := in.load(addr), uint64(0xaa77665544332211); got != want {
 			t.Fatalf("overlapping load at %#x = %#x, want %#x", addr, got, want)
 		}
+	}
+}
+
+// Every differential run reads the module's constant pool: a function
+// loading a constant agrees with one returning it, and disagrees with
+// one returning another word, on every run, the reset ones included.
+func TestDisproofRunsReadConstants(t *testing.T) {
+	const word = uint64(0x5eed_c0de_1234_5678)
+	m := &Module{rodata: &rodataPool{}}
+	sym := m.rodata.wordsSymbol([]uint64{7, word})
+	load := &Function{Name: "f", Blocks: []Block{{
+		Label: "entry",
+		Insts: []Inst{
+			{Op: OpDataAddr, Dst: regValue(0), Target: sym},
+			{Op: OpLoad, Dst: regValue(1), A: regValue(0), B: immediate(1)},
+		},
+		Term: Term{Kind: TermReturn, Value: regValue(1)},
+	}}}
+	constant := func(v uint64) *Function {
+		return &Function{Name: "f", Blocks: []Block{{Label: "entry", Term: Term{Kind: TermReturn, Value: immediate(v)}}}}
+	}
+	m.Functions = []Function{*load}
+	if desc, bad := interpretedDisproof(m, load, constant(word), hash.Hash{}); bad {
+		t.Fatalf("loading the constant disproved against returning it: %s", desc)
+	}
+	if _, bad := interpretedDisproof(m, load, constant(word+1), hash.Hash{}); !bad {
+		t.Fatal("loading the constant not disproved against returning another word")
+	}
+	in := newInterpreter(m, nil)
+	for range 2 {
+		in.resetRun(disproofFuel)
+		if o, err := in.callOutcome(load, nil); err != nil || o.kind != outReturned || o.value != word {
+			t.Fatalf("a reset run loaded %+v, %v; want %#x", o, err, word)
+		}
+	}
+}
+
+// An arena reset into an allocation shortens it to the words below the
+// reset (readAll shrinks its buffer to what it read): the allocations
+// after reuse the memory above, which is no longer the block's. Two runs
+// returning the shrunk block agree whatever they store there afterwards.
+func TestOutcomeShrunkAllocation(t *testing.T) {
+	r := regValue
+	run := func(later uint64) outcome {
+		m := &Module{Entry: "main", Functions: []Function{{Name: "main", Blocks: []Block{{Label: "entry", Insts: []Inst{
+			{Op: OpAlloc, Dst: r(0), A: immediate(4)},
+			{Op: OpStore, A: r(0), B: immediate(0), C: immediate(7)},
+			{Op: OpAdd, Dst: r(1), A: r(0), B: immediate(8)},
+			{Op: OpHeapReset, A: r(1)},
+			{Op: OpAlloc, Dst: r(2), A: immediate(2)},
+			{Op: OpStore, A: r(2), B: immediate(0), C: immediate(later)},
+		}, Term: Term{Kind: TermReturn, Value: r(0)}}}}}}
+		o, err := newInterpreter(m, nil).callOutcome(&m.Functions[0], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	if a, b := run(1), run(2); !a.equal(b) {
+		t.Fatal("words above an arena reset compared as the shrunk block's")
 	}
 }

@@ -79,8 +79,10 @@ type proofKey struct {
 	digest   hash.Hash
 }
 
-// checkedPayloads remembers the payloads already re-checked in this
-// process, by content address and claimed before/after hashes.
+// checkedPayloads remembers the payloads re-checked earlier in this
+// process, by relation, content address and claimed before/after hashes.
+// Nothing outside the process stands in for a re-check: a claim is
+// admitted only once this process's checkers accepted its exact payload.
 var checkedPayloads sync.Map // proofKey -> struct{}
 
 type proofSource struct {
@@ -92,14 +94,6 @@ type proofSource struct {
 func (s proofSource) lookup(k proofKey) (payload []byte, present, checked bool, err error) {
 	if !s.uncached {
 		_, checked = checkedPayloads.Load(k)
-		if !checked {
-			if checked, err = checkedBefore(k); err != nil {
-				return nil, false, false, err
-			}
-			if checked {
-				checkedPayloads.Store(k, struct{}{})
-			}
-		}
 	}
 	if s.store != nil {
 		// The Store admits only owned, digest-checked bytes. Once the
@@ -122,8 +116,9 @@ func (s proofSource) lookup(k proofKey) (payload []byte, present, checked bool, 
 // fold claim is re-evaluated, bdd and ring claims are re-proved from their
 // payload (two length-prefixed bv encodings), a magic-division claim
 // re-checks the Granlund–Montgomery hypothesis of its triple and that its
-// quotient is the emitted template, a tensor-rule claim must name a known
-// tensor rule, value-graph claims replay their proof, and a checked claim
+// quotient is the emitted template, a tensor-equal claim's two matrix
+// expressions normalize to the same polynomial (tensor.go), value-graph
+// claims replay their proof, and a checked claim
 // must leave its function unchanged. The pipeline relations of a
 // compilation's chain (PipelineRelations) stand for entries whose own
 // certificates the chain's verifier re-checks. Any other relation is
@@ -212,9 +207,7 @@ func (r *ReflCert) checkClaims(source proofSource, external map[string]ClaimChec
 			return fmt.Errorf("claim %d (%s): %w", i, c.Relation, err)
 		}
 		if !source.uncached {
-			if err := noteChecked(key); err != nil {
-				return fmt.Errorf("claim %d (%s): %w", i, c.Relation, err)
-			}
+			checkedPayloads.Store(key, struct{}{})
 		}
 	}
 	return nil
@@ -233,16 +226,8 @@ const RelChecked = "checked"
 var PipelineRelations = map[string]bool{"identity": true, "kernel-readmitted": true, "proof-erased": true, "backend": true, "validates": true}
 
 // checkedRelations are the relations whose payloads Verify re-checks.
-var checkedRelations = map[string]bool{"bdd": true, "ring": true, "magic-division": true, "tensor-rule": true, "fold": true, "value-graph": true,
+var checkedRelations = map[string]bool{"bdd": true, "ring": true, "magic-division": true, "tensor-equal": true, "fold": true, "value-graph": true,
 	"machine-value-graph": true}
-
-// tensorRules are the tensor e-graph rules of the backend, each an
-// identity of the matrix ring over Z/2^64 (T is transposition, k a scalar).
-var tensorRules = map[string]bool{
-	"T(Ta)=a": true, "T(a±b)=Ta±Tb": true, "T(ka)=kTa": true, "T(ab)=TbTa": true,
-	"(ab)c=a(bc)": true, "ab+ac=a(b+c)": true, "ac+bc=(a+b)c": true,
-	"k(ab)=(ka)b=a(kb)": true, "k(a+b)=ka+kb": true, "a+b=b+a": true,
-}
 
 func checkClaim(relation string, payload []byte) error {
 	switch relation {
@@ -250,11 +235,8 @@ func checkClaim(relation string, payload []byte) error {
 		return checkFold(string(payload))
 	case "value-graph", "machine-value-graph":
 		return vg.VerifyProof(payload, 1<<16)
-	case "tensor-rule":
-		if !tensorRules[string(payload)] {
-			return fmt.Errorf("unknown tensor rule %q", payload)
-		}
-		return nil
+	case "tensor-equal":
+		return checkTensorEqual(payload)
 	case "magic-division":
 		if len(payload) == 0 || payload[0] > 1 {
 			return errors.New("bad magic-division kind")

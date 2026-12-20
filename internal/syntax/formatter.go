@@ -25,13 +25,6 @@ func Format(f *File) ([]byte, error) {
 		}
 	}
 	pr := &printer{comments: f.Comments, src: f.Source}
-	for _, dir := range f.Directives {
-		text := "#" + dir.Name
-		for _, a := range dir.Args {
-			text += " " + a
-		}
-		pr.line(0, dir.Span.Lo, text)
-	}
 	for _, attr := range f.Attributes {
 		pr.line(0, attr.Span.Lo, formatAttribute(attr))
 	}
@@ -55,6 +48,10 @@ type printer struct {
 	comments []Comment
 	next     int // first comment not yet printed
 	src      []byte
+	// tail is the length of b when its last line ends with a trailing
+	// comment, which a second comment must not be appended to (it would
+	// become part of the first).
+	tail int
 }
 
 func pad(level int) string {
@@ -116,24 +113,19 @@ func (pr *printer) finish(text string) {
 
 // flush returns the comments before source offset lo as output lines at
 // level. A comment that followed code on its source line is appended to
-// the last output line instead (in the builder when the text to return
-// is empty so far).
+// the last output line in the builder when that line holds code and no
+// comment yet; otherwise it gets a line of its own.
 func (pr *printer) flush(lo uint32, level int) string {
 	var out strings.Builder
 	for pr.next < len(pr.comments) && pr.comments[pr.next].Span.Lo < lo {
 		c := pr.comments[pr.next]
 		pr.next++
 		text := commentText(c)
-		if pr.trailing(c) {
-			if out.Len() > 0 {
-				s := strings.TrimSuffix(out.String(), "\n")
-				out.Reset()
-				out.WriteString(s + " " + text + "\n")
-				continue
-			}
-			if s := pr.b.String(); strings.HasSuffix(s, "\n") {
+		if pr.trailing(c) && out.Len() == 0 {
+			if s := pr.b.String(); strings.HasSuffix(s, "\n") && pr.b.Len() != pr.tail {
 				pr.b.Reset()
 				pr.b.WriteString(s[:len(s)-1] + " " + text + "\n")
+				pr.tail = pr.b.Len()
 				continue
 			}
 		}
@@ -146,13 +138,14 @@ func (pr *printer) flush(lo uint32, level int) string {
 }
 
 // flushInline returns the comments before lo for a line inside a multi-line
-// expression; trailing comments end the line before it.
+// expression; the first trailing comment ends the line before it, any
+// other gets a line of its own.
 func (pr *printer) flushInline(lo uint32, level int) (trailing, leading string) {
 	for pr.next < len(pr.comments) && pr.comments[pr.next].Span.Lo < lo {
 		c := pr.comments[pr.next]
 		pr.next++
-		if pr.trailing(c) && leading == "" {
-			trailing += " " + commentText(c)
+		if pr.trailing(c) && trailing == "" && leading == "" {
+			trailing = " " + commentText(c)
 			continue
 		}
 		if pr.blankBefore(c.Span.Lo) {
@@ -207,16 +200,14 @@ func formatAttribute(a Attribute) string {
 			b.WriteString(", ")
 		}
 		b.WriteString(arg.Name)
-		if len(arg.Values) > 0 || len(arg.Nested) > 0 {
+		if len(arg.Values) > 0 {
 			b.WriteByte('(')
-			parts := make([]string, 0, len(arg.Values)+len(arg.Nested))
-			for _, v := range arg.Values {
-				parts = append(parts, attrValue(v))
+			for i, v := range arg.Values {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(attrValue(v))
 			}
-			for _, n := range arg.Nested {
-				parts = append(parts, formatAttribute(n))
-			}
-			b.WriteString(strings.Join(parts, ", "))
 			b.WriteByte(')')
 		}
 	}
@@ -264,6 +255,15 @@ func (pr *printer) methodDefs(clauses []Clause, level int) {
 		}
 		pr.finish(text + " =" + pr.body(c.Body, level))
 	}
+}
+
+// theoremStatement renders a theorem's statement: a proposition over terms
+// as the formula itself.
+func theoremStatement(r *TypeExpr) string {
+	if r != nil && r.Kind == TypeRefine && r.Name == "_" && r.Left != nil && r.Left.Name == "Prop" {
+		return r.Pred.String()
+	}
+	return formatType(r)
 }
 
 func (pr *printer) decl(d Decl, level int) {
@@ -335,14 +335,10 @@ func (pr *printer) decl(d Decl, level int) {
 		}
 	case DeclType:
 		pr.line(level, lo, head+"type "+d.Name+formatBinders(d.Binders)+" = "+formatType(d.Result))
-	case DeclTheorem, DeclLemma, DeclLaw:
+	case DeclTheorem, DeclLemma:
 		head += d.Kind.String() + " " + d.Name + formatBinders(d.Binders)
-		statement := formatType(d.Result)
-		if r := d.Result; r != nil && r.Kind == TypeRefine && r.Name == "_" && r.Left != nil && r.Left.Name == "Prop" {
-			statement = r.Pred.String() // a proposition over terms
-		}
 		pr.begin(level, lo)
-		pr.finish(head + " : " + statement + " := " + pr.proof(d.Proof, level+1))
+		pr.finish(head + " : " + theoremStatement(d.Result) + " := " + pr.proof(d.Proof, level+1))
 	case DeclMacro:
 		pr.begin(level, lo)
 		pr.finish(head + "macro " + d.Name + formatBinders(d.Binders) + " =" + pr.body(d.Body, level))
@@ -358,51 +354,54 @@ func (pr *printer) decl(d Decl, level int) {
 			}
 			text += formatType(&d.Extends[i])
 		}
+		if len(d.Fields) == 0 && len(d.Clauses) == 0 && len(d.Where) == 0 {
+			pr.line(level, lo, text+" where {}")
+			break
+		}
 		pr.line(level, lo, text+" where")
 		for _, f := range d.Fields {
 			pr.line(level+1, f.Span.Lo, f.Name+" : "+formatType(f.Type))
 		}
 		pr.methodDefs(d.Clauses, level+1)
+		for _, law := range d.Where {
+			pr.line(level+1, law.Span.Lo, formatAttributes(law.Attributes)+"theorem "+law.Name+formatBinders(law.Binders)+" : "+theoremStatement(law.Result))
+		}
 	case DeclInstance:
 		head += "instance"
 		if d.Name != "" {
 			head += " " + d.Name
 		}
-		pr.line(level, lo, head+formatBinders(d.Binders)+" : "+formatType(d.Result)+" where")
+		head += formatBinders(d.Binders) + " : " + formatType(d.Result) + " where"
+		if len(d.Clauses) == 0 && len(d.Where) == 0 {
+			// Every method takes the class's default, every law its
+			// automatic proof.
+			pr.line(level, lo, head+" {}")
+			break
+		}
+		pr.line(level, lo, head)
 		pr.methodDefs(d.Clauses, level+1)
+		for _, law := range d.Where {
+			pr.begin(level+1, law.Span.Lo)
+			pr.finish("theorem " + law.Name + " := " + pr.proof(law.Proof, level+2))
+		}
 	case DeclMutual:
 		pr.line(level, lo, head+"mutual")
 		for _, w := range d.Where {
 			pr.decl(w, level+1)
 		}
 		pr.line(level, d.Span.Hi-1, "end")
-	case DeclFn, DeclResearch:
+	case DeclFn:
 		for _, m := range d.Modifiers {
 			head += m + " "
 		}
-		if d.Kind == DeclFn {
-			head += "fn "
-		} else {
-			head += d.Keyword + " "
-		}
-		head += d.Name + formatBinders(d.Binders) + formatDeclAnnotations(d)
-		pr.line(level, lo, head)
+		pr.signature(level, lo, head+"fn "+d.Name, d)
 		pr.declTail(d, level)
-	default:
-		head += d.Keyword
-		if d.Name != "" {
-			head += " " + d.Name
+	case DeclProtocol:
+		pr.line(level, lo, head+"protocol "+d.Name+" {")
+		for _, f := range d.Fields {
+			pr.line(level+1, f.Span.Lo, f.Name+" : "+FormatSession(f.Session))
 		}
-		if len(d.Fields) > 0 {
-			pr.line(level, lo, head+" {")
-			for _, f := range d.Fields {
-				pr.line(level+1, f.Span.Lo, f.Name+" : "+formatType(f.Type))
-			}
-			pr.line(level, d.Fields[len(d.Fields)-1].Span.Hi, "}")
-		} else {
-			pr.line(level, lo, head+formatBinders(d.Binders)+formatDeclAnnotations(d))
-		}
-		pr.declTail(d, level)
+		pr.line(level, d.Span.Hi-1, "}")
 	}
 }
 
@@ -413,12 +412,6 @@ func (pr *printer) declTail(d Decl, level int) {
 	if d.Body != nil {
 		pr.begin(level+1, d.Body.Span.Lo)
 		pr.finish("=" + pr.body(d.Body, level+1))
-	}
-	if len(d.Where) > 0 {
-		pr.line(level+1, d.Where[0].Span.Lo, "where")
-		for _, w := range d.Where {
-			pr.decl(w, level+2)
-		}
 	}
 }
 
@@ -440,24 +433,87 @@ func formatDeclAnnotations(d Decl) string {
 	return b.String()
 }
 
+// signature prints a function's head, binders and annotations. A binder
+// or result type that began its source line keeps a line of its own
+// (§1.1: each may start a continuation line), so the comments after each
+// stay on its line.
+func (pr *printer) signature(level int, lo uint32, head string, d Decl) {
+	pr.begin(level, lo)
+	var b strings.Builder
+	b.WriteString(head)
+	for _, bd := range d.Binders {
+		if pr.beginsLine(bd.Span.Lo) {
+			b.WriteString(pr.newline(bd.Span.Lo, level+2))
+		} else {
+			b.WriteByte(' ')
+		}
+		b.WriteString(formatBinder(bd))
+	}
+	ann := formatDeclAnnotations(d)
+	if d.Result != nil {
+		if colon, ok := pr.colonBefore(d.Result.Span.Lo); ok && pr.beginsLine(colon) {
+			b.WriteString(pr.newline(colon, level+2))
+			ann = strings.TrimPrefix(ann, " ")
+		}
+	}
+	b.WriteString(ann)
+	pr.finish(b.String())
+}
+
+// beginsLine reports whether only blanks precede offset off on its source
+// line.
+func (pr *printer) beginsLine(off uint32) bool {
+	for i := min(int(off), len(pr.src)) - 1; i >= 0; i-- {
+		switch pr.src[i] {
+		case '\n':
+			return true
+		case ' ', '\t', '\r', '\f', '\v':
+			continue
+		}
+		return false
+	}
+	return off > 0
+}
+
+// colonBefore is the offset of the `:` that precedes offset off past
+// blanks, if any.
+func (pr *printer) colonBefore(off uint32) (uint32, bool) {
+	for i := min(int(off), len(pr.src)) - 1; i >= 0; i-- {
+		switch pr.src[i] {
+		case ' ', '\t', '\r', '\n', '\f', '\v':
+			continue
+		case ':':
+			return uint32(i), true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
 func formatBinders(bs []Binder) string {
 	var b strings.Builder
 	for _, bd := range bs {
 		b.WriteByte(' ')
-		switch bd.Kind {
-		case BinderImplicit:
-			b.WriteString("{" + bd.Name + " : " + formatType(bd.Type) + "}")
-		case BinderInstance:
-			b.WriteString("[" + bd.Name + " : " + formatType(bd.Type) + "]")
-		default:
-			b.WriteByte('(')
-			if bd.Mult != Unrestricted {
-				b.WriteString(multText(bd.Mult) + " ")
-			}
-			b.WriteString(bd.Name + " : " + formatType(bd.Type) + ")")
-		}
+		b.WriteString(formatBinder(bd))
 	}
 	return b.String()
+}
+
+func formatBinder(bd Binder) string {
+	mult := ""
+	if bd.MultGiven {
+		mult = multText(bd.Mult) + " "
+	}
+	switch bd.Kind {
+	case BinderImplicit:
+		return "{" + mult + bd.Name + " : " + formatType(bd.Type) + "}"
+	case BinderInstance:
+		if bd.Name == "" {
+			return "[" + formatType(bd.Type) + "]"
+		}
+		return "[" + bd.Name + " : " + formatType(bd.Type) + "]"
+	}
+	return "(" + mult + bd.Name + " : " + formatType(bd.Type) + ")"
 }
 
 func multText(m Mult) string {
@@ -499,8 +555,11 @@ func formatType(t *TypeExpr) string {
 		return "{" + t.Name + " : " + formatType(t.Left) + " | " + t.Pred.String() + "}"
 	case TypeArrow, TypeSigma:
 		op := " -> "
-		if t.Kind == TypeSigma {
+		switch {
+		case t.Kind == TypeSigma:
 			op = " ** "
+		case t.Name == EffectfulArrow:
+			op = " => "
 		}
 		if len(t.Binders) > 0 {
 			return strings.TrimSpace(formatBinders(t.Binders)) + op + formatType(t.Result)
@@ -525,13 +584,9 @@ func formatType(t *TypeExpr) string {
 	case TypeParen:
 		return "(" + formatType(t.Result) + ")"
 	case TypeCap:
-		return "cap<" + t.Cap + ">"
+		return formatCap(t.Cap)
 	case TypeSess:
-		s := "sess " + t.Name
-		if len(t.Args) > 0 {
-			s += "<" + formatType(&t.Args[0]) + ">"
-		}
-		return s
+		return "sess " + t.Name
 	case TypeSum:
 		return formatType(t.Left) + " + " + formatType(t.Right)
 	case TypeLens:
@@ -540,9 +595,6 @@ func formatType(t *TypeExpr) string {
 		parts := make([]string, 0, len(t.Args)+1)
 		for i := range t.Args {
 			parts = append(parts, formatType(&t.Args[i]))
-		}
-		if t.Name == "Tuple" {
-			return "(" + strings.Join(parts, ", ") + ")"
 		}
 		return t.Name + "<" + strings.Join(parts, ", ") + ">"
 	}
@@ -581,13 +633,10 @@ func formatRow(r *Row) string {
 	parts := make([]string, 0, len(r.Items)+1)
 	for _, item := range r.Items {
 		s := item.Name
-		if len(item.Args) > 0 || item.Pred != nil {
-			args := make([]string, 0, len(item.Args)+1)
+		if len(item.Args) > 0 {
+			args := make([]string, 0, len(item.Args))
 			for i := range item.Args {
 				args = append(args, formatType(&item.Args[i]))
-			}
-			if item.Pred != nil {
-				args = append(args, item.Pred.String())
 			}
 			s += "<" + strings.Join(args, ", ") + ">"
 		}
@@ -616,10 +665,13 @@ func formatGradePrec(g *GradeExpr, min int) string {
 		return g.Name
 	case GradeInf:
 		return "ω"
-	case GradeAdd, GradeMul:
+	case GradeAdd, GradeMul, GradeSub:
 		op, prec := "+", 1
-		if g.Kind == GradeMul {
+		switch g.Kind {
+		case GradeMul:
 			op, prec = "*", 2
+		case GradeSub:
+			op = "-"
 		}
 		if len(g.Args) == 2 {
 			s := formatGradePrec(&g.Args[0], prec) + " " + op + " " + formatGradePrec(&g.Args[1], prec+1)
@@ -663,14 +715,8 @@ func formatContract(c Contract) string {
 		return head + " { " + c.Text + " }"
 	case ContractConstantTime:
 		return head + "(" + formatInline(c.Term) + ")"
-	case ContractABI, ContractAlign:
-		return head + "(" + c.Text + ")"
 	case ContractProofBudget, ContractSolver:
 		return head + " " + c.Text
-	case ContractHint:
-		return head + " [" + strings.Join(c.Values, ", ") + "]"
-	case ContractTarget:
-		return head + "(" + strings.Join(c.Values, " | ") + ")"
 	default:
 		return head
 	}
@@ -811,6 +857,17 @@ func (pr *printer) body(e *Expr, level int) string {
 		b.WriteString(pr.expr(e, 0, level+1))
 		return b.String()
 	}
+	if e != nil && e.Kind == ExprLet {
+		// A let in body position opens a layout block at its column: every
+		// line it continues on must lie right of the let. One that spans
+		// lines starts its own line, one level deeper, which its nested
+		// lines are indented beyond.
+		s := pr.expr(e, 0, level+1)
+		if strings.Contains(s, "\n") {
+			return pr.newline(e.Span.Lo, level+1) + s
+		}
+		return " " + s
+	}
 	if e == nil || e.Kind != ExprBlock {
 		return " " + pr.expr(e, 0, level)
 	}
@@ -875,7 +932,9 @@ func (pr *printer) exprNode(e *Expr, level int) string {
 	case ExprBind:
 		return pr.stmt(e, level)
 	case ExprIf:
-		s := "if " + pr.expr(e.Value, 0, level) + " then" + pr.body(e.Then, level)
+		// An open-ended condition (if, let, match, …) would swallow the
+		// `then`: it keeps its parentheses, as a match scrutinee does.
+		s := "if " + pr.expr(e.Value, 2, level) + " then" + pr.body(e.Then, level)
 		if strings.Contains(s, "\n") {
 			s += "\n" + pad(level)
 		} else {
@@ -912,7 +971,11 @@ func (pr *printer) exprNode(e *Expr, level int) string {
 		}
 		return "perform " + e.Name + "(" + strings.Join(parts, ", ") + ")"
 	case ExprResume:
-		out := "resume " + e.Name + " " + pr.expr(e.Value, 0, level)
+		value := 0
+		if len(e.Args) > 0 {
+			value = 2 // an open-ended value would swallow the `with`
+		}
+		out := "resume " + e.Name + " " + pr.expr(e.Value, value, level)
 		if len(e.Args) > 0 {
 			parts := make([]string, 0, len(e.Args))
 			for _, a := range e.Args {
@@ -923,12 +986,10 @@ func (pr *printer) exprNode(e *Expr, level int) string {
 		return out
 	case ExprThrow, ExprDrop, ExprTick, ExprSynchronous:
 		return e.Kind.String() + " " + pr.expr(e.Body, 0, level)
-	case ExprRevise, ExprRevoke, ExprConsume:
-		parts := make([]string, 0, len(e.Args))
-		for _, a := range e.Args {
-			parts = append(parts, pr.expr(a, 0, level))
-		}
-		return e.Kind.String() + "(" + strings.Join(parts, ", ") + ")"
+	case ExprRevoke, ExprConsume:
+		return e.Kind.String() + "(" + pr.expr(e.Args[0], 0, level) + ")"
+	case ExprRevise:
+		return "revise(" + pr.expr(e.Args[0], 0, level) + ", " + formatType(e.Type) + ")"
 	case ExprBorrow:
 		return "borrow " + e.Name + " in " + pr.braces(e.Body, level)
 	case ExprRegion:

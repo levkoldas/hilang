@@ -33,7 +33,7 @@ func TestVerilogUnderIcarus(t *testing.T) {
 		for k := range 2 + r.IntN(8) {
 			name := fmt.Sprint("n", k)
 			d.index[name] = len(d.Nodes)
-			d.Nodes = append(d.Nodes, Node{Name: name, Class: classes[r.IntN(len(classes))],
+			d.Nodes = append(d.Nodes, Node{Name: name, Op: classes[r.IntN(len(classes))],
 				Args: []string{values[r.IntN(len(values))], values[r.IntN(len(values))]}})
 			values = append(values, name)
 		}

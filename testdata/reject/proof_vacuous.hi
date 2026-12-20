@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-proof line=3 message="bogus holds only vacuously: its hypotheses x > 0, x < 0 contradict each other (or it"
 module example::proof_vacuous where
   theorem bogus (x : Int) (h1 : {p : Prop | x > 0}) (h2 : {p : Prop | x < 0}) : x = 5 := by { omega }
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=6 message="weather: P(result = 1 | conditions) = 27/34 ≈ 0.794118 is outside the refinement [900,"
 module example::ppl_posterior where
   @[open] import std::dist
 

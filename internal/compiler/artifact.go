@@ -24,22 +24,29 @@ func (n nativeCode) size() int {
 // and the manifest fields. On failure it returns the diagnostic code.
 func emitArtifact(ctx *pass.Context, cfg config, m ir.Module, native nativeCode, fields map[string]any, loc *locator) ([]byte, string, error) {
 	if passes.IsDomainEmit(cfg.emit) {
+		refused := ctx.RefusedChanges()
 		out, err := emitDomain(ctx, cfg.emit, m)
-		return out, "E.DOMAIN", err
+		if err != nil {
+			return nil, "E.DOMAIN", err
+		}
+		if n := ctx.RefusedChanges() - refused; cfg.strict && n > 0 {
+			return nil, "E.STRICT", fmt.Errorf("strict mode forbids refused optimization changes (%d refused) in the native compilation of the %s artifact", n, cfg.emit)
+		}
+		return out, "", nil
 	}
 	if cfg.emit == "check" {
 		return cbor.EncodeMaps(fields), "", nil
 	}
 	manifest := cbor.EncodeMaps(fields)
 	if native.mir != nil {
-		return emitLLVM(cfg, native.mir, manifest)
+		return emitLLVM(cfg, native, manifest)
 	}
-	unit := codegen.Unit{Triple: cfg.target, Object: native.object, Manifest: manifest, Debug: debugInfo(loc, native.object), CPU: cfg.cpu}
+	unit := codegen.Unit{Triple: cfg.target, Object: native.object, Manifest: manifest, Debug: debugInfo(loc, native.object), CPU: cfg.cpu, Arena: native.arena}
 	var out []byte
 	var err error
 	switch {
 	case cfg.image != "":
-		if out, err = codegen.Executable(unit); err == nil {
+		if out, err = codegen.Executable(unit, cfg.link); err == nil {
 			out, err = codegen.Image(out, cfg.image)
 		}
 		return out, "E.IMAGE", err
@@ -48,7 +55,7 @@ func emitArtifact(ctx *pass.Context, cfg config, m ir.Module, native nativeCode,
 			out, err = linkSeparate(cfg, loc, out)
 		}
 	case cfg.emit == "elf":
-		out, err = codegen.Executable(unit)
+		out, err = codegen.Executable(unit, cfg.link)
 	case cfg.emit == "obj":
 		out, err = codegen.Object(unit)
 	case cfg.emit == "asm":
@@ -93,19 +100,17 @@ func debugInfo(loc *locator, obj *backend.Object) *codegen.Debug {
 }
 
 // emitLLVM writes the LLVM IR of the backend's optimized MIR (--emit=llvm)
-// or, with --backend=llvm, compiles it with llc (and links it with ld.lld).
-func emitLLVM(cfg config, mir *backend.Module, manifest []byte) ([]byte, string, error) {
-	ir, err := codegen.LLVM(mir, cfg.target, manifest)
-	if err != nil {
-		return nil, "E.CODEGEN", err
-	}
+// or, with --backend=llvm, links llc's validated object (emitNative)
+// with ld.lld.
+func emitLLVM(cfg config, native nativeCode, manifest []byte) ([]byte, string, error) {
 	switch {
 	case cfg.emit == "llvm":
-		return ir, "", nil
+		ir, err := codegen.LLVM(native.mir, cfg.target, manifest)
+		return ir, "E.CODEGEN", err
 	case cfg.image != "":
 		return nil, "E.IMAGE", fmt.Errorf("firmware images come from the custom backend (--backend=custom)")
 	case cfg.emit == "elf" || cfg.emit == "obj":
-		out, err := codegen.LLVMBuildWithID(ir, cfg.target, cfg.emit, hash.Bytes(manifest))
+		out, err := codegen.LLVMLink(native.llvmObject, cfg.target, cfg.emit, manifest, hash.Bytes(manifest))
 		return out, "E.CODEGEN", err
 	}
 	return nil, "E.CODEGEN", fmt.Errorf("--backend=llvm does not emit %s", cfg.emit)

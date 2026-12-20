@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-trs line=16 message="plus: no lexicographic path order orients every rule, so termination is not proved"
 /// A law swapping the arguments: no path order orients plus Z x → plus
 /// x Z, so rewriting with it may not terminate. rewrite-termination-check
 /// rejects the law.

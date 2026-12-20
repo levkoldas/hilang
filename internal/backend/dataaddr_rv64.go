@@ -29,9 +29,12 @@ func (e *riscvEncoder) emitAddress(rd int, sym string) {
 }
 
 // riscvModuleRelocs turns a patch the module cannot resolve into
-// relocations: a constant's address, or a call into another object.
+// relocations: a constant's or another object's function's address, or
+// a call into another object.
 func riscvModuleRelocs(m *Module, fm *FuncMap, p riscvPatch, at int) ([]Reloc, bool) {
 	switch p.kind {
+	case riscvPatchFunc:
+		return riscvFuncReloc(m, fm, p, at)
 	case riscvPatchData:
 		if !m.linkData(p.target) {
 			return nil, false
@@ -53,7 +56,7 @@ func riscvModuleRelocs(m *Module, fm *FuncMap, p riscvPatch, at int) ([]Reloc, b
 			fm.Calls = map[int]ExternCall{}
 		}
 		fm.Calls[at] = ExternCall{Symbol: p.target, Sig: sig}
-		return []Reloc{{Offset: at, Kind: RelocRVCallPLT, Symbol: p.target}}, true
+		return []Reloc{{Offset: at, Kind: RelocRVCallPLT, Symbol: sig.linkSymbol(p.target)}}, true
 	}
 	return nil, false
 }

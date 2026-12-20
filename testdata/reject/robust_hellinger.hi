@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="reweighted: the observed shift has Hellinger distance 0.0712, beyond the radius 0.010"
 module example::robust_hellinger where
   @[open] import std::list
   @[open] import std::nn

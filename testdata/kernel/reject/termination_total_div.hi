@@ -1,0 +1,4 @@
+// expect-error: E.CHECK kernel-code=core-type line=4 message="loop is declared total but its effect row has div: a total function terminates"
+module kernel::termination_total_div where
+  // `total` promises termination, which the div in the row disclaims.
+  total fn loop (n : Nat) : Nat ! {div} = loop n

@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="universe inconsistency: constructor MkBig of Big : Type has a field of type Type : Type"
+module kernel::universe_large_field where
+  // A field of type Type lives in Type 1, too large for a datatype in Type.
+  data Big : Type 0 where
+    MkBig : Type 0 -> Big

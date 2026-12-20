@@ -17,7 +17,6 @@ type File struct {
 	Decls      []Decl
 	Spans      []ir.Span
 	FileHash   hash.Hash
-	Directives []Directive
 	Comments   []Comment
 	ProofNotes []string
 	Attributes []Attribute
@@ -37,7 +36,6 @@ const (
 	TokChar
 	TokKeyword
 	TokSymbol
-	TokDirective
 	TokComment
 	TokDocComment
 	TokProofNote
@@ -50,7 +48,7 @@ const (
 func (k TokenKind) String() string {
 	return [...]string{
 		"EOF", "IDENT", "QIDENT", "INT", "FLOAT", "STRING", "CHAR", "KEYWORD",
-		"SYMBOL", "DIRECTIVE", "COMMENT", "DOC", "PROOFNOTE", "NEWLINE",
+		"SYMBOL", "COMMENT", "DOC", "PROOFNOTE", "NEWLINE",
 		"INDENT", "DEDENT", "INVALID",
 	}[k]
 }
@@ -80,27 +78,22 @@ const (
 	DeclFn
 	DeclTheorem
 	DeclLemma
-	DeclLaw
 	DeclProtocol
-	DeclRegion
-	DeclFeature
-	DeclTarget
 	DeclMacro
 	DeclInstance
 	DeclMeasure
-	DeclResearch
 	DeclStructure // structure S (params) where fields
 	DeclClass     // class C (params) where method signatures (Fields)
 	DeclMutual    // mutual … end: Where holds the mutually recursive declarations
 )
 
-func (k DeclKind) String() string {
-	return [...]string{
-		"import", "effect", "handler", "data", "type", "fn", "theorem", "lemma",
-		"law", "protocol", "region", "feature", "target", "macro", "instance",
-		"measure", "research", "structure", "class", "mutual",
-	}[k]
+// declKeywords spells each declaration kind as the keyword beginning it.
+var declKeywords = [...]string{
+	"import", "effect", "handler", "data", "type", "fn", "theorem", "lemma",
+	"protocol", "macro", "instance", "measure", "structure", "class", "mutual",
 }
+
+func (k DeclKind) String() string { return declKeywords[k] }
 
 // Decl is a uniform concrete-syntax declaration node. Unused fields are left
 // zero-valued; every production of decl is represented by this one type so
@@ -108,10 +101,9 @@ func (k DeclKind) String() string {
 type Decl struct {
 	Kind       DeclKind
 	Name       string     // declared identifier
-	Path       string     // qualified name (module, protocol, target)
+	Path       string     // qualified name (import path, handler effect)
 	Alias      string     // import alias
 	Hash       string     // import hash literal
-	Keyword    string     // research keyword, target/macro discipline
 	Modifiers  []string   // total, partial, pure, linear, erased, ...
 	TypeArgs   []TypeExpr // handler effect arguments: `handler h : State Int`
 	Extends    []TypeExpr // class superclasses: `class Ord (a : Type) extends Eq a`
@@ -122,11 +114,11 @@ type Decl struct {
 	Contracts  []Contract // requires/ensures/decreases/...
 	Body       *Expr      // definition body, when present
 	Proof      *Proof     // theorem/lemma/law proof
-	Where      []Decl     // nested layout block
+	Where      []Decl     // a mutual block's declarations; a class's laws; an instance's law proofs
 	Ops        []OpDecl   // effect operations
 	Ctors      []CtorDecl // data constructors
 	Clauses    []Clause   // handler clauses; instance method definitions; class default methods
-	Fields     []Field    // structure fields, class methods, protocol/region/feature fields
+	Fields     []Field    // structure fields, class methods, protocol roles
 	Attributes []Attribute
 	Docs       []string // /// documentation attached to the declaration
 	Notes      []string // //! proof notes attached to the declaration
@@ -146,9 +138,12 @@ const (
 type Binder struct {
 	Kind BinderKind
 	Mult Mult // 0, 1, or unrestricted (omega)
-	Name string
-	Type *TypeExpr
-	Span ir.Span
+	// MultGiven reports a written multiplicity: an implicit binder of a
+	// function declaration without one gets an inferred multiplicity.
+	MultGiven bool
+	Name      string
+	Type      *TypeExpr
+	Span      ir.Span
 }
 
 // Mult is a QTT multiplicity; values match ir.Mult.
@@ -175,8 +170,8 @@ const (
 	TypeComputation // T ! row
 	TypeGraded      // T [grade]
 	TypeParen
-	TypeCap    // cap<arg>
-	TypeSess   // sess S <T>?
+	TypeCap    // cap<Resource, Rights, Role>: Cap
+	TypeSess   // sess role: an endpoint of a protocol role (Name)
 	TypeSum    // T + U
 	TypeLens   // lens T U
 	TypeApp    // built-in type application: Stream<A, B, C>, ...
@@ -212,8 +207,19 @@ type TypeExpr struct {
 	Row      *Row
 	Grade    *GradeExpr
 	Pred     *Formula // refinement predicate
-	Cap      string
+	Cap      *CapType // TypeCap
 	Span     ir.Span
+}
+
+// EffectfulArrow is the Name of a TypeArrow written `=>`: the arrow whose
+// latent row is the default effectful row (specification §1.5).
+const EffectfulArrow = "=>"
+
+func arrowName(token string) string {
+	if token == EffectfulArrow {
+		return EffectfulArrow
+	}
+	return ""
 }
 
 // RowKind distinguishes an explicit row, a row variable, and the empty row.
@@ -238,7 +244,6 @@ type Row struct {
 type Label struct {
 	Name string
 	Args []TypeExpr
-	Pred *Formula // fairness predicate
 	Span ir.Span
 }
 
@@ -254,6 +259,7 @@ const (
 	GradeCeil
 	GradeMin
 	GradeMax
+	GradeSub // a - b: linear arithmetic of the Int and Nat parameters
 )
 
 // GradeExpr is a grade expression from the quantitative grade algebra.
@@ -281,20 +287,17 @@ const (
 	ContractConstantTime
 	ContractProofBudget
 	ContractSolver
-	ContractHint
 	ContractNoRace
 	ContractNoSyscall
 	ContractNoAlloc
-	ContractTarget
-	ContractABI
-	ContractAlign
+	contractKinds // the number of contract kinds
 )
 
 func (k ContractKind) String() string {
 	return [...]string{
 		"requires", "ensures", "decreases", "termination_by", "decreasing_by",
 		"allocation", "stack", "flow", "constant_time", "proof_budget", "solver",
-		"hint", "no_race", "no_syscall", "no_alloc", "target", "abi", "align",
+		"no_race", "no_syscall", "no_alloc",
 	}[k]
 }
 
@@ -319,19 +322,13 @@ type Attribute struct {
 	Span ir.Span
 }
 
-// AttrArg is one attribute argument, possibly nested.
+// AttrArg is one attribute argument, `name` or `name(v, …)`: Span covers
+// it whole, ValueSpans each value.
 type AttrArg struct {
-	Name   string
-	Values []string
-	Nested []Attribute
-	Span   ir.Span
-}
-
-// Directive is a #lang/#target/#solver/#fuel/#emit/#opt directive.
-type Directive struct {
-	Name string
-	Args []string
-	Span ir.Span
+	Name       string
+	Values     []string
+	ValueSpans []ir.Span
+	Span       ir.Span
 }
 
 // CommentKind distinguishes line, block, documentation, and proof-note comments.
@@ -373,11 +370,14 @@ type Clause struct {
 	Span     ir.Span
 }
 
-// Field is a named field of a protocol, region, or feature declaration.
+// Field is a named field of a protocol, region, or feature declaration. A
+// protocol field is a role and its local session type (Session; Type is
+// nil).
 type Field struct {
-	Name string
-	Type *TypeExpr
-	Span ir.Span
+	Name    string
+	Type    *TypeExpr
+	Session *SessionType
+	Span    ir.Span
 }
 
 // PatternKind enumerates pattern forms.

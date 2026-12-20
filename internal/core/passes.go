@@ -3,6 +3,8 @@ package core
 import (
 	"fmt"
 	"slices"
+
+	"hilang/internal/core/track"
 )
 
 // PassInput holds the immutable CORE input to a sequence of passes.
@@ -23,10 +25,11 @@ func (p *PassInput) Module() *ModuleData { return p.module }
 // The artifact summarizes what the pass established or rewrote. The
 // boolean reports whether the result may have a different wire encoding.
 //
-//   - Frontend checks (coverage, flow, termination, linear, capabilities,
-//     sessions, laws, repr, effects, core-check, seal) re-run on the module
-//     and fail when it no longer satisfies them; they never rewrite it.
-//   - The remaining frontend names ran before CORE existed (lex … grades);
+//   - Frontend checks (coverage, flow, termination, grades, linear,
+//     capabilities, sessions, laws, repr, effects, core-check, seal)
+//     re-run on the module and fail when it no longer satisfies them;
+//     they never rewrite it.
+//   - The remaining frontend names ran before CORE existed (lex … refine);
 //     their artifact records the facts the module carries from them.
 //   - Mid-end passes (MidendPasses) rewrite the module.
 func (p *PassInput) Run(name string) (ModuleData, any, bool, error) {
@@ -52,7 +55,7 @@ func (p *PassInput) Run(name string) (ModuleData, any, bool, error) {
 		return out, midendArtifact(name, rep), changed, nil
 	}
 	switch name {
-	case "lex", "parse", "layout", "expand", "names", "elaborate", "unify", "refine", "grades":
+	case "lex", "parse", "layout", "expand", "names", "elaborate", "unify", "refine":
 		return md, map[string]any{
 			"source":       md.Source,
 			"decls":        uint64(len(md.Decls)),
@@ -92,7 +95,7 @@ func (p *PassInput) Run(name string) (ModuleData, any, bool, error) {
 			}
 		}
 		return md, map[string]any{"hints": hints}, false, nil
-	case "coverage", "flow", "termination", "linear", "capabilities", "sessions", "effects":
+	case "coverage", "flow", "termination", "grades", "linear", "capabilities", "sessions", "effects":
 		if p.checks.env == nil {
 			p.checks = prepareDeclChecks(md)
 		}
@@ -126,20 +129,29 @@ func IsPass(name string) bool {
 // invocation still traverses the declarations and recomputes the check.
 type declCheckInput struct {
 	env                 *kenv
-	functions, handlers map[string]*Decl
+	functions, handlers *track.Table[*Decl]
+	decreases           *decreaseProofs
+	model               *byteModel
+	consts              *track.Table[*LinExpr]
+	unique              *track.Table[*uniqueFn]
 }
 
 func prepareDeclChecks(md ModuleData) declCheckInput {
-	c := declCheckInput{env: moduleEnv(md), functions: map[string]*Decl{}, handlers: map[string]*Decl{}}
+	c := declCheckInput{env: moduleEnv(md), functions: track.Wrap[*Decl](nil), handlers: track.Wrap[*Decl](nil)}
+	decls := make([]*Decl, len(md.Decls))
 	for i := range md.Decls {
 		d := &md.Decls[i]
+		decls[i] = d
 		switch d.Kind {
-		case "fn", "research":
-			c.functions[d.Name] = d
+		case "fn":
+			c.functions.Set(d.Name, d)
 		case "handler":
-			c.handlers[d.Name] = d
+			c.handlers.Set(d.Name, d)
 		}
 	}
+	c.decreases = &decreaseProofs{env: newProofEnv(c.env, decls)}
+	c.consts = moduleConstants(c.functions, nil)
+	c.unique = uniqueTable(md, nil)
 	return c
 }
 
@@ -160,9 +172,9 @@ func (c *declCheckInput) run(name string, md ModuleData) (map[string]any, error)
 			if d.Body == nil {
 				continue
 			}
-			err = checkFlow(d)
+			err = checkFlow(c.env, d)
 		case "effects":
-			if d.Body == nil || (d.Kind != "fn" && d.Kind != "research") {
+			if d.Body == nil || d.Kind != "fn" {
 				continue
 			}
 			k := *c.env
@@ -180,17 +192,31 @@ func (c *declCheckInput) run(name string, md ModuleData) (map[string]any, error)
 			findings += uint64(len(row.Labels))
 		case "termination":
 			var res *terminationResult
-			res, err = checkTermination(c.env, d, c.functions, md.Source)
+			res, err = checkTermination(c.env, d, c.functions, md.Source, c.decreases)
 			if res != nil {
 				findings++
 			}
+		case "grades":
+			if c.model == nil {
+				if c.model, err = newByteModel(md.Decls, nil, c.env.oracle); err != nil {
+					return nil, err
+				}
+			}
+			err = checkContracts(c.env, d, c.functions, c.model, c.consts, c.unique, md.Source)
+			for _, ct := range d.Contracts {
+				if ct.Kind == "allocation" || ct.Kind == "stack" || ct.Kind == "no_alloc" {
+					findings++
+				}
+			}
 		case "linear":
-			err = checkLinearity(c.env, d)
+			if err = checkLinearity(c.env, d); err == nil {
+				err = checkUniqueness(c.env, d, c.unique)
+			}
 		case "capabilities":
-			err = checkCapabilities(d, c.functions)
+			err = checkCapabilities(c.env, d)
 		case "sessions":
-			if err = checkSessionProtocol(d); err == nil {
-				err = checkSessionUse(d, c.env.protocols)
+			if err = checkSessionProtocol(c.env, d); err == nil {
+				err = checkSessionUse(c.env, d)
 			}
 		}
 		if err != nil {
@@ -220,7 +246,7 @@ func midendArtifact(name string, rep MidendReport) map[string]any {
 	case "atom-linearize":
 		n = rep.FencesElided
 	case "inplace-update":
-		n = rep.InPlaceUpdates
+		n = rep.InPlaceUpdates + rep.CellsReused
 	case "lifetime-place":
 		n = rep.ArraysReleased
 	case "cap-strip":

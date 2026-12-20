@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-txn line=13 message="skew: the conflict graph has a cycle; the history is not serializable"
 module example::txn_skew where
   @[open] import std::transaction
 

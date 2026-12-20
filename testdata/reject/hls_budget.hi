@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-hls line=4 message="fir: the datapath needs 7 cycles on its units; the latency budget is 5"
 module example::hls_budget where
   // Three products on one two-cycle multiplier need 7 cycles, not 5.
   @[hls(5)]

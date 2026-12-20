@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="core: subeffecting failed: {Log.log} is not included in ∅"
+module kernel::effect_call_escape where
+  // Calling g performs Log, which the pure caller does not declare.
+  effect Log { log : Int -> Unit }
+  total fn g : Int ! {Log} = let u = perform log(1) in 0
+  total fn f : Int ! {} = g

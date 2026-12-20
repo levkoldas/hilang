@@ -263,21 +263,35 @@ func (p *parser) parsePrefixCore() (*Expr, error) {
 		}
 		return &Expr{Kind: ExprResume, Name: name, Value: value, Args: params, Span: p.spanFrom(start)}, nil
 	case "revise", "revoke", "consume":
+		// revoke(x), consume(x), revise(x, T): x is a variable; revise
+		// attenuates the capability x to the capability type T.
 		p.advance()
-		if !p.atSym("(") {
-			return nil, p.fail(`"("`)
+		if err := p.expectText("("); err != nil {
+			return nil, err
 		}
-		args, err := p.parseParenArgs()
+		vstart := p.pos
+		name, err := p.parseName("variable")
 		if err != nil {
 			return nil, err
 		}
-		kind := ExprRevise
-		if t.Text == "revoke" {
-			kind = ExprRevoke
-		} else if t.Text == "consume" {
-			kind = ExprConsume
+		out := &Expr{Kind: ExprConsume, Args: []*Expr{{Kind: ExprIdent, Name: name, Span: p.spanFrom(vstart)}}}
+		switch t.Text {
+		case "revoke":
+			out.Kind = ExprRevoke
+		case "revise":
+			out.Kind = ExprRevise
+			if err := p.expectText(","); err != nil {
+				return nil, err
+			}
+			if out.Type, err = p.parseType(); err != nil {
+				return nil, err
+			}
 		}
-		return &Expr{Kind: kind, Args: args, Span: p.spanFrom(start)}, nil
+		if err := p.expectText(")"); err != nil {
+			return nil, err
+		}
+		out.Span = p.spanFrom(start)
+		return out, nil
 	case "borrow":
 		p.advance()
 		name, err := p.parseName()

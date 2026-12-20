@@ -1,0 +1,14 @@
+module example::txn_snapshot where
+  @[open] import std::transaction
+
+  data Key where
+    Alice : Key
+    Bob : Key
+
+  effect Txn { begin : Int -> Int; read : Int -> Key -> Int -> Int; write : Int -> Key -> Int -> Int; commit : Int -> Int; isolation : Snapshot -> Int }
+
+  // Write skew under snapshot isolation (§47.2): each transaction reads
+  // both accounts and withdraws from the other. Snapshot isolation allows
+  // it; weak-iso-transform promotes the pivot reads to identity writes.
+  total fn skew : Int
+    = let a = perform isolation(SnapshotLevel) in let b = perform begin(1) in let c = perform begin(2) in let d = perform read(1, Bob, 0) in let e = perform read(2, Alice, 0) in let f = perform write(1, Alice, 1) in let g = perform write(2, Bob, 1) in let h = perform commit(1) in perform commit(2)

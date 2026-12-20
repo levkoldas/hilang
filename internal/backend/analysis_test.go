@@ -37,9 +37,12 @@ func TestConstantTimeAndAllocationChecks(t *testing.T) {
 	if _, err := emitErr(t, strings.Replace(ct, "%s", "a / k", 1)); err == nil || !strings.Contains(err.Error(), "branch on a secret") {
 		t.Fatalf("secret division accepted: %v", err)
 	}
-	// A boxed constructor allocates even though no row says alloc.
+	// A boxed constructor allocates even though no row says alloc: the
+	// kernel's allocation grade rejects the declared bound, before any
+	// code is generated. Elaboration certifies the module's admission,
+	// so it reports the rejection.
 	const noAlloc = "module t::na where\n  data L where\n    Nil : L\n    Cons : Int -> L -> L\n  total fn head (xs : L) : Int\n    = match xs with\n      | Nil => 0\n      | Cons h t => h\n  total fn mk (n : Int) : Int\n    no_alloc\n    = head (Cons n Nil)\n  total fn main (n : Int) : Int\n    = mk n\n"
-	if _, err := emitErr(t, noAlloc); err == nil || !strings.Contains(err.Error(), "no_alloc") {
+	if _, err := core.Elaborate([]byte(noAlloc), hash.Bytes([]byte(noAlloc))); err == nil || !strings.Contains(err.Error(), "no_alloc") {
 		t.Fatalf("allocation in a no_alloc function accepted: %v", err)
 	}
 	// Cost grades: straight-line code is bounded, recursion is ω.

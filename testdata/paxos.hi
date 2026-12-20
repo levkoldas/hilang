@@ -10,13 +10,61 @@ module example::paxos where
     Read : Access
     Write : Access
 
-  // distributed<Crash, Agreement> (§50.1): the cluster, its contracts, a
-  // client history against the replicated register and the log commits
-  // of the implementation.
-  effect Distributed { cluster : Consensus Crash Agreement -> Int; assumes : Link -> Int; guarantee : Link -> Int; trusted : Link -> Int; invoke : Int -> Access -> Int -> Int; respond : Int -> Int -> Int; commit : Int -> Int -> Int }
+  // The replicated state machine (§50.2): each of three replicas votes
+  // for value 1 or 2 (v0 v1 v2, 0 = no vote) and decides (d0 d1 d2, 0 =
+  // undecided). A replica may vote or change its vote while no value has a
+  // quorum of two votes; a decision needs a quorum, which is then stable.
+  data Votes where
+    V : Int -> Int -> Int -> Int -> Int -> Int -> Votes
+
+  total fn one (vote : Int) (x : Int) : Int = if vote = x then 1 else 0
+
+  total fn count (s : Votes) (x : Int) : Int
+    = match s with
+      | V a b c d e f => one a x + one b x + one c x
+
+  // The value with a quorum of votes, 0 when none has one.
+  total fn chosen (s : Votes) : Int = if count s 1 ≥ 2 then 1 else if count s 2 ≥ 2 then 2 else 0
+
+  total fn vote (s : Votes) (r : Nat) (x : Int) : Votes
+    = if chosen s = 0 then (match s with
+      | V a b c d e f => if r = 0 then V x b c d e f else if r = 1 then V a x c d e f else V a b x d e f) else s
+
+  total fn decide (s : Votes) (r : Nat) : Votes
+    = if chosen s = 0 then s else (match s with
+      | V a b c d e f => if r = 0 then V a b c (chosen s) e f else if r = 1 then V a b c d (chosen s) f else V a b c d e (chosen s))
+
+  // Actions 0–5: replica a/2 votes for value 1 or 2; 6–8: replica a−6 decides.
+  total fn step (s : Votes) (a : Nat) : Votes
+    = if a = 0 then vote s 0 1 else if a = 1 then vote s 0 2 else if a = 2 then vote s 1 1 else if a = 3 then vote s 1 2 else if a = 4 then vote s 2 1 else if a = 5 then vote s 2 2 else if a = 6 then decide s 0 else if a = 7 then decide s 1 else decide s 2
+
+  total fn actor (a : Nat) : Nat = if a < 2 then 0 else if a < 4 then 1 else if a < 6 then 2 else if a = 6 then 0 else if a = 7 then 1 else 2
+
+  total fn decision (s : Votes) (r : Nat) : Int
+    = match s with
+      | V a b c d e f => if r = 0 then d else if r = 1 then e else f
+
+  // The realistic network loses a vote that is not yet part of a quorum
+  // (the vote is then retransmitted, as a Verdi transformer guarantees).
+  total fn lose (s : Votes) (r : Nat) : Votes = vote s r 0
+
+  // Candidate invariants: every decision is the chosen value (inductive),
+  // and every replica has voted (false initially).
+  total fn decidedChosen (s : Votes) : Bool
+    = match s with
+      | V a b c d e f => (d = 0 ∨ d = chosen s) ∧ (e = 0 ∨ e = chosen s) ∧ (f = 0 ∨ f = chosen s)
+
+  total fn allVoted (s : Votes) : Bool
+    = match s with
+      | V a b c d e f => a ≠ 0 ∧ b ≠ 0 ∧ c ≠ 0
+
+  // distributed<Crash, Agreement> (§50.1): the cluster, its protocol, its
+  // contracts, a client history against the replicated register and the
+  // log commits of the implementation.
+  effect Distributed { cluster : Consensus Crash Agreement -> Int; machine : Votes -> (Votes -> Nat -> Votes) -> Nat -> (Nat -> Nat) -> (Votes -> Nat -> Int) -> Int; network : (Votes -> Nat -> Votes) -> Nat -> Int; candidate : (Votes -> Bool) -> Int; assumes : Link -> Int; guarantee : Link -> Int; trusted : Link -> Int; invoke : Int -> Access -> Int -> Int; respond : Int -> Int -> Int; commit : Int -> Int -> Int }
 
   // Three replicas tolerate one crash.
   total fn three : Consensus Crash Agreement = Cluster 3 1
 
   total fn register : Int
-    = let a = perform cluster(three) in let b = perform assumes(FifoLinks) in let c = perform trusted(FifoLinks) in let d = perform invoke(1, Write, 7) in let e = perform respond(1, 0) in let f = perform invoke(2, Read, 0) in let g = perform respond(2, 7) in let h = perform commit(1, 7) in perform commit(2, 9)
+    = let a = perform cluster(three) in let p = perform machine(V 0 0 0 0 0 0, step, 9, actor, decision) in let n = perform network(lose, 3) in let i1 = perform candidate(decidedChosen) in let i2 = perform candidate(allVoted) in let b = perform assumes(FifoLinks) in let c = perform trusted(FifoLinks) in let d = perform invoke(1, Write, 7) in let e = perform respond(1, 0) in let f = perform invoke(2, Read, 0) in let g = perform respond(2, 7) in let h = perform commit(1, 7) in perform commit(2, 9)

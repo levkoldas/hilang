@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=8 message="the round never runs aggregate"
 module example::fed_factor where
   @[open] import std::federated
 

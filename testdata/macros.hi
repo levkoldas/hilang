@@ -1,0 +1,16 @@
+/// Hygienic macros: an `Expr` parameter is spliced as syntax, a typed
+/// parameter is a value checked against its type and evaluated once, and
+/// template binders never capture the use site's variables.
+module example::macros where
+
+  macro square (x : Int) = x * x
+
+  macro flipSub (a : Expr) (b : Expr) = quote { unquote b - unquote a }
+
+  macro double (e : Expr) = let n = e in n + n
+
+  total fn bump (r : Int) : Int = r + 1
+
+  total fn main : Int =
+    let n = 3 in
+    square (bump n) + flipSub n 10 + double (n + 1)

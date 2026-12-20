@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="optimistic: the certified target risk is 0.2622, above the claimed bound 0.100"
 module example::robust_risk where
   @[open] import std::list
   @[open] import std::nn

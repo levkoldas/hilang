@@ -335,14 +335,7 @@ func (s SCM) Counterfactual(v *domains.View, x, y int64) (*big.Rat, error) {
 // treatment been x.
 func CheckCounterfactuals(v *domains.View, s SCM) (map[string]string, error) {
 	out := map[string]string{}
-	for _, a := range s.Model.Decl.Attributes {
-		if domains.AttributeName(a) != "counterfactual" {
-			continue
-		}
-		args := domains.AttributeArgs(a)
-		if len(args) != 4 {
-			return nil, domains.Diagnostic(DiagCode, s.Model.Span(), "@[counterfactual(x, y, lo, hi)] takes the treatment value, the result and bounds in thousandths")
-		}
+	for _, args := range s.Model.Decl.AttrEach("counterfactual") {
 		var n [4]int64
 		for i, t := range args {
 			var err error

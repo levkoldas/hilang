@@ -84,8 +84,8 @@ func (o Operand) MarshalJSON() ([]byte, error) {
 }
 
 // Action is one register transfer of a Mealy state: instance Instance of
-// unit class Unit completes operation Node and writes its result to
-// register Dest.
+// unit class Unit completes operation Node (Op, ops.go) and writes its
+// result to register Dest.
 type Action struct {
 	Unit     string    `json:"unit"`
 	Instance int       `json:"instance"`
@@ -108,8 +108,6 @@ type Mealy struct {
 	Output    int        `json:"output"`
 }
 
-var classOp = map[string]string{"add": "+", "sub": "-", "mul": "*", "and": "&", "or": "|", "xor": "^"}
-
 // LowerMealy builds the Mealy machine of a scheduled, bound design.
 func (d Design) LowerMealy(s Schedule, b Binding) Mealy {
 	m := Mealy{Module: d.Decl, Inputs: d.Inputs, Registers: b.RegCount, States: make([][]Action, s.Latency)}
@@ -117,8 +115,8 @@ func (d Design) LowerMealy(s Schedule, b Binding) Mealy {
 		m.States[c] = []Action{}
 	}
 	for i, n := range d.Nodes {
-		end := s.Start[i] + d.Units[n.Class].Latency - 1
-		a := Action{Unit: n.Class, Instance: b.Instance[i], Node: n.Name, Op: classOp[n.Class], Dest: b.Registers[i]}
+		end := s.Start[i] + d.Units[n.unit()].Latency - 1
+		a := Action{Unit: n.unit(), Instance: b.Instance[i], Node: n.Name, Op: n.Op, Dest: b.Registers[i]}
 		for _, x := range n.Args {
 			switch j, isNode := d.index[x]; {
 			case isNode:
@@ -144,41 +142,22 @@ func (m Mealy) Run(inputs map[string]uint64) (uint64, error) {
 	for c, acts := range m.States {
 		next = next[:0]
 		for _, a := range acts {
-			var acc uint64
+			vals := make([]uint64, len(a.Srcs))
 			for k, src := range a.Srcs {
-				var v uint64
 				switch src.Kind {
 				case "register":
-					v = regs[src.Register]
+					vals[k] = regs[src.Register]
 				case "const":
-					v = src.Const
+					vals[k] = src.Const
 				case "input":
 					x, ok := inputs[src.Input]
 					if !ok {
 						return 0, fmt.Errorf("hls: mealy %s: state %d reads unknown input %s", m.Module, c, src.Input)
 					}
-					v = x
-				}
-				if k == 0 {
-					acc = v
-					continue
-				}
-				switch a.Op {
-				case "+":
-					acc += v
-				case "-":
-					acc -= v
-				case "*":
-					acc *= v
-				case "&":
-					acc &= v
-				case "|":
-					acc |= v
-				case "^":
-					acc ^= v
+					vals[k] = x
 				}
 			}
-			next = append(next, acc)
+			next = append(next, evalOp(a.Op, vals))
 		}
 		for k, a := range acts {
 			regs[a.Dest] = next[k]

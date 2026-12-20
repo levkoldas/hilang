@@ -44,14 +44,22 @@ func (m *metaStore) fresh(span ir.Span) *Term {
 
 // zonk replaces solved metavariables and reports whether the result still
 // contains any unsolved ones. Terms are immutable here, so only paths
-// changed by a solution or beta reduction need to be copied.
+// changed by a solution or beta reduction need to be copied. A solution
+// takes its metavariable's span: an implicit argument the elaborator
+// inserted is located at the call that inserted it.
 func (m *metaStore) zonk(t *Term) (*Term, bool) {
 	if t == nil {
 		return nil, false
 	}
 	if isMeta(t) {
 		if s, ok := m.sol[t.Name]; ok {
-			return m.zonk(s)
+			z, pending := m.zonk(s)
+			if z != nil && t.Span != (ir.Span{}) && z.Span != t.Span {
+				c := *z
+				c.Span = t.Span
+				z = &c
+			}
+			return z, pending
 		}
 		return t, true
 	}

@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="core: subeffecting failed: {Log.log} is not included in ∅"
+module kernel::effect_row_escape where
+  // The declared row is empty, but the body performs log.
+  effect Log { log : Int -> Unit }
+  total fn f : Int ! {} = let u = perform log(1) in 0

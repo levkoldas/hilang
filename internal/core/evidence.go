@@ -10,7 +10,7 @@ import (
 	"hilang/internal/ir"
 )
 
-// LowerEffects compiles effect handlers away (IMPLEMENTATION.md §3.5):
+// LowerEffects compiles effect handlers away (implementation.md §3.5):
 // generalized evidence passing (Xie and Leijen, "Generalized Evidence
 // Passing for Effect Handlers", ICFP 2021) as a CORE→CORE translation
 // over the whole, defunctionalized program, with every handler resolved
@@ -48,8 +48,9 @@ import (
 // of native effects remain for the backend. A native effect is declared
 // `@[native]` (std::io's Io): its default handler at the entry is the
 // target's, which performs the operation directly. entry names the
-// program entry: any other operation it performs that no handler handles
-// is an *UnhandledError.
+// program entry, empty for a library: any other operation the entry or a
+// function marked ModifierExport performs that no handler handles is an
+// *UnhandledError.
 func LowerEffects(md ModuleData, entry string) (ModuleData, EffectStats, error) {
 	var stats EffectStats
 	out, closures, err := Defunctionalize(md)
@@ -282,7 +283,7 @@ func (l *effLower) labelOp(label string) *opInfo {
 func (l *effLower) native(label string) bool {
 	eff, _ := splitLabel(label)
 	d := l.effects[effectBase(eff)]
-	return d != nil && slices.Contains(d.Attributes, "native")
+	return d != nil && d.HasAttr("native")
 }
 
 // hasEffects reports whether anything is left to lower.
@@ -473,6 +474,10 @@ func (l *effLower) flowAnalysis() {
 			d := l.fns[name]
 			scope := "v:" + name + ":"
 			for i, p := range d.Params {
+				if slices.Contains(d.Modifiers, ModifierAddressTaken) {
+					// An indirect call may pass any escaped closure.
+					f.add("p:"+name+":"+strconv.Itoa(i), f.sets["heap"])
+				}
 				f.add(scope+p.Name, f.sets["p:"+name+":"+strconv.Itoa(i)])
 			}
 			f.add("r:"+name, f.val(d.Body, scope))
@@ -724,7 +729,7 @@ func (l *effLower) absOf(t *Term, scope string, a absEnv) closureSet {
 		if len(t.Args) > 0 && t.Args[0].Kind == KVar && l.closures[t.Args[0].Name] {
 			s = closureSet{t.Args[0].Name: true}
 		}
-	case KCast:
+	case KCast, KTick:
 		if len(t.Args) > 0 {
 			s = l.absOf(t.Args[0], scope, a)
 		}
@@ -1075,18 +1080,41 @@ func (l *effLower) specFor(fn string, ev evidence, sets []string, root string) *
 	return s
 }
 
-// run translates the program from its roots: the entry, every function
-// that performs nothing handled, and the spawned apply%1.
+// ModifierExport marks a function other objects call (separate
+// compilation, backend separate.go): like the entry, it is a root of the
+// evidence translation, under its own name and without evidence.
+const ModifierExport = "export"
+
+// run translates the program from its roots: the entry (none for a
+// library, entry ""), interrupt handlers, exported functions, the
+// functions C calls (@[export("c")] and c_function targets, ffi.go), and
+// the spawned apply%1.
 func (l *effLower) run(entry string) (ModuleData, error) {
-	if l.fns[entry] == nil {
-		return l.md, fmt.Errorf("core: entry %q has no body", entry)
+	if entry != "" {
+		if l.fns[entry] == nil {
+			return l.md, fmt.Errorf("core: entry %q has no body", entry)
+		}
+		l.specFor(entry, evidence{}, l.paramSets(entry, nil), entry)
 	}
-	l.specFor(entry, evidence{}, l.paramSets(entry, nil), entry)
+	calledByC := map[string]bool{}
 	for i := range l.md.Decls {
-		// Interrupt handlers are entered by the hardware: roots like the
-		// entry.
+		d := &l.md.Decls[i]
+		if _, ok, _ := CExportAttr(d); ok {
+			calledByC[d.Name] = true
+		}
+		visitTerms(d.Body, func(t *Term) bool {
+			if name, ok := CFunctionTarget(t); ok {
+				calledByC[name] = true
+			}
+			return true
+		})
+	}
+	for i := range l.md.Decls {
+		// Interrupt handlers are entered by the hardware, exported
+		// functions by other objects, closure ABI entries by indirect
+		// calls and C-callable functions by C: roots like the entry.
 		if d := &l.md.Decls[i]; d.Name != entry && l.fns[d.Name] != nil {
-			if _, ok := InterruptVector(d); ok {
+			if _, ok := InterruptVector(d); ok || calledByC[d.Name] || slices.Contains(d.Modifiers, ModifierExport) || slices.Contains(d.Modifiers, ModifierAddressTaken) {
 				l.specFor(d.Name, evidence{}, l.paramSets(d.Name, nil), d.Name)
 			}
 		}

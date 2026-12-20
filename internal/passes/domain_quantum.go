@@ -238,20 +238,25 @@ func lifetimeLower(_ *domains.View, c quantum.Circuit) (quantum.Circuit, []int, 
 	return out, nil, nil, map[string]any{"times": uints(times), "total_lifetime": uint64(total)}, nil
 }
 
-// pauliFrameLower moves Pauli gates into the frame (quantum.PauliFrame),
-// proved by simulation (quantum.Equivalent) up to quantum.MaxVerifyQubits;
-// larger circuits rest on the per-gate conjugation rules.
+// pauliFrameLower moves Pauli gates into the frame (quantum.PauliFrame).
+// Every rewrite is proved by the gate-local frame certificate
+// (quantum.VerifyPauliFrame) and, up to quantum.MaxVerifyQubits, also by
+// simulating both channels (quantum.Equivalent); a rewrite neither proves
+// is refused.
 func pauliFrameLower(_ *domains.View, c quantum.Circuit) (quantum.Circuit, []int, map[int]bool, map[string]any, error) {
 	out, flip, err := quantum.PauliFrame(c)
 	if err != nil {
 		return c, nil, nil, nil, err
 	}
-	proved := true
+	if err := quantum.VerifyPauliFrame(c, out, flip); err != nil {
+		return c, nil, nil, nil, err
+	}
+	simulated := true
 	if err := quantum.Equivalent(c, out, nil, flip); err != nil {
 		if !errors.Is(err, quantum.ErrTooLarge) {
 			return c, nil, nil, nil, err
 		}
-		proved = false
+		simulated = false
 	}
 	flipped := make([]int, 0, len(flip))
 	for b := range c.Bits {
@@ -259,11 +264,14 @@ func pauliFrameLower(_ *domains.View, c quantum.Circuit) (quantum.Circuit, []int
 			flipped = append(flipped, b)
 		}
 	}
-	return out, nil, flip, map[string]any{"gates": uint64(len(out.Gates)), "flipped_bits": uints(flipped), "simulated": proved}, nil
+	return out, nil, flip, map[string]any{"gates": uint64(len(out.Gates)), "flipped_bits": uints(flipped), "certified": true, "simulated": simulated}, nil
 }
 
-// dqcVerify proves the distributed lowering of every circuit
-// (quantum.VerifyLowering).
+// dqcVerify proves the distributed program the units run (quantum.
+// VerifyNodePrograms: the parallel composition of the node programs is
+// deadlock-free, every step meets its Hoare condition and the network
+// computes the lowered circuit), with the lowered circuit proved to
+// implement the original (quantum.VerifyLowering).
 func dqcVerify(v *domains.View, c quantum.Circuit) (any, error) {
 	d, err := distribute(v, c)
 	if err != nil {
@@ -276,7 +284,8 @@ func dqcVerify(v *domains.View, c quantum.Circuit) (any, error) {
 	if err := quantum.VerifyLowering(c, d.part, l); err != nil {
 		return nil, err
 	}
-	return map[string]any{"telegates": uint64(len(l.Instances))}, nil
+	steps, err := quantum.VerifyNodePrograms(c, l)
+	return map[string]any{"telegates": uint64(len(l.Instances)), "network_steps": uint64(steps)}, err
 }
 
 func bellCheck(v *domains.View, c quantum.Circuit) (any, error) {

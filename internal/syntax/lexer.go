@@ -3,6 +3,7 @@ package syntax
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,36 +61,33 @@ var keywords = map[string]bool{
 	"effect": true, "handler": true, "data": true, "type": true, "fn": true,
 	"let": true, "let0": true, "let1": true, "in": true, "if": true,
 	"multishot": true, "oneshot": true,
-	"then": true, "else": true, "match": true, "with": true, "case": true,
-	"of": true, "op": true, "theorem": true, "lemma": true, "law": true,
-	"measure": true, "proof": true, "by": true, "total": true, "partial": true,
+	"then": true, "else": true, "match": true, "with": true,
+	"op": true, "theorem": true, "lemma": true,
+	"measure": true, "by": true, "total": true, "partial": true,
 	"requires": true, "ensures": true, "decreases": true,
 	"termination_by": true, "decreasing_by": true, "allocation": true,
 	"stack": true, "flow": true, "constant_time": true, "proof_budget": true,
-	"solver": true, "hint": true, "no_race": true, "no_syscall": true,
-	"no_alloc": true, "target": true, "abi": true, "align": true,
+	"solver": true, "no_race": true, "no_syscall": true, "no_alloc": true,
 	"region": true, "borrow": true, "consume": true, "revoke": true,
-	"atomic": true, "revise": true, "protocol": true, "session": true,
-	"cap": true, "feature": true, "attribute": true, "macro": true,
-	"comptime": true, "quote": true, "unquote": true, "synthesize": true,
-	"hls": true, "transaction": true, "agent_action": true,
-	"crypto_protocol": true, "temporal": true, "bitemporal": true,
-	"qos": true, "approx": true, "reliability": true, "fairness": true,
-	"shift": true, "lineage": true, "storage": true, "stream": true,
-	"analog": true, "mixed": true, "dqc": true, "qec": true,
-	"for": true, "all": true, "some": true, "prop": true, "sprop": true,
+	"atomic": true, "revise": true, "protocol": true,
+	"cap": true, "macro": true, "comptime": true, "quote": true, "unquote": true,
 	"pure": true, "linear": true, "erased": true, "unrestricted": true,
 	"true": true, "false": true, "perform": true, "resume": true,
 	"drop": true, "inl": true, "inr": true, "tick": true,
 	"synchronous": true, "handle": true,
 	"min": true, "max": true, "instance": true, "lens": true,
 	"SProp": true, "Prop": true, "Type": true,
-	"Stream": true, "Array": true, "refl": true, "assume": true,
-	"z3": true, "cvc5": true, "both": true, "io": true, "div": true,
-	"time": true, "trace": true, "cov": true, "exn": true, "alloc": true,
-	"state": true, "net": true, "contract": true, "stm": true,
-	"atom": true, "boundcheck_debug": true, "asan_shadow": true,
-	"enclave": true, "shader": true, "tla": true, "sess": true,
+	"Stream": true, "Array": true, "refl": true, "assume": true, "sess": true,
+	// Effect labels the effect system gives a meaning.
+	"io": true, "div": true, "exn": true, "alloc": true, "state": true,
+	"net": true, "atom": true,
+}
+
+// Keywords lists the reserved words in sorted order: no identifier is
+// spelled like one. Every one is either grammar or an effect label the
+// effect system interprets.
+func Keywords() []string {
+	return slices.Sorted(maps.Keys(keywords))
 }
 
 func scanTokens(src string, file hash.Hash, layout *tokenLayout) {
@@ -173,18 +171,6 @@ func scanTokens(src string, file hash.Hash, layout *tokenLayout) {
 			i = j
 			continue
 		}
-		// Directives.
-		if c == '#' {
-			j := i + 1
-			for j < len(src) && src[j] != '\n' && src[j] != '\r' {
-				j++
-			}
-			text := strings.TrimRight(src[i+1:j], " \t\r")
-			col += j - i
-			layout.push(lexeme{Kind: TokDirective, Text: text, Line: startLine, Column: startCol, lo: i, hi: j})
-			i = j
-			continue
-		}
 		// Strings and characters.
 		if c == '"' || c == '\'' {
 			quote := c
@@ -204,6 +190,11 @@ func scanTokens(src string, file hash.Hash, layout *tokenLayout) {
 			kind := TokString
 			if quote == '\'' {
 				kind = TokChar
+				// A character is one Unicode scalar value.
+				if r, size := utf8.DecodeRuneInString(text); size == 0 || size != len(text) || r == utf8.RuneError && size == 1 {
+					layout.fail(newError("a character literal holds exactly one Unicode scalar value", startLine, startCol, i, file, nil))
+					kind = TokInvalid
+				}
 			}
 			col += j - i
 			layout.push(lexeme{Kind: kind, Text: text, Line: startLine, Column: startCol, lo: i, hi: j})
@@ -253,7 +244,9 @@ func scanTokens(src string, file hash.Hash, layout *tokenLayout) {
 				for j < len(src) && src[j] >= '0' && src[j] <= '9' {
 					j++
 				}
-				if j+1 < len(src) && src[j] == '.' && src[j+1] >= '0' && src[j+1] <= '9' {
+				// A number right after `.` is a component index (`t.2.2`),
+				// never the integer part of a float.
+				if j+1 < len(src) && src[j] == '.' && src[j+1] >= '0' && src[j+1] <= '9' && (i == 0 || src[i-1] != '.') {
 					isFloat = true
 					j++
 					for j < len(src) && src[j] >= '0' && src[j] <= '9' {
@@ -336,7 +329,8 @@ func identTail(s string, i int) (end, extra int) {
 			break
 		}
 		r, n := utf8.DecodeRuneInString(s[i:])
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		// Subscript digits continue a name: log₂, x₁.
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && (r < '₀' || r > '₉') {
 			break
 		}
 		i += n
@@ -429,10 +423,10 @@ func scanQuoted(src string, start int, quote byte, file hash.Hash, line, col int
 
 var symbolSpells = [...]string{
 	"::", ":=", "=>", "->", "||", "**", "&&", "++", "+%", "-%", "*%", "≤", "≥", "≡", "≠", "∈", "∉",
-	"∧", "∨", "¬", "∀", "∃", "λ", "Π", "Σ", "⊢", "⇒", "▹", "⌈", "⌉", "←", "→", "∅",
+	"∧", "∨", "¬", "∀", "∃", "λ", "Π", "Σ", "⊢", "⇒", "▹", "⌈", "⌉", "←", "→", "∅", "⊕",
 	"<<", ">>", "&", "^",
 	"(", ")", "{", "}", "[", "]", "<", ">", "|", ":", "=", "%", "+", "-",
-	"*", "/", "!", "?", ".", ",", ";", "@", "#",
+	"*", "/", "!", "?", ".", ",", ";", "@",
 }
 
 type symbolTable struct {

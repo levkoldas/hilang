@@ -36,6 +36,23 @@ type ringNormalizer struct {
 // one pointer. Each subterm is interned once (bottom-up, memoized by
 // pointer), so naming every atom of a tree costs time linear in its size.
 func structuralAtoms() func(*Expr) string {
+	intern := structuralIDs()
+	names := map[int32]string{}
+	return func(e *Expr) string {
+		id := intern(e)
+		name, ok := names[id]
+		if !ok {
+			name = strconv.Itoa(len(names))
+			names[id] = name
+		}
+		return name
+	}
+}
+
+// structuralIDs interns subterms by structure: equal operations,
+// immediates and operand structure get one id (nil gets -1), memoized by
+// pointer, so interning a DAG costs time linear in its size.
+func structuralIDs() func(*Expr) int32 {
 	type shape struct {
 		op      op
 		imm     uint64
@@ -61,16 +78,7 @@ func structuralAtoms() func(*Expr) string {
 		ids[e] = id
 		return id
 	}
-	names := map[int32]string{}
-	return func(e *Expr) string {
-		id := intern(e)
-		name, ok := names[id]
-		if !ok {
-			name = strconv.Itoa(len(names))
-			names[id] = name
-		}
-		return name
-	}
+	return intern
 }
 
 // RingKey is a canonical string of e's ring normal form, whose atoms

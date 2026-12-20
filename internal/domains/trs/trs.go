@@ -65,7 +65,7 @@ func Extract(v *domains.View) ([]System, error) {
 	fns := map[string]bool{}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if d.Kind == "fn" && hasAttr(d, "rewrite") {
+		if d.Kind == "fn" && d.HasAttr("rewrite") {
 			fns[d.Name] = true
 		}
 	}
@@ -113,15 +113,6 @@ func Extract(v *domains.View) ([]System, error) {
 		return nil, nil
 	}
 	return []System{s}, nil
-}
-
-func hasAttr(d *core.Decl, name string) bool {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return true
-		}
-	}
-	return false
 }
 
 // rules adds the rules of body under the left side lhs: a match of a

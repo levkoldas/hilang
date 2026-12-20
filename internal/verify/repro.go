@@ -58,6 +58,7 @@ func Repro(producer func() ([]byte, error), runs int) (Result, error) {
 // a different environment and with the source at a different path, are
 // byte-identical.
 func ReproCase(p Program) []Case {
+	p.front = nil // every build runs the whole compiler
 	c := Case{Name: p.Path, Mode: "repro", Status: "pass"}
 	host, err := HostTriple()
 	if err != nil {
@@ -122,6 +123,7 @@ func ReproCase(p Program) []Case {
 // (defaulting to CrossTargets: x86_64 Linux, freestanding x86_64, Wasm32,
 // Wasm64, and eBPF).
 func ReproMatrix(p Program, targets []string) []Case {
+	p.front = nil // every build runs the whole compiler
 	if len(targets) == 0 {
 		targets = CrossTargets
 	}
@@ -150,12 +152,7 @@ func ReproMatrix(p Program, targets []string) []Case {
 		}
 		first, err := build(1, nil, p.Path)
 		if err != nil {
-			if isTargetLimitationError(triple, err) {
-				c.Status, c.Detail = "skip", err.Error()
-			} else {
-				c.Status, c.Detail = "fail", err.Error()
-			}
-			cases = append(cases, c)
+			cases = append(cases, buildFailure(c, triple, err))
 			continue
 		}
 		variants := []struct {

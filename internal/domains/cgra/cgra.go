@@ -126,21 +126,12 @@ func Kernels(v *domains.View) ([]DFG, error) {
 
 func kernel(v *domains.View, d *core.Decl) (DFG, error) {
 	out := DFG{Decl: d.Name, Span: d.Span, Target: DefaultArray}
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) != "cgra" {
-			continue
+	if args, _ := d.Attr("cgra"); len(args) == 1 {
+		t, err := target(v, d, args[0])
+		if err != nil {
+			return DFG{}, err
 		}
-		switch args := domains.AttributeArgs(a); len(args) {
-		case 0:
-		case 1:
-			t, err := target(v, d, args[0])
-			if err != nil {
-				return DFG{}, err
-			}
-			out.Target = t
-		default:
-			return DFG{}, domains.Diagnostic(DiagCode, d.Span, "%s: @[cgra(target)] names one std::hw.CgraTarget", d.Name)
-		}
+		out.Target = t
 	}
 	g, err := dfg.Build(v.Data, d)
 	if err != nil {

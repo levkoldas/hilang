@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-norms line=11 message="hospital: agent ann: doctor requires read-record, auditor forbids it, and no precedence"
 module example::norms_conflict where
   @[open] import std::norms
 

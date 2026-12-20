@@ -21,6 +21,16 @@ func TestShaderPasses(t *testing.T) {
 	if g, _ := arts.get("warp-divergence-check").items[0].get("result").get("grade").uintValue(); g != 1 {
 		t.Fatalf("grade %d", g)
 	}
+	// spirv-val ran and accepted the module, or is recorded as skipped:
+	// never a silent pass.
+	ext := arts.get("shader-backend-fuzz").items[0].get("result").get("external")
+	want := "skipped"
+	if _, err := exec.LookPath("spirv-val"); err == nil {
+		want = "passed"
+	}
+	if ext.get("tool").text != "spirv-val" || ext.get("status").text != want {
+		t.Fatalf("external validation %+v, want spirv-val %s", ext, want)
+	}
 }
 
 // --emit spirv: the kernel's SPIR-V passes the validator and computes the

@@ -35,12 +35,12 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 	return body, err
 }
 
-// session drives a server over an in-memory JSON-RPC connection.
+// session drives a server over a JSON-RPC connection.
 type session struct {
 	t       *testing.T
-	in      *io.PipeWriter
+	in      io.WriteCloser
 	msgs    chan map[string]any
-	served  chan error
+	served  chan error // the result of Serve, for a stdio session
 	backlog []map[string]any
 	nextID  int
 }
@@ -54,14 +54,23 @@ func startSession(t *testing.T, opt Options) *session {
 	}
 	cr, cw := io.Pipe() // client → server
 	sr, sw := io.Pipe() // server → client
-	s := &session{t: t, in: cw, msgs: make(chan map[string]any, 64), served: make(chan error, 1)}
+	served := make(chan error, 1)
 	go func() {
-		s.served <- srv.Serve(cr, sw)
+		served <- srv.Serve(cr, sw)
 		sw.Close()
 	}()
+	s := connect(t, cw, sr)
+	s.served = served
+	return s
+}
+
+// connect starts a session writing to in and reading the server's
+// messages from out.
+func connect(t *testing.T, in io.WriteCloser, out io.Reader) *session {
+	s := &session{t: t, in: in, msgs: make(chan map[string]any, 64)}
 	go func() {
 		defer close(s.msgs)
-		r := bufio.NewReader(sr)
+		r := bufio.NewReader(out)
 		for {
 			body, err := readFrame(r)
 			if err != nil {
@@ -93,36 +102,65 @@ func (s *session) notifyServer(method string, params any) {
 	s.send(map[string]any{"method": method, "params": params})
 }
 
-// next returns the next message from the server, failing after a timeout.
-func (s *session) next(timeout time.Duration) (map[string]any, bool) {
+// next returns the next message from the server; ok is false when none
+// arrives before expired receives.
+func (s *session) next(expired <-chan time.Time) (map[string]any, bool) {
 	select {
 	case m, ok := <-s.msgs:
 		if !ok {
 			s.t.Fatal("server closed the connection")
 		}
 		return m, true
-	case <-time.After(timeout):
+	case <-expired:
 		return nil, false
 	}
+}
+
+// stall receives shortly before the deadline of the test binary (go test
+// -timeout), when a test stops waiting for the server: a server that stops
+// answering fails its test rather than the binary panicking. The wait has
+// no shorter bound, since the first analysis in a test binary elaborates
+// the standard library, which takes long on a loaded machine. Without a
+// deadline the channel is nil: the wait is unbounded, as the run asked.
+// stop releases the timer.
+func stall(t *testing.T) (c <-chan time.Time, stop func() bool) {
+	deadline, ok := t.Deadline()
+	if !ok {
+		return nil, func() bool { return false }
+	}
+	timer := time.NewTimer(time.Until(deadline) - min(10*time.Second, time.Until(deadline)/10))
+	return timer.C, timer.Stop
 }
 
 // request sends a request and returns its result; notifications that
 // arrive meanwhile are kept for await.
 func (s *session) request(method string, params any) any {
 	s.t.Helper()
+	result, e := s.call(method, params)
+	if e != nil {
+		s.t.Fatalf("%s failed: %v", method, e)
+	}
+	return result
+}
+
+// call sends a request and returns its result or its error.
+func (s *session) call(method string, params any) (any, map[string]any) {
+	s.t.Helper()
 	s.nextID++
 	id := s.nextID
 	s.send(map[string]any{"id": id, "method": method, "params": params})
+	expired, stop := stall(s.t)
+	defer stop()
 	for {
-		m, ok := s.next(60 * time.Second)
+		m, ok := s.next(expired)
 		if !ok {
 			s.t.Fatalf("no response to %s", method)
 		}
 		if got, isNum := m["id"].(float64); isNum && int(got) == id {
 			if e, failed := m["error"]; failed {
-				s.t.Fatalf("%s failed: %v", method, e)
+				return nil, e.(map[string]any)
 			}
-			return m["result"]
+			return m["result"], nil
 		}
 		s.backlog = append(s.backlog, m)
 	}
@@ -137,8 +175,10 @@ func (s *session) await(method string) map[string]any {
 			return m["params"].(map[string]any)
 		}
 	}
+	expired, stop := stall(s.t)
+	defer stop()
 	for {
-		m, ok := s.next(60 * time.Second)
+		m, ok := s.next(expired)
 		if !ok {
 			s.t.Fatalf("no %s notification", method)
 		}
@@ -153,8 +193,10 @@ func (s *session) close() {
 	s.t.Helper()
 	s.request("shutdown", nil)
 	s.notifyServer("exit", nil)
-	if err := <-s.served; err != nil {
-		s.t.Fatal(err)
+	if s.served != nil {
+		if err := <-s.served; err != nil {
+			s.t.Fatal(err)
+		}
 	}
 	s.in.Close()
 }
@@ -190,6 +232,17 @@ func find(t *testing.T, text, needle string, n, plus int) (int, int) {
 	return p.Line, p.Character
 }
 
+// errorDiags are the published diagnostics of severity error.
+func errorDiags(p map[string]any) []any {
+	var out []any
+	for _, d := range p["diagnostics"].([]any) {
+		if d.(map[string]any)["severity"] == 1.0 {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func hoverText(t *testing.T, result any) string {
 	t.Helper()
 	m, ok := result.(map[string]any)
@@ -217,9 +270,11 @@ const mainModule = `module app::main where
   total fn noisy (n : Int) : Int = perform emit(n) + 1
 `
 
+// workspace writes util/math.hi and main.hi under a root whose name needs
+// percent-encoding in a URI.
 func workspace(t *testing.T) (root, uri string) {
 	t.Helper()
-	root = t.TempDir()
+	root = filepath.Join(t.TempDir(), "my work")
 	if err := os.MkdirAll(filepath.Join(root, "util"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +293,10 @@ func TestSessionAnswersFromElaboratedCore(t *testing.T) {
 	s := startSession(t, Options{Debounce: 5 * time.Millisecond})
 	s.request("initialize", map[string]any{"rootUri": pathURI(root)})
 	s.open(uri, mainModule)
-	if diags := s.await("textDocument/publishDiagnostics")["diagnostics"].([]any); len(diags) != 0 {
+	// The one diagnostic is the lint of the unused erased parameter k.
+	diags := s.await("textDocument/publishDiagnostics")["diagnostics"].([]any)
+	if len(diags) != 1 || diags[0].(map[string]any)["code"] != "W.LINT.UNUSED_BINDING" ||
+		!strings.Contains(diags[0].(map[string]any)["message"].(string), "k is never used") {
 		t.Fatalf("unexpected diagnostics: %v", diags)
 	}
 
@@ -273,17 +331,23 @@ func TestSessionAnswersFromElaboratedCore(t *testing.T) {
 		}
 	}
 
-	// Definition across the import, into util/math.hi.
+	// Definition across the import, into util/math.hi, found through the
+	// percent-decoded document path and named by a percent-encoded URI.
 	line, col = find(t, mainModule, "double", 0, 2)
 	loc, _ := s.request("textDocument/definition", at(uri, line, col)).(map[string]any)
 	start := loc["range"].(map[string]any)["start"].(map[string]any)
-	if !strings.HasSuffix(loc["uri"].(string), "/util/math.hi") || start["line"] != 2.0 || start["character"] != 11.0 {
+	if !strings.HasSuffix(loc["uri"].(string), "/my%20work/util/math.hi") || start["line"] != 2.0 || start["character"] != 11.0 {
 		t.Fatalf("definition of double: %v", loc)
 	}
-	// References of a local: its binder and both uses.
+	// References of a local: its binder and both uses, or the uses alone.
 	line, col = find(t, mainModule, "d + d", 0, 4)
-	if refs := s.request("textDocument/references", at(uri, line, col)).([]any); len(refs) != 3 {
-		t.Fatalf("references of d: %v", refs)
+	refs := func(withDef bool) []any {
+		p := at(uri, line, col)
+		p["context"] = map[string]any{"includeDeclaration": withDef}
+		return s.request("textDocument/references", p).([]any)
+	}
+	if all, uses := refs(true), refs(false); len(all) != 3 || len(uses) != 2 {
+		t.Fatalf("references of d: %v; without the declaration: %v", all, uses)
 	}
 
 	// Inlay hints: the let binder's type, and noisy's inferred row and grade.
@@ -349,10 +413,10 @@ func TestSessionDebouncesEdits(t *testing.T) {
 		})
 	}
 	p := s.await("textDocument/publishDiagnostics")
-	if p["version"] != 4.0 || len(p["diagnostics"].([]any)) != 0 {
+	if p["version"] != 4.0 || len(errorDiags(p)) != 0 {
 		t.Fatalf("first publication: %v", p)
 	}
-	if m, ok := s.next(400 * time.Millisecond); ok {
+	if m, ok := s.next(time.After(400 * time.Millisecond)); ok {
 		t.Fatalf("a superseded version was elaborated too: %v", m)
 	}
 	if h := hoverText(t, s.request("textDocument/hover", at(uri, 1, 5))); !strings.Contains(h, "fn f : Int") {

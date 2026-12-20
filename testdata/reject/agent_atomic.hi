@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=14 message="transfer: the action aborts leaving effects [debit] uncompensated on a path"
 module example::agent_atomic where
   @[open] import std::agent
 

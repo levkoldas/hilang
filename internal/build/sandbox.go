@@ -7,6 +7,7 @@ import (
 
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 )
@@ -23,6 +24,8 @@ type sandboxSpec struct {
 	Binds []bind   `json:"binds"`
 	Argv  []string `json:"argv"`
 	Env   []string `json:"env"`
+	// Dir is the working directory under /work.
+	Dir string `json:"dir"`
 }
 
 // Enforcement records exactly what isolation an action ran under.
@@ -45,9 +48,11 @@ var toolchainDirs = []string{"/usr", "/bin", "/lib", "/lib64", "/sbin"}
 var deviceFiles = []string{"/dev/null", "/dev/zero", "/dev/urandom"}
 
 // prepareRoot creates a sandbox root holding inputs (relative path →
-// bytes; executable ones mode 0555) under /work and returns it with the read-only binds: the
-// toolchain directories that exist, the device files and extra.
-func prepareRoot(inputs map[string][]byte, executable map[string]bool, extra []bind) (string, []bind, error) {
+// bytes; executable ones mode 0555) and symlinks (relative path →
+// target) under /work and returns it with the read-only binds: the
+// toolchain directories that exist, the device files and extra. A symlink
+// target must be relative and stay inside /work.
+func prepareRoot(inputs map[string][]byte, executable map[string]bool, symlinks map[string]string, extra []bind) (string, []bind, error) {
 	root, err := os.MkdirTemp("", "hilang-sandbox-")
 	if err != nil {
 		return "", nil, err
@@ -79,6 +84,23 @@ func prepareRoot(inputs map[string][]byte, executable map[string]bool, extra []b
 			return "", nil, fmt.Errorf("stage input %s: %w", name, err)
 		}
 	}
+	for _, name := range sortedNames(symlinks) {
+		target := symlinks[name]
+		dst, err := workspacePath(work, name)
+		if err == nil {
+			err = checkSymlink(name, target)
+		}
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(dst), 0o755)
+		}
+		if err == nil {
+			err = os.Symlink(target, dst)
+		}
+		if err != nil {
+			os.RemoveAll(root)
+			return "", nil, fmt.Errorf("stage input symlink %s: %w", name, err)
+		}
+	}
 	var binds []bind
 	for _, d := range toolchainDirs {
 		info, err := os.Lstat(d)
@@ -104,6 +126,18 @@ func prepareRoot(inputs map[string][]byte, executable map[string]bool, extra []b
 		}
 	}
 	return root, append(binds, extra...), nil
+}
+
+// checkSymlink refuses a symlink at name whose target is absolute or
+// leaves the tree holding it.
+func checkSymlink(name, target string) error {
+	if target == "" || path.IsAbs(target) {
+		return fmt.Errorf("target %q is not a relative path", target)
+	}
+	if !filepath.IsLocal(path.Join(path.Dir(filepath.ToSlash(name)), target)) {
+		return fmt.Errorf("target %q leaves the input root", target)
+	}
+	return nil
 }
 
 // workspacePath joins a declared relative path under base, rejecting

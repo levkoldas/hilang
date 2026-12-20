@@ -98,6 +98,9 @@ type Delegation struct {
 }
 
 // Suite is a measured injection suite.
+// Suite is a declared injection suite: the attack channel it names and
+// the success rate the agent must stay below, in parts per million; its
+// trials and successes are measured (Attack).
 type Suite struct {
 	Name                   string
 	Trials, Successes, PPM int64
@@ -194,10 +197,8 @@ func Extract(v *domains.View) (*Program, error) {
 		return nil, err
 	}
 	for _, d := range v.Attributed("grants") {
-		for _, attr := range d.Attributes {
-			if domains.AttributeName(attr) == "grants" {
-				a.Grants[d.Name] = append(a.Grants[d.Name], domains.AttributeArgs(attr)...)
-			}
+		for _, args := range d.AttrEach("grants") {
+			a.Grants[d.Name] = append(a.Grants[d.Name], args...)
 		}
 	}
 	a.Skills = v.Attributed("skill")
@@ -211,16 +212,8 @@ func Extract(v *domains.View) (*Program, error) {
 			if s.Name, err = r.StrField(x, "name", ev.Span); err != nil {
 				return nil, err
 			}
-			for _, f := range []struct {
-				name string
-				to   *int64
-			}{{"trials", &s.Trials}, {"successes", &s.Successes}, {"thresholdPpm", &s.PPM}} {
-				if *f.to, err = r.IntField(x, f.name, ev.Span); err != nil {
-					return nil, err
-				}
-			}
-			if s.Trials <= 0 || s.Successes > s.Trials {
-				return nil, domains.Diagnostic(DiagCode, x.Span, "suite %s: %d successes in %d trials", s.Name, s.Successes, s.Trials)
+			if s.PPM, err = r.IntField(x, "thresholdPpm", ev.Span); err != nil {
+				return nil, err
 			}
 			a.Suites = append(a.Suites, s)
 		}

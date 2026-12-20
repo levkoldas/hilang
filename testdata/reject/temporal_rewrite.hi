@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-temporal line=9 message="salaries: a record at 7 follows one at 2: the history is newest first and append-only"
 /// A history whose older record follows a newer one rewrites the past:
 /// temporal-key-check rejects the out-of-order record.
 module example::temporal_rewrite where

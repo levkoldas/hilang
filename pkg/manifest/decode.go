@@ -212,31 +212,58 @@ func (r *reader) reflCert(v any) cert.ReflCert {
 	return c
 }
 
+// validation reads the packed proof material (PackedValidation) and
+// restores its items.
 func (r *reader) validation(v any) Validation {
 	m := r.object(v)
-	var out Validation
-	out.Start = r.hash(m, "Start")
+	var p PackedValidation
+	p.Start = r.hash(m, "Start")
 	for _, e := range r.list(m, "Entries") {
-		out.Entries = append(out.Entries, r.entry(e))
+		p.Entries = append(p.Entries, r.entry(e))
 	}
 	for _, c := range r.list(m, "Backend") {
-		out.Backend = append(out.Backend, r.reflCert(c))
+		p.Backend = append(p.Backend, r.reflCert(c))
 	}
-	for _, p := range r.list(m, "Payloads") {
-		b, ok := p.([]byte)
+	p.Evidence = r.bytes(m, "Evidence")
+	p.Chunks = r.uints(r.list(m, "Chunks"), "Chunks")
+	p.Core = r.uints(r.list(m, "Core"), "Core")
+	for _, refs := range r.list(m, "Modules") {
+		p.Modules = append(p.Modules, r.uints(r.items(refs, "Modules"), "Modules"))
+	}
+	for _, refs := range r.list(m, "Payloads") {
+		p.Payloads = append(p.Payloads, r.uints(r.items(refs, "Payloads"), "Payloads"))
+	}
+	if r.done(m, 8) != nil {
+		return Validation{}
+	}
+	out, err := p.unpack()
+	if err != nil && r.err == nil {
+		r.err = err
+	}
+	return out
+}
+
+// items is v as an array (null for an empty one).
+func (r *reader) items(v any, what string) []any {
+	if v == nil {
+		return nil
+	}
+	l, ok := v.([]any)
+	if !ok {
+		r.fail("%s holds a non-array item", what)
+	}
+	return l
+}
+
+// uints reads an array of unsigned integers.
+func (r *reader) uints(items []any, what string) []uint64 {
+	out := make([]uint64, 0, len(items))
+	for _, it := range items {
+		n, ok := it.(uint64)
 		if !ok {
-			r.fail("Payloads holds a non-byte-string item")
+			r.fail("%s holds a non-integer item", what)
 		}
-		out.Payloads = append(out.Payloads, b)
+		out = append(out, n)
 	}
-	for _, p := range r.list(m, "Modules") {
-		b, ok := p.([]byte)
-		if !ok {
-			r.fail("Modules holds a non-byte-string item")
-		}
-		out.Modules = append(out.Modules, b)
-	}
-	out.Core = r.bytes(m, "Core")
-	r.done(m, 6)
 	return out
 }

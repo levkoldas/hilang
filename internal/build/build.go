@@ -1,7 +1,8 @@
 // Package build implements hibuild: BUILD files in Starlark, actions keyed
 // by content, a zstd-compressed local CAS with an action cache, a REAPI v2
 // remote cache, persistent `hic --worker` processes and Linux namespace
-// sandboxes, plus the hi.lock lockfile and SLSA provenance.
+// sandboxes, packages resolved by minimal version selection and vendored
+// into the CAS (pkg.go), plus the hi.lock lockfile and SLSA provenance.
 package build
 
 import (
@@ -21,8 +22,12 @@ import (
 	"strconv"
 	"strings"
 
+	"hilang/internal/backend"
+	"hilang/internal/blobstore"
+	"hilang/internal/codegen"
 	"hilang/internal/compiler"
 	"hilang/internal/hash"
+	"hilang/internal/pkgs"
 	"hilang/internal/stdlib"
 	"hilang/pkg/manifest"
 )
@@ -30,9 +35,6 @@ import (
 // Options controls one hibuild run.
 type Options struct {
 	ConfigPath string
-	// CacheDir holds the CAS, the action cache and provenance; empty is
-	// .hicache in the workspace.
-	CacheDir string
 	// Remote is a cache endpoint: REAPI v2 grpc://host:port[/instance]
 	// or bazel-remote HTTP http(s)://host[:port][/prefix]; empty builds
 	// without one.
@@ -71,8 +73,10 @@ type ActionReport struct {
 
 // Report is the result of a hibuild run.
 type Report struct {
-	Config     string         `json:"config"`
-	Workspace  string         `json:"workspace"`
+	Config    string `json:"config"`
+	Workspace string `json:"workspace"`
+	// Packages are the package versions resolution read.
+	Packages   []pkgs.Pin     `json:"packages"`
 	Actions    []ActionReport `json:"actions"`
 	Lockfile   string         `json:"lockfile,omitempty"`
 	Executed   int            `json:"executed"`
@@ -90,6 +94,7 @@ type session struct {
 	opt       Options
 	workspace string
 	cas       *CAS
+	pkgs      *pkgs.Graph
 	remote    remoteCache
 	local     *localExecutor
 	remotes   []*Remote
@@ -103,16 +108,42 @@ type session struct {
 
 // Run evaluates the BUILD file and builds every target.
 func Run(ctx context.Context, opt Options) (Report, error) {
-	rep := Report{Config: opt.ConfigPath, Actions: []ActionReport{}}
-	cfg, err := LoadConfig(opt.ConfigPath)
-	if err != nil {
-		return rep, err
-	}
+	rep := Report{Config: opt.ConfigPath, Actions: []ActionReport{}, Packages: []pkgs.Pin{}}
 	workspace, err := filepath.Abs(filepath.Dir(opt.ConfigPath))
 	if err != nil {
 		return rep, err
 	}
 	rep.Workspace = workspace
+	rep.Lockfile = filepath.Join(workspace, pkgs.LockFile)
+	switch opt.Sandbox {
+	case "":
+		opt.Sandbox = "linux"
+	case "linux", "none":
+	default:
+		return rep, fmt.Errorf("unknown sandbox %q (want linux or none)", opt.Sandbox)
+	}
+	// The store directory is the workspace's setting (pkgs.CachePath),
+	// which hic and hils read too.
+	cache, err := pkgs.CachePath(workspace)
+	if err != nil {
+		return rep, err
+	}
+	s := &session{opt: opt, workspace: workspace, workers: map[string]*worker{}, results: map[string]*ActionReport{}}
+	if s.cas, err = OpenCAS(cache); err != nil {
+		return rep, err
+	}
+	pins, err := pkgs.ReadPins(rep.Lockfile, opt.Lock)
+	if err != nil {
+		return rep, err
+	}
+	if s.pkgs, err = pkgs.Resolve(ctx, workspace, s.cas.Store, pins, true); err != nil {
+		return rep, err
+	}
+	rep.Packages = s.pkgs.Pins()
+	cfg, err := LoadConfig(opt.ConfigPath, s.pkgs)
+	if err != nil {
+		return rep, err
+	}
 	order, err := resolve(cfg)
 	if err != nil {
 		return rep, err
@@ -129,27 +160,13 @@ func Run(ctx context.Context, opt Options) (Report, error) {
 			}
 			plan[i] = map[string]any{"rule": n.rule, "outputs": n.outputs, "deps": deps}
 		}
-		b, err := json.MarshalIndent(map[string]any{"config": opt.ConfigPath, "actions": plan}, "", "  ")
+		b, err := json.MarshalIndent(map[string]any{"config": opt.ConfigPath, "packages": s.pkgs.Pins(), "actions": plan}, "", "  ")
 		if err != nil {
 			return rep, err
 		}
-		if err := writeAtomic(opt.PlanPath, append(b, '\n'), 0o644); err != nil {
+		if err := blobstore.WriteAtomic(opt.PlanPath, append(b, '\n'), 0o644); err != nil {
 			return rep, err
 		}
-	}
-	switch opt.Sandbox {
-	case "":
-		opt.Sandbox = "linux"
-	case "linux", "none":
-	default:
-		return rep, fmt.Errorf("unknown sandbox %q (want linux or none)", opt.Sandbox)
-	}
-	if opt.CacheDir == "" {
-		opt.CacheDir = filepath.Join(workspace, ".hicache")
-	}
-	s := &session{opt: opt, workspace: workspace, workers: map[string]*worker{}, results: map[string]*ActionReport{}}
-	if s.cas, err = OpenCAS(opt.CacheDir); err != nil {
-		return rep, err
 	}
 	s.local = &localExecutor{sandbox: opt.Sandbox}
 	runErr := s.connect(ctx)
@@ -164,7 +181,6 @@ func Run(ctx context.Context, opt Options) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
-	rep.Lockfile = filepath.Join(workspace, "hi.lock")
 	encoded, err := json.MarshalIndent(lock, "", "  ")
 	if err != nil {
 		return rep, err
@@ -176,11 +192,11 @@ func Run(ctx context.Context, opt Options) (Report, error) {
 			return rep, fmt.Errorf("hi.lock: %w", err)
 		}
 		if !bytes.Equal(have, encoded) {
-			return rep, errors.New("hi.lock does not match the build's sources, tools, solvers, targets or actions")
+			return rep, errors.New("hi.lock does not match the build's packages, sources, tools, solvers, targets or actions")
 		}
 	}
 	if opt.Lock {
-		if err := writeAtomic(rep.Lockfile, encoded, 0o644); err != nil {
+		if err := blobstore.WriteAtomic(rep.Lockfile, encoded, 0o644); err != nil {
 			return rep, err
 		}
 	}
@@ -282,6 +298,9 @@ type prepared struct {
 	keyBlob  []byte
 	material KeyMaterial
 	inputs   map[string][]byte
+	// packages are the module sources of the packages a HILANG action
+	// imports, transitively: package name → path → bytes.
+	packages map[string]map[string][]byte
 	platform Platform
 	cpuSpec  string
 }
@@ -294,6 +313,11 @@ func (s *session) prepare(n *node) (*prepared, error) {
 		files = r.Srcs
 	} else {
 		files = hiSources(n)
+		for _, path := range r.Link {
+			if !slices.Contains(files, path) {
+				files = append(files, path)
+			}
+		}
 	}
 	for _, d := range n.deps {
 		for _, o := range s.results[d.rule.Name].Outputs {
@@ -346,7 +370,24 @@ func (s *session) prepare(n *node) (*prepared, error) {
 		k.Flags["solver"] = r.Solver
 		k.Flags["opt"] = r.Opt
 		k.Flags["srcs"] = r.Srcs
+		if len(r.Link) > 0 {
+			k.Flags["link"] = r.Link
+		}
 		k.Flags["budgets"] = r.Budgets
+		sources := map[string][]byte{}
+		for _, path := range hiSources(n) {
+			sources[path] = data[path]
+		}
+		used, err := s.pkgs.WorkspaceImports(sources)
+		if err != nil {
+			return nil, err
+		}
+		p.packages = s.pkgs.ModuleFiles(used)
+		for name, files := range p.packages {
+			for path, b := range files {
+				k.Inputs["@"+name+"//"+path] = hash.Bytes(b)
+			}
+		}
 	}
 	k.Platform = p.platform
 	p.material = k
@@ -355,13 +396,14 @@ func (s *session) prepare(n *node) (*prepared, error) {
 }
 
 // explicitCPU spells resolved features as a --target-cpu spec that needs
-// no host probing: the architecture's baseline level plus each feature.
+// no host probing: the architecture's baseline level plus each feature,
+// or nothing for a triple that fixes its features (backend.FixedFeatures).
 func explicitCPU(triple string, features []string) (string, error) {
 	base := map[string]string{"x86_64": "x86-64", "aarch64": "armv8-a", "riscv64": "rv64gc"}
 	arch, _, _ := strings.Cut(triple, "-")
 	b, ok := base[arch]
 	if !ok {
-		if len(features) > 0 {
+		if !slices.Equal(features, backend.FixedFeatures(triple).Names()) {
 			return "", fmt.Errorf("target %s has CPU features but no baseline level", triple)
 		}
 		return "", nil
@@ -424,13 +466,16 @@ func (s *session) runAction(ctx context.Context, n *node, ar *ActionReport) erro
 	}
 	status := "cached"
 	if !found && s.remote != nil {
-		if rec, found, err = s.remote.GetAction(ctx, p.key, p.keyBlob); err != nil {
+		var blobs map[hash.Hash][]byte
+		if rec, blobs, found, err = s.remote.GetAction(ctx, p.key, p.keyBlob, s.cas.Has); err != nil {
 			return err
 		}
 		if found {
 			status = "remote"
-			if err := s.download(ctx, rec); err != nil {
-				return err
+			for _, b := range blobs {
+				if _, err := s.cas.Put(b); err != nil {
+					return err
+				}
 			}
 			if err := s.cas.PutAction(p.key, rec); err != nil {
 				return err
@@ -470,33 +515,6 @@ func (s *session) runAction(ctx context.Context, n *node, ar *ActionReport) erro
 	return err
 }
 
-// download copies a remote result's output blobs into the local CAS.
-func (s *session) download(ctx context.Context, rec ActionRecord) error {
-	want := map[hash.Hash]int64{}
-	for _, o := range rec.Outputs {
-		ok, err := s.cas.Has(o.Digest)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			want[o.Digest] = o.Size
-		}
-	}
-	if len(want) == 0 {
-		return nil
-	}
-	blobs, err := s.remote.Fetch(ctx, want)
-	if err != nil {
-		return err
-	}
-	for _, b := range blobs {
-		if _, err := s.cas.Put(b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // materialize writes an action's outputs from the CAS into the workspace.
 func (s *session) materialize(rec ActionRecord) error {
 	for _, o := range rec.Outputs {
@@ -518,7 +536,7 @@ func (s *session) materialize(rec ActionRecord) error {
 		if err != nil {
 			return fmt.Errorf("output %s: %w", o.Path, err)
 		}
-		if err := writeAtomic(path, data, perm); err != nil {
+		if err := blobstore.WriteAtomic(path, data, perm); err != nil {
 			return err
 		}
 	}
@@ -571,7 +589,11 @@ func (s *session) executeCommand(ctx context.Context, n *node, p *prepared) (Act
 	}
 	rec := ActionRecord{Solvers: []string{}}
 	for _, o := range n.outputs {
-		f, err := s.store(o, res.Outputs[o], false)
+		data, err := res.file(o)
+		if err != nil {
+			return rec, res.Enforced, worker, err
+		}
+		f, err := s.store(o, data, false)
 		if err != nil {
 			return rec, res.Enforced, worker, err
 		}
@@ -597,7 +619,7 @@ func (s *session) worker(p Platform) (*worker, error) {
 		if err != nil {
 			return nil, err
 		}
-		root, binds, err := prepareRoot(nil, nil, []bind{{Host: real, Target: toolDir + "/hic"}})
+		root, binds, err := prepareRoot(nil, nil, nil, []bind{{Host: real, Target: toolDir + "/hic"}})
 		if err != nil {
 			return nil, err
 		}
@@ -683,7 +705,11 @@ func (s *session) compile(ctx context.Context, p *prepared, req WorkerRequest) (
 		if err != nil {
 			return resp, e, workerName, err
 		}
-		if err := json.Unmarshal(res.Outputs["response.json"], &resp); err != nil {
+		data, err := res.file("response.json")
+		if err != nil {
+			return resp, e, workerName, fmt.Errorf("worker response from %s: %w", worker, err)
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
 			return resp, e, workerName, fmt.Errorf("worker response from %s: %w", worker, err)
 		}
 	}
@@ -721,11 +747,18 @@ func (s *session) request(n *node, p *prepared, src string, emit string) (Worker
 	if err != nil {
 		return WorkerRequest{}, err
 	}
-	return WorkerRequest{
-		Source: p.inputs[src], SourcePath: src, Modules: modules,
+	req := WorkerRequest{
+		Source: p.inputs[src], SourcePath: src, Modules: modules, Packages: p.packages,
 		Target: p.platform.Target, TargetCPU: p.cpuSpec, Emit: emit, Opt: n.rule.Opt, Solver: n.rule.Solver,
 		Provenance: prov,
-	}, nil
+	}
+	if emit == "elf" {
+		// The executable links the rule's C code (compiler.Options.Link).
+		for _, path := range n.rule.Link {
+			req.Link = append(req.Link, codegen.Foreign{Name: path, Data: p.inputs[path]})
+		}
+	}
+	return req, nil
 }
 
 func (s *session) executeLibrary(ctx context.Context, n *node, p *prepared) (ActionRecord, Enforcement, string, error) {
@@ -893,14 +926,16 @@ type SolverVersion struct {
 }
 
 // Lockfile is hi.lock: everything outside the workspace a build used.
+// Packages pins every package version resolution read to its tree digest.
 type Lockfile struct {
-	Version int                  `json:"version"`
-	Sources map[string]hash.Hash `json:"sources"`
-	Tools   map[string]hash.Hash `json:"tools"`
-	Solvers []SolverVersion      `json:"solvers"`
-	Targets []string             `json:"targets"`
-	LawSet  hash.Hash            `json:"lawSet"`
-	Actions map[string]string    `json:"actions"`
+	Version  int                  `json:"version"`
+	Packages []pkgs.Pin           `json:"packages"`
+	Sources  map[string]hash.Hash `json:"sources"`
+	Tools    map[string]hash.Hash `json:"tools"`
+	Solvers  []SolverVersion      `json:"solvers"`
+	Targets  []string             `json:"targets"`
+	LawSet   hash.Hash            `json:"lawSet"`
+	Actions  map[string]string    `json:"actions"`
 }
 
 func (s *session) lockfile(cfg *Config, order []*node) (Lockfile, error) {
@@ -909,7 +944,7 @@ func (s *session) lockfile(cfg *Config, order []*node) (Lockfile, error) {
 		return Lockfile{}, err
 	}
 	l := Lockfile{
-		Version: 1, Sources: map[string]hash.Hash{}, Tools: map[string]hash.Hash{},
+		Version: pkgs.LockVersion, Packages: s.pkgs.Pins(), Sources: map[string]hash.Hash{}, Tools: map[string]hash.Hash{},
 		Solvers: []SolverVersion{}, Targets: []string{}, LawSet: lawSet, Actions: map[string]string{},
 	}
 	targets := map[string]bool{}
@@ -967,7 +1002,7 @@ func (s *session) lockfile(cfg *Config, order []*node) (Lockfile, error) {
 // cache and returns its path. enforced is the isolation this build
 // observed; nil for a cache hit, whose execution this build did not see.
 func (s *session) provenance(n *node, p *prepared, rec ActionRecord, status string, enforced *Enforcement) (string, error) {
-	path := filepath.Join(s.opt.CacheDir, "provenance", p.key.String()+".json")
+	path := filepath.Join(s.cas.dir, "provenance", p.key.String()+".json")
 	if enforced == nil {
 		if _, err := os.Stat(path); err == nil {
 			return path, nil
@@ -988,7 +1023,7 @@ func (s *session) provenance(n *node, p *prepared, rec ActionRecord, status stri
 	if err != nil {
 		return "", err
 	}
-	return path, writeAtomic(path, append(b, '\n'), 0o644)
+	return path, blobstore.WriteAtomic(path, append(b, '\n'), 0o644)
 }
 
 // statement is the action's provenance: its build definition and builder,

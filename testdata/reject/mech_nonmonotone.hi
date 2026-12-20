@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-mech line=25 message="auction: not truthful: bidder 0 with value 1 gains by bidding 0 (utility 1 > 0) against"
 module example::mech_nonmonotone where
   @[open] import std::mech
 

@@ -1,0 +1,325 @@
+/// The Unicode support of the self-hosted front end: UTF-8 decoding and
+/// encoding as Go's unicode/utf8 does them, the letter, digit and
+/// printable classes of the tables, Go's strconv.Quote, and the NFC
+/// normalization of internal/syntax (nfc.go), step for step.
+module bootstrap::hi1::unicode where
+  @[open] import std::list
+  import std::string as S
+  import bootstrap::hi1::tables as T
+
+  /// The tables, decoded once: letter, digit and printable ranges, and the
+  /// combining classes, decompositions and compositions.
+  data Uni where
+    MkUni : Array Int -> Array Int -> Array Int -> Array Int -> Array Int -> Array Int -> Uni
+
+  fn hexValue (c : Int) : Int = if c ≥ 97 then c - 87 else c - 48
+
+  partial fn countNumbers (s : String) (i : Int) (n : Int) : Int
+    = if i ≥ string_len s then n else countNumbers s (i + 1) (if string_byte s i = 44 then n + 1 else n)
+
+  partial fn fillNumbers (s : String) (i : Int) (k : Int) (acc : Int) (1 a : Array Int) : Array Int ! {alloc}
+    = if i ≥ string_len s then array_set a k acc
+      else if string_byte s i = 44 then fillNumbers s (i + 1) (k + 1) 0 (array_set a k acc)
+      else fillNumbers s (i + 1) k (acc * 16 + hexValue (string_byte s i)) a
+
+  /// The numbers of a table string.
+  fn parseTable (s : String) : Array Int ! {alloc} = fillNumbers s 0 0 0 (array_new (countNumbers s 0 1) 0)
+
+  /// The decoded tables.
+  fn load : Uni ! {alloc}
+    = MkUni (parseTable T::letterRanges) (parseTable T::digitRanges) (parseTable T::printRanges) (parseTable T::cccTable) (parseTable T::decompTable) (parseTable T::compTable)
+
+  /// Whether r lies in one of the ranges lo,hi of a with index in [lo, hi).
+  partial fn rangeSearch (a : Array Int) (r : Int) (lo : Int) (hi : Int) : Bool
+    = if lo ≥ hi then false
+      else
+        let mid = (lo + hi) / 2 in
+        if r < array_get a (2 * mid) then rangeSearch a r lo mid
+        else if r > array_get a (2 * mid + 1) then rangeSearch a r (mid + 1) hi
+        else true
+
+  fn inRanges (a : Array Int) (r : Int) : Bool = rangeSearch a r 0 (array_len a / 2)
+
+  /// Go's unicode.IsLetter.
+  fn isLetter (u : Uni) (r : Int) : Bool
+    = if r < 128 then (if r ≥ 97 then r ≤ 122 else if r ≥ 65 then r ≤ 90 else false)
+      else match u with
+        | MkUni l d p c x y => inRanges l r
+
+  /// Go's unicode.IsDigit.
+  fn isDigit (u : Uni) (r : Int) : Bool
+    = if r < 128 then (if r ≥ 48 then r ≤ 57 else false)
+      else match u with
+        | MkUni l d p c x y => inRanges d r
+
+  /// Go's strconv.IsPrint.
+  fn isPrint (u : Uni) (r : Int) : Bool
+    = if r < 128 then (if r ≥ 32 then r ≤ 126 else false)
+      else match u with
+        | MkUni l d p c x y => inRanges p r
+
+  // ---- UTF-8 ----
+
+  /// The replacement character, decoded from one byte.
+  fn bad : Int = 65533 * 8 + 1
+
+  /// The byte at i when i < n and it lies in [lo, hi], else -1.
+  fn byteIn (s : String) (i : Int) (n : Int) (lo : Int) (hi : Int) : Int
+    = if i < n then (let b = string_byte s i in if b < lo then -1 else if b > hi then -1 else b) else -1
+
+  fn decode2 (s : String) (i : Int) (n : Int) (b0 : Int) : Int
+    = let b1 = byteIn s (i + 1) n 128 191 in
+      if b1 < 0 then bad else (((b0 & 31) << 6) | (b1 & 63)) * 8 + 2
+
+  fn decode3 (s : String) (i : Int) (n : Int) (b0 : Int) (lo : Int) (hi : Int) : Int
+    = let b1 = byteIn s (i + 1) n lo hi in
+      if b1 < 0 then bad
+      else
+        let b2 = byteIn s (i + 2) n 128 191 in
+        if b2 < 0 then bad else (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)) * 8 + 3
+
+  fn decode4 (s : String) (i : Int) (n : Int) (b0 : Int) (lo : Int) (hi : Int) : Int
+    = let b1 = byteIn s (i + 1) n lo hi in
+      if b1 < 0 then bad
+      else
+        let b2 = byteIn s (i + 2) n 128 191 in
+        if b2 < 0 then bad
+        else
+          let b3 = byteIn s (i + 3) n 128 191 in
+          if b3 < 0 then bad else (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)) * 8 + 4
+
+  /// Go's utf8.DecodeRuneInString of s from i (i < string_len s): the
+  /// scalar value times 8 plus the width, 65533 and width 1 for an
+  /// invalid sequence.
+  fn decodeAt (s : String) (i : Int) : Int
+    = let n = string_len s in
+      let b0 = string_byte s i in
+      if b0 < 128 then b0 * 8 + 1
+      else if b0 < 194 then bad
+      else if b0 < 224 then decode2 s i n b0
+      else if b0 < 240 then decode3 s i n b0 (if b0 = 224 then 160 else 128) (if b0 = 237 then 159 else 191)
+      else if b0 < 245 then decode4 s i n b0 (if b0 = 240 then 144 else 128) (if b0 = 244 then 143 else 191)
+      else bad
+
+  fn runeOf (d : Int) : Int = d / 8
+  fn widthOf (d : Int) : Int = d % 8
+
+  /// b with the UTF-8 encoding of r, or of U+FFFD when r is no scalar
+  /// value (Go's utf8.AppendRune).
+  partial fn addRune (1 b : S::Builder) (r : Int) : S::Builder ! {alloc}
+    = if r < 0 then addRune b 65533
+      else if r < 128 then S::addByte b r
+      else if r < 2048 then S::addByte (S::addByte b (192 + (r >> 6))) (128 + (r & 63))
+      else if r < 65536 then (if r ≥ 55296 then (if r ≤ 57343 then addRune b 65533 else add3 b r) else add3 b r)
+      else if r ≤ 1114111 then S::addByte (S::addByte (S::addByte (S::addByte b (240 + (r >> 18))) (128 + ((r >> 12) & 63))) (128 + ((r >> 6) & 63))) (128 + (r & 63))
+      else addRune b 65533
+
+  fn add3 (1 b : S::Builder) (r : Int) : S::Builder ! {alloc}
+    = S::addByte (S::addByte (S::addByte b (224 + (r >> 12))) (128 + ((r >> 6) & 63))) (128 + (r & 63))
+
+  /// The number of scalar values in s (invalid bytes count one each).
+  partial fn runeCount (s : String) (i : Int) (n : Int) : Int
+    = if i ≥ string_len s then n else runeCount s (i + widthOf (decodeAt s i)) (n + 1)
+
+  // ---- Quoting ----
+
+  fn hexDigit (x : Int) : Int = if x < 10 then 48 + x else 87 + x
+
+  partial fn addHex (1 b : S::Builder) (x : Int) (digits : Int) : S::Builder ! {alloc}
+    = if digits ≤ 0 then b else addHex (S::addByte b (hexDigit ((x >> (4 * (digits - 1))) & 15))) x (digits - 1)
+
+  /// b with r as strconv.Quote spells it inside the quotes.
+  fn addEscaped (u : Uni) (1 b : S::Builder) (r : Int) : S::Builder ! {alloc}
+    = if r = 34 then S::addByte (S::addByte b 92) 34
+      else if r = 92 then S::addByte (S::addByte b 92) 92
+      else if isPrint u r then addRune b r
+      else if r = 7 then S::addByte (S::addByte b 92) 97
+      else if r = 8 then S::addByte (S::addByte b 92) 98
+      else if r = 12 then S::addByte (S::addByte b 92) 102
+      else if r = 10 then S::addByte (S::addByte b 92) 110
+      else if r = 13 then S::addByte (S::addByte b 92) 114
+      else if r = 9 then S::addByte (S::addByte b 92) 116
+      else if r = 11 then S::addByte (S::addByte b 92) 118
+      else if r < 32 then addHex (S::addByte (S::addByte b 92) 120) r 2
+      else if r = 127 then addHex (S::addByte (S::addByte b 92) 120) r 2
+      else if r < 65536 then addHex (S::addByte (S::addByte b 92) 117) r 4
+      else addHex (S::addByte (S::addByte b 92) 85) r 8
+
+  partial fn addQuoted (u : Uni) (1 b : S::Builder) (s : String) (i : Int) : S::Builder ! {alloc}
+    = if i ≥ string_len s then b
+      else
+        let d = decodeAt s i in
+        if d = bad then addQuoted u (addHex (S::addByte (S::addByte b 92) 120) (string_byte s i) 2) s (i + 1)
+        else addQuoted u (addEscaped u b (runeOf d)) s (i + widthOf d)
+
+  /// Go's strconv.Quote.
+  fn quoteString (u : Uni) (s : String) : String ! {alloc} = S::build (S::addByte (addQuoted u (S::addByte S::builder 34) s 0) 34)
+
+  // ---- Positions ----
+
+  /// A 1-based line and column.
+  data LineCol where
+    LC : Int -> Int -> LineCol
+
+  partial fn skipCont (s : String) (i : Int) (off : Int) : Int
+    = if i < off then (if (string_byte s i & 192) = 128 then skipCont s (i + 1) off else i) else i
+
+  partial fn lineColFrom (s : String) (off : Int) (i : Int) (line : Int) (col : Int) : LineCol
+    = if i ≥ off then LC line col
+      else
+        let c = string_byte s i in
+        if c = 10 then lineColFrom s off (i + 1) (line + 1) 1
+        else if c = 13 then lineColFrom s off (if i + 1 < off then (if string_byte s (i + 1) = 10 then i + 2 else i + 1) else i + 1) (line + 1) 1
+        else if c = 9 then lineColFrom s off (i + 1) line (((col - 1) / 8 + 1) * 8 + 1)
+        else if c < 128 then lineColFrom s off (i + 1) line (col + 1)
+        else lineColFrom s off (skipCont s (i + 1) off) line (col + 1)
+
+  /// internal/syntax lineColumn: the line and column (tab stops every 8)
+  /// of byte offset off of s.
+  fn lineColumn (s : String) (off : Int) : LineCol = lineColFrom s (if off < string_len s then off else string_len s) 0 1 1
+
+  // ---- NFC ----
+
+  fn sBase : Int = 44032
+  fn lBase : Int = 4352
+  fn vBase : Int = 4449
+  fn tBase : Int = 4519
+  fn tCount : Int = 28
+  fn nCount : Int = 588
+  fn sCount : Int = 11172
+
+  /// The first index in [lo, hi) of the sorted keys (at stride w) not
+  /// below key.
+  partial fn lowerBound (a : Array Int) (w : Int) (key : Int) (lo : Int) (hi : Int) : Int
+    = if lo ≥ hi then lo
+      else
+        let mid = (lo + hi) / 2 in
+        if array_get a (w * mid) < key then lowerBound a w key (mid + 1) hi else lowerBound a w key lo mid
+
+  /// The canonical combining class of r.
+  fn cccOf (u : Uni) (r : Int) : Int
+    = if r < 128 then 0
+      else match u with
+        | MkUni l d p c x y =>
+          let i = lowerBound c 2 r 0 (array_len c / 2) in
+          if i < array_len c / 2 then (if array_get c (2 * i) = r then array_get c (2 * i + 1) else 0) else 0
+
+  /// out with the canonical decomposition of r (internal/syntax
+  /// decomposeRune).
+  partial fn decompose (u : Uni) (out : List Int) (r : Int) (depth : Int) : List Int
+    = if r < 128 then Cons r out
+      else if depth > 8 then Cons r out
+      else if r ≥ sBase then (if r < sBase + sCount then decomposeHangul out (r - sBase) else decomposeTable u out r depth)
+      else decomposeTable u out r depth
+
+  fn decomposeHangul (out : List Int) (idx : Int) : List Int
+    = let lv = Cons (vBase + (idx % nCount) / tCount) (Cons (lBase + idx / nCount) out) in
+      if idx % tCount = 0 then lv else Cons (tBase + idx % tCount) lv
+
+  partial fn decomposeTable (u : Uni) (out : List Int) (r : Int) (depth : Int) : List Int
+    = match u with
+      | MkUni l d p c x y =>
+        let n = array_len x / 4 in
+        let i = lowerBound x 4 r 0 n in
+        if i < n then
+          (if array_get x (4 * i) = r then
+             (let o1 = decompose u out (array_get x (4 * i + 1)) (depth + 1) in
+              let o2 = (if array_get x (4 * i + 2) = 0 then o1 else decompose u o1 (array_get x (4 * i + 2)) (depth + 1)) in
+              if array_get x (4 * i + 3) = 0 then o2 else decompose u o2 (array_get x (4 * i + 3)) (depth + 1))
+           else Cons r out)
+        else Cons r out
+
+  /// The scalar values of s, decomposed (in reverse), or the offset of
+  /// the first invalid UTF-8 sequence.
+  data Decomposed where
+    DecOk : List Int -> Decomposed
+    DecBad : Int -> Decomposed
+
+  partial fn decomposeAll (u : Uni) (s : String) (i : Int) (out : List Int) : Decomposed
+    = if i ≥ string_len s then DecOk out
+      else
+        let d = decodeAt s i in
+        if d = bad then DecBad i else decomposeAll u s (i + widthOf d) (decompose u out (runeOf d) 0)
+
+  partial fn fillArray (xs : List Int) (i : Int) (1 a : Array Int) : Array Int ! {alloc}
+    = match xs with
+      | Nil => a
+      | Cons x rest => fillArray rest (i - 1) (array_set a i x)
+
+  /// internal/syntax reorderMarks, including its stores: a mark moved
+  /// down takes the value at its original index when the shift is done.
+  partial fn reorder (u : Uni) (1 a : Array Int) (n : Int) (i : Int) : Array Int ! {alloc}
+    = if i ≥ n then a
+      else
+        let c = cccOf u (array_get a i) in
+        if c = 0 then reorder u a n (i + 1) else reorder u (shiftDown u a i c i) n (i + 1)
+
+  partial fn shiftDown (u : Uni) (1 a : Array Int) (i : Int) (c : Int) (j : Int) : Array Int ! {alloc}
+    = if j > 0 then
+        (let prev = cccOf u (array_get a (j - 1)) in
+         if prev = 0 then array_set a j (array_get a i)
+         else if prev ≤ c then array_set a j (array_get a i)
+         else shiftDown u (array_set a j (array_get a (j - 1))) i c (j - 1))
+      else array_set a j (array_get a i)
+
+  /// The composition of the pair (a, b), or -1.
+  fn composePair (u : Uni) (a : Int) (b : Int) : Int
+    = if b < 128 then -1
+      else if a ≥ lBase then
+        (if a < lBase + 19 then (if b ≥ vBase then (if b < vBase + 21 then sBase + (a - lBase) * nCount + (b - vBase) * tCount else composeTable u a b) else composeTable u a b)
+         else if a ≥ sBase then
+           (if a < sBase + sCount then
+              (if (a - sBase) % tCount = 0 then (if b > tBase then (if b < tBase + tCount then a + (b - tBase) else composeTable u a b) else composeTable u a b) else composeTable u a b)
+            else composeTable u a b)
+         else composeTable u a b)
+      else composeTable u a b
+
+  partial fn pairBound (c : Array Int) (a : Int) (b : Int) (lo : Int) (hi : Int) : Int
+    = if lo ≥ hi then lo
+      else
+        let mid = (lo + hi) / 2 in
+        let ea = array_get c (3 * mid) in
+        if ea > a then pairBound c a b lo mid
+        else if ea = a then (if array_get c (3 * mid + 1) ≥ b then pairBound c a b lo mid else pairBound c a b (mid + 1) hi)
+        else pairBound c a b (mid + 1) hi
+
+  fn composeTable (u : Uni) (a : Int) (b : Int) : Int
+    = match u with
+      | MkUni l d p c x y =>
+        let n = array_len y / 3 in
+        let i = pairBound y a b 0 n in
+        if i < n then (if array_get y (3 * i) = a then (if array_get y (3 * i + 1) = b then array_get y (3 * i + 2) else -1) else -1) else -1
+
+  /// internal/syntax composeRunes over a[i..n): out holds the composed
+  /// prefix (its first k entries), starter its last starter or -1.
+  partial fn compose (u : Uni) (a : Array Int) (n : Int) (i : Int) (1 out : Array Int) (k : Int) (starter : Int) (lastClass : Int) : S::Builder ! {alloc}
+    = if i ≥ n then encodeRunes out 0 k S::builder
+      else
+        let r = array_get a i in
+        let class = cccOf u r in
+        let composed = (if starter ≥ 0 then (if lastClass = 0 then composePair u (array_get out starter) r else if lastClass < class then composePair u (array_get out starter) r else -1) else -1) in
+        if composed ≥ 0 then compose u a n (i + 1) (array_set out starter composed) k starter lastClass
+        else if class = 0 then compose u a n (i + 1) (array_set out k r) (k + 1) k 0
+        else compose u a n (i + 1) (array_set out k r) (k + 1) starter class
+
+  partial fn encodeRunes (1 out : Array Int) (i : Int) (k : Int) (1 b : S::Builder) : S::Builder ! {alloc}
+    = if i ≥ k then b else encodeRunes out (i + 1) k (addRune b (array_get out i))
+
+  partial fn allAscii (s : String) (i : Int) : Bool
+    = if i ≥ string_len s then true else if string_byte s i ≥ 128 then false else allAscii s (i + 1)
+
+  /// The result of normalization: the NFC text, or the offset of the
+  /// first invalid UTF-8 sequence.
+  data Normalized where
+    NormOk : String -> Normalized
+    NormBad : Int -> Normalized
+
+  /// internal/syntax Normalize.
+  fn normalize (u : Uni) (s : String) : Normalized ! {alloc}
+    = if allAscii s 0 then NormOk s
+      else match decomposeAll u s 0 Nil with
+        | DecBad off => NormBad off
+        | DecOk rev =>
+          let n = length rev in
+          let a = reorder u (fillArray rev (n - 1) (array_new n 0)) n 1 in
+          NormOk (S::build (compose u a n 0 (array_new n 0) 0 (-1) 0))

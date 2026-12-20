@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-synth line=10 message="task: candidate (x0 * x1) uses multiplication, which the grammar of adder does not produce"
 module example::synth_grammar where
   @[open] import std::list
   @[open] import std::option

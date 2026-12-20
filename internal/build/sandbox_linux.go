@@ -125,7 +125,7 @@ func sandboxChild(encoded string) error {
 	if err := os.Remove("/.oldroot"); err != nil {
 		return err
 	}
-	if err := unix.Chdir("/work"); err != nil {
+	if err := unix.Chdir(filepath.Join("/work", spec.Dir)); err != nil {
 		return err
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {

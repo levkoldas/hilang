@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-table line=12 message="orders: key id repeats the value 2"
 /// Two orders share the key 2: table-schema-infer rejects the second.
 module example::table_key where
   @[open] import std::table

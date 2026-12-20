@@ -1,0 +1,49 @@
+module example::stdlib_text where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::option
+  import std::string as S
+  import std::char as C
+
+  // std::string and std::char: UTF-8 decoding, search, splitting,
+  // trimming, integer parsing and printing, the builder and the order of
+  // strings; the scalar values and their encodings.
+
+  total fn orMinus (o : Option Int) : Int
+    = match o with
+      | None => -1
+      | Some n => n
+
+  total fn natOrMinus (o : Option Nat) : Int
+    = match o with
+      | None => -1
+      | Some n => n
+
+  total fn codeOr (o : Option Char) : Int
+    = match o with
+      | None => -1
+      | Some c => C::code c
+
+  fn main : Int
+    = let s = "  héllo, wörld 🌍 \r\n" in
+      let t = S::trim s in
+      let a = println t in
+      let b = println (Cons (S::byteLength t) (Cons (S::charCount t) (Cons (S::byteLength s) Nil))) in
+      let c = println (S::join "|" (S::split ", " "a, b,, c, ")) in
+      let d = println (length (S::lines "one\r\ntwo\nthree")) in
+      let e = println (map orMinus (map S::parseInt (Cons "42" (Cons "-9223372036854775808" (Cons "9223372036854775808" (Cons "+7" (Cons "x1" (Cons "" (Cons "-" Nil))))))))) in
+      let f = println (S::showInt (-9223372036854775807 - 1)) in
+      let g = println (Cons (natOrMinus (S::indexOf "wörld" t)) (Cons (natOrMinus (S::indexOf "xyz" t)) Nil)) in
+      let h = println (Cons (S::contains "🌍" t) (Cons (S::startsWith "hé" t) (Cons (S::endsWith "🌍" t) (Cons (S::endsWith "x" t) Nil)))) in
+      let i = println (sort (Cons "pear" (Cons "apple" (Cons "Zebra" (Cons "äpfel" (Cons "app" Nil)))))) in
+      let j = println (S::equals (S::fromChars (S::chars t)) t) in
+      let k = println (S::build (S::addChar (S::addInt (S::addString S::builder "n=") (-120)) 'ß')) in
+      let l = println (map C::code (S::chars "aé€🌍")) in
+      let m = println (map C::utf8Width (S::chars "aé€🌍")) in
+      let n = println (Cons (codeOr (C::fromCode 55296)) (Cons (codeOr (C::fromCode 1114112)) (Cons (codeOr (C::fromCode 960)) Nil))) in
+      let o = println (Cons (C::isDigit '7') (Cons (C::isWhitespace '\t') (Cons (C::isAsciiAlpha 'é') (Cons (C::isAsciiAlphanumeric 'Q') Nil)))) in
+      let p = println (Cons (C::toAsciiUpper 'q') (Cons (C::toAsciiLower 'Q') (Cons 'π' (Cons C::replacement Nil)))) in
+      let q = println (S::concat (C::toString '€') (C::toString '🌍')) in
+      let r = println (orMinus (C::digitValue '9')) in
+      let u = println (S::isValidUtf8 t) in
+      0

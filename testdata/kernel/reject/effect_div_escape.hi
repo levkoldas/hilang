@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="core: subeffecting failed: {div} is not included in ∅"
+module kernel::effect_div_escape where
+  // A function that may diverge carries div; a caller declaring the empty
+  // row cannot call it.
+  fn loop (n : Nat) : Nat ! {div} = loop n
+  total fn f (n : Nat) : Nat ! {} = loop n

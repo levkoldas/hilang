@@ -31,7 +31,7 @@ func Properties(p Program, cases int, seed uint64) []Case {
 	var out []Case
 	for i := range f.Decls {
 		d := &f.Decls[i]
-		if !hasAttribute(d, "property") {
+		if !core.HasSyntaxAttr(d.Attributes, "property") {
 			continue
 		}
 		c := Case{Name: p.Path + ":" + d.Name, Mode: "property"}
@@ -45,7 +45,11 @@ func Properties(p Program, cases int, seed uint64) []Case {
 func paramKind(t *syntax.TypeExpr) (string, bool) {
 	base := t
 	for base != nil && (base.Kind == syntax.TypeRefine || base.Kind == syntax.TypeParen) {
-		base = base.Left
+		if base.Kind == syntax.TypeParen {
+			base = base.Result
+		} else {
+			base = base.Left
+		}
 	}
 	if base == nil {
 		return "", false
@@ -137,11 +141,9 @@ func call(d *syntax.Decl, args []string) string {
 // satisfy the parameters' refinements.
 func admits(p Program, f *syntax.File, d *syntax.Decl, args []string) bool {
 	src := withEntry(p.Src, f, "fn hi_main : Bool = "+call(d, args))
-	file, err := parse(src)
-	if err != nil {
-		return false
-	}
-	_, err = core.ElaborateParsed(file, nil)
+	o := p.Opt
+	o.SourcePath = p.Path
+	_, _, err := compiler.Frontend(src, o)
 	return err == nil
 }
 
@@ -183,6 +185,7 @@ func shrink(p Program, f *syntax.File, d *syntax.Decl, kinds []string, args []st
 			return false
 		}
 		o := p.Opt
+		o.SourcePath = p.Path
 		res, _, err := compiler.Interpret(propertyProgram(p, f, d, [][]string{cand}), o, nil, propertyFuel, nil)
 		return err == nil && !res.Trapped && res.Exit == 1
 	}

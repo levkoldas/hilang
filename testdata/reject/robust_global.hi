@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="tight: inputs within 10 can move an output by up to 43, above the bound 20"
 module example::robust_global where
   @[open] import std::list
   @[open] import std::nn

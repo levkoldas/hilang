@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-edge line=12 message="camera: no placement satisfies the capacities, pins and deadlines"
 module example::edge_deadline where
   @[open] import std::edge
   @[open] import std::option

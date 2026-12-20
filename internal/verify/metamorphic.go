@@ -9,13 +9,14 @@ import (
 )
 
 // Metamorphic checks relations between a program's behaviour and that of
-// semantics-preserving variants (IMPLEMENTATION.md §25.3): every
+// semantics-preserving variants (implementation.md §25.3): every
 // optimization level, let-introduction around the entry body, the
 // inversion of single-line conditionals (`if c then a else b` becomes
 // `if ¬ (c) then b else a`) and the insertion of dead code. Each variant
 // is compiled — passing translation validation — and run natively; its
 // exit status and stdout must equal the original's.
 func Metamorphic(p Program) []Case {
+	p = p.Shared()
 	base := Case{Name: p.Path, Mode: "metamorphic"}
 	want, err := p.Native()
 	if err != nil {

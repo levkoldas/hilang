@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=8 message="Bernoulli 1200 is not a distribution: the parameter is in thousandths (0 … 1000)"
 module example::ppl_measure where
   @[open] import std::dist
 

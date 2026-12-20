@@ -1,3 +1,4 @@
+// expect-error: E.PASS message="pass cps-convert: core: the continuation of a multishot handler's operation captures the"
 module example::fx_capture where
   effect Flip { flip : Int -> Int }
 

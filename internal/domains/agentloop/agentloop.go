@@ -15,6 +15,7 @@ import (
 	"hilang/internal/domains"
 	"hilang/internal/domains/synth"
 	"hilang/internal/domains/typed"
+	"hilang/internal/hash"
 	"hilang/internal/ir"
 )
 
@@ -45,6 +46,8 @@ type Program struct {
 	Specs    []Spec
 	Plans    []Plan
 	Learned  []*core.Decl
+	// Tasks are the Verina-format tasks: `@[verina]` functions.
+	Tasks []*core.Decl
 }
 
 // Extract reads the module's synthesis problems, specifications, plans
@@ -108,11 +111,12 @@ func Extract(v *domains.View) (*Program, bool, error) {
 		g.Plans = append(g.Plans, p)
 	}
 	for _, d := range v.Attributed("learned") {
-		if d.Kind == "theorem" || d.Kind == "lemma" || d.Kind == "law" {
+		if d.Kind == "theorem" || d.Kind == "lemma" {
 			g.Learned = append(g.Learned, d)
 		}
 	}
-	ok := len(g.Problems)+len(g.Specs)+len(g.Plans)+len(g.Learned) > 0
+	g.Tasks = v.Attributed("verina")
+	ok := len(g.Problems)+len(g.Specs)+len(g.Plans)+len(g.Learned)+len(g.Tasks) > 0
 	return g, ok, nil
 }
 
@@ -363,29 +367,58 @@ func (g *Program) Admit() (map[string]any, error) {
 	return out, nil
 }
 
-// Suite scores the module's synthesis tasks (verina-suite): per problem
-// the candidates that verify on every example, and the size of the
-// synthesized program; overall the verified-generation rate in ‰.
+// Suite reports the module's Verina-format tasks (verina-suite; Ye et
+// al., "VERINA: Benchmarking Verifiable Code Generation", 2025): a task is
+// an `@[verina]` function whose `requires`/`ensures` contracts are its
+// specification, whose body is its implementation and whose proof is the
+// kernel's certificates for every obligation inside it. A task counts as
+// verified only when it has a postcondition and every one of its
+// obligations is discharged with a certificate the module carries;
+// examples, candidates and synthesized programs never count. The record
+// lists per task its contracts and certificate digests.
 func (g *Program) Suite() (map[string]any, error) {
-	tasks, verified := 0, 0
-	per := map[string]any{}
-	for _, p := range g.Problems {
-		ok := 0
-		for _, c := range p.Candidates {
-			if synth.Counterexample(c.Expr, p.Spec()) == nil {
-				ok++
-			}
-		}
-		e, err := p.Synthesize()
-		if err != nil {
-			return nil, domains.Diagnostic(DiagCode, p.Span(), "%v", err)
-		}
-		tasks += len(p.Candidates) + 1
-		verified += ok + 1
-		per[p.Decl.Name] = map[string]any{"candidates": uint64(len(p.Candidates)), "verified": uint64(ok), "synthesized_size": uint64(e.Size())}
-	}
-	if tasks == 0 {
+	if len(g.Tasks) == 0 {
 		return map[string]any{}, nil
 	}
-	return map[string]any{"tasks": uint64(tasks), "verified": uint64(verified), "rate_permille": uint64(1000 * verified / tasks), "problems": per}, nil
+	md := g.View.Data
+	certified := map[string]bool{}
+	for i := range md.Certificates {
+		certified[md.Certificates[i].Hash().String()] = true
+	}
+	per := map[string]any{}
+	verified := 0
+	for _, d := range g.Tasks {
+		if d.Kind != "fn" || d.Body == nil {
+			return nil, domains.Diagnostic(DiagCode, d.Span, "verina task %s is not a function with an implementation", d.Name)
+		}
+		var pre, post []string
+		for _, c := range d.Contracts {
+			switch c.Kind {
+			case "requires":
+				pre = append(pre, c.Text)
+			case "ensures":
+				post = append(post, c.Text)
+			}
+		}
+		if len(post) == 0 {
+			return nil, domains.Diagnostic(DiagCode, d.Span, "verina task %s has no postcondition: its specification is an ensures contract", d.Name)
+		}
+		var certs []string
+		proved := true
+		for _, ob := range md.Obligations {
+			if ob.Span.File != d.Span.File || ob.Span.Lo < d.Span.Lo || ob.Span.Hi > d.Span.Hi {
+				continue
+			}
+			if !ob.Discharged || ob.CertHash == (hash.Hash{}) || !certified[ob.CertHash.String()] {
+				proved = false
+				continue
+			}
+			certs = append(certs, ob.CertHash.String())
+		}
+		if proved {
+			verified++
+		}
+		per[d.Name] = map[string]any{"requires": pre, "ensures": post, "obligations": certs, "verified": proved}
+	}
+	return map[string]any{"tasks": uint64(len(g.Tasks)), "verified": uint64(verified), "rate_permille": uint64(1000 * verified / len(g.Tasks)), "problems": per}, nil
 }

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-pim line=11 message="scan: every partition moves more than 100 bytes"
 module reject::pim_budget where
   @[open] import std::pim
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-causal line=9 message="smoking: the draw us reads [ug]; exogenous noise is independent (write the dependence as"
 module example::causal_noise where
   @[open] import std::option
   @[open] import std::dist

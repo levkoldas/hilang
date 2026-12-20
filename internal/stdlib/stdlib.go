@@ -1,4 +1,4 @@
-// Package stdlib describes the HILANG standard library (IMPLEMENTABLE-SPEC.md
+// Package stdlib describes the HILANG standard library (specification.md
 // Appendix B) from its sources: the modules of package hilang/std, each
 // elaborated and admitted by the kernel (core.StdModule). Every
 // declaration is content-addressed by its canonical CORE encoding, and
@@ -36,7 +36,7 @@ type Decl struct {
 }
 
 // IsLaw reports whether the declaration states a proved proposition.
-func (d Decl) IsLaw() bool { return d.Kind == "theorem" || d.Kind == "lemma" || d.Kind == "law" }
+func (d Decl) IsLaw() bool { return d.Kind == "theorem" || d.Kind == "lemma" }
 
 // Modules loads every standard library module, in path order.
 func Modules() ([]Module, error) {

@@ -1,2 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="core: induction case x = 0: core: cannot prove 1 = 0 (it reduces to false)"
 module kernel::induction_false where
-  theorem bogus (x : Int) : x + 1 = x := by { induction x }
+  // Induction cannot prove a false statement: its base case 0 + 1 = 0 fails.
+  theorem bogus (x : Nat) : x + 1 = x := by { induction x }

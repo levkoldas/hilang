@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-snn line=11 message="run: weight 200 of 0→1 exceeds the 8-bit range"
 module example::snn_weight where
   @[open] import std::snn
 

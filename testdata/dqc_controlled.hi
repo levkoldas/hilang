@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quantum line=11 message="a classically controlled cnot between units 0 and 1 has no TeleGate lowering"
 module example::dqc_controlled where
   @[open] import std::quantum
 

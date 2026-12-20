@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-hls line=6 message="mask: secret [key] flows here into the public result"
 module example::hls_leak where
   // The key flows into the public result.
   @[hls]

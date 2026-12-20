@@ -1,3 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=7 message="borrowed view a escapes its borrow through the result type View<Array<Int>>"
 module reject::borrow_escape where
   total fn keep (v : View (Array Int)) : View (Array Int) = v
 

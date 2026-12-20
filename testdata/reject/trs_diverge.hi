@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-trs line=16 message="plus: the critical pair ⟨S(plus(x', y')), plus(x', S(y'))⟩ of plus and plus_shift does"
 /// A true law the definition cannot join: plus (S x) y rewrites to
 /// S (plus x y) by the definition and to plus x (S y) by the law, two
 /// normal forms. rewrite-confluence-check rejects the law.

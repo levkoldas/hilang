@@ -6,7 +6,8 @@ import "slices"
 // two control-flow shapes of one computation produce meet. A gamma's
 // condition is decomposed into its atoms (a negation swaps the arms, a
 // conjunction or disjunction of 0/1 values nests), a gamma inside an arm
-// that tests the same condition is decided by the arm it sits in, and a
+// that tests the same condition is decided by the arm it sits in, nested
+// gammas are reordered to test their atoms in class order (order), and a
 // choice between two applications of one operation becomes the operation
 // applied to the choices of its operands (so the same call or arithmetic
 // duplicated into each path meets it performed once on merged values).
@@ -17,17 +18,18 @@ import "slices"
 func structuralOp(op string) bool {
 	switch op {
 	case "gamma", "mu", "eta", "const", "param", "world0", "none", "entry",
-		"argv", "dataaddr", "outcome", "choice":
+		"argv", "dataaddr", "funcaddr", "outcome", "choice":
 		return true
 	}
 	return false
 }
 
 // worldOperand reports whether operand k of a node with operation op and
-// arity operands is a world: the first operand of an effect (everything
-// but pure operations, projections and the structural nodes).
+// arity operands is a world: the first operand of an effect or a read
+// (everything but pure operations, a value call, projections and the
+// structural nodes).
 func worldOperand(op string, arity, k int) bool {
-	return k == 0 && !pureNode(op, arity) && op != "proj" && !structuralOp(op)
+	return k == 0 && !pureNode(op, arity) && op != "callv" && op != "proj" && !structuralOp(op)
 }
 
 // gammaWorld is the text of a gamma choosing between the operands at
@@ -39,68 +41,143 @@ func gammaWorld(op string, arity, k int) string {
 	return ""
 }
 
+// gammaRules holds one round's gamma rules and their memos. Every memo is
+// a dense array indexed by class root (grown with the graph), so a lookup
+// is an index, not a map probe.
 type gammaRules struct {
 	p       *prover
 	members *classMembers
-	konst   map[int32]uint64
+	konst   *constants
+	size    int    // length of every per-class memo below
 	bools   []int8 // by class: 1 known 0/1, 2 not, 3 in progress (0 unknown)
-	// heads indexes a class's factorable members by their header (the
-	// first member per header), built on first use.
-	heads map[int32]classHeads
-	// assumed memoizes assume per (class, condition class, holds).
-	assumed map[assumeKey]int32
-	// assumeVisiting breaks cycles during assume over cyclic e-classes.
-	assumeVisiting map[assumeKey]bool
+	// heads lists a class's factorable members, the first per header,
+	// built on first use (spans of headArena).
+	heads     []span
+	headArena []int32
+	// assumed memoizes assume per (class, condition class, holds): y+1
+	// once decided, assumeVisiting while it is being rebuilt (which
+	// breaks cycles over cyclic e-classes).
+	assumed idTable
 	// assumeExhausted stops further assume rebuilds once p.add hits its node budget.
 	assumeExhausted bool
-	// forms memoizes conditionForms per class.
-	forms map[int32][]int32
-	// gammaOf memoizes firstGamma per class (-1: none).
-	gammaOf map[int32]int32
+	// forms memoizes conditionForms per class (spans of formArena).
+	forms     []span
+	formArena []condForm
+	// gammaOf memoizes firstGamma per class: m+1, -1 for none, 0 unknown.
+	gammaOf []int32
 	// atoms memoizes atomic per class: 1 an atom, 2 not.
-	atoms map[int32]int8
+	atoms []int8
+	// tops memoizes top per class: the condition's node+1, -1 for none,
+	// 0 unknown.
+	tops []int32
+	// negatedOf memoizes negated per class: y+1, -1 for none; valid while
+	// negatedAt equals the prover's union count plus one (its answer
+	// depends on the classes only).
+	negatedOf []int32
+	negatedAt []uint32
+	// partnerSpans memoizes partners per class (spans of flipArena):
+	// valid while flipAt equals the union count plus one, flipArena
+	// while flipEpoch does.
+	partnerSpans []span
+	flipAt       []uint32
+	flipArena    []int32
+	flipEpoch    uint32
+	// conjSpans memoizes conjuncts per class (spans of conjArena): valid
+	// while conjAt equals the union count plus one. conjArena holds the
+	// round's lists; conjKeys and conjSeen are their deduplication's
+	// scratch.
+	conjSpans []span
+	conjAt    []uint32
+	conjArena [][2]int32
+	conjKeys  []uint64
+	conjSeen  []bool
 	// chains memoizes leavesOf per operation (and, or) and class;
 	// expanding marks the classes leavesOf is expanding.
-	chains    [2]map[int32]chainLeaves
-	expanding map[int32]bool
+	chains      [2][]chainLeaves
+	chainArena  []int32
+	pairScratch []int32 // simplifyChain's roots and partners
+	expanding   []bool
 }
 
-// chainLeaves is a class's and/or chain: its operands' classes, sorted;
-// ok is false beyond acLeaves operands.
+// span is a memoized range [lo, hi) of an arena; done marks it computed.
+type span struct {
+	lo, hi int32
+	done   bool
+}
+
+const assumeVisiting = -1
+
+// assumeKey packs (class, condition class, holds); classes are
+// nonnegative int32, so the condition fits in bits 1..31.
+func assumeKey(x, c int32, holds bool) uint64 {
+	k := uint64(x)<<32 | uint64(c)<<1
+	if holds {
+		k |= 1
+	}
+	return k
+}
+
+// chainLeaves is a class's and/or chain: its operands' classes, sorted,
+// at chainArena[lo:hi]; ok is false beyond acLeaves operands; set marks
+// it computed.
 type chainLeaves struct {
-	leaves []int32
-	ok     bool
+	lo, hi  int32
+	ok, set bool
 }
 
 // gammaMembers bounds the members of one class the factoring rule
 // considers.
 const gammaMembers = 16
 
-type nodeHead struct {
-	op    string
-	imm   uint64
-	text  string
-	arity int
+// sameHead reports whether a and b share the header (Op, Imm, Text,
+// arity) the factoring rule matches.
+func sameHead(a, b *Node) bool {
+	return a.Op == b.Op && a.Imm == b.Imm && a.Text == b.Text && len(a.Kids) == len(b.Kids)
 }
 
-type assumeKey struct {
-	x, c  int32
-	holds bool
-}
-
-// classHeads lists a class's factorable members in node order, the
-// first per header, and indexes them by header.
-type classHeads struct {
-	order  []int32
-	byHead map[nodeHead]int32
-}
-
-// headsOf returns the factorable members of class c.
-func (r *gammaRules) headsOf(c int32) classHeads {
-	if h, ok := r.heads[c]; ok {
-		return h
+// fit grows the per-class memos to cover class c (every class is a node).
+func (r *gammaRules) fit(c int32) {
+	if int(c) < r.size {
+		return
 	}
-	h := classHeads{byHead: map[nodeHead]int32{}}
+	r.resize(max(len(r.p.nodes), 2*r.size))
+}
+
+// resize sets every per-class memo to n entries, the new ones unknown.
+func (r *gammaRules) resize(n int) {
+	r.bools = resized(r.bools, r.size, n)
+	r.heads = resized(r.heads, r.size, n)
+	r.forms = resized(r.forms, r.size, n)
+	r.gammaOf = resized(r.gammaOf, r.size, n)
+	r.atoms = resized(r.atoms, r.size, n)
+	r.tops = resized(r.tops, r.size, n)
+	r.negatedOf = resized(r.negatedOf, r.size, n)
+	r.negatedAt = resized(r.negatedAt, r.size, n)
+	r.partnerSpans = resized(r.partnerSpans, r.size, n)
+	r.flipAt = resized(r.flipAt, r.size, n)
+	r.conjSpans = resized(r.conjSpans, r.size, n)
+	r.conjAt = resized(r.conjAt, r.size, n)
+	r.chains[0] = resized(r.chains[0], r.size, n)
+	r.chains[1] = resized(r.chains[1], r.size, n)
+	r.expanding = resized(r.expanding, r.size, n)
+	r.size = n
+}
+
+// resized returns s with length n, its entries from keep on zeroed.
+func resized[T any](s []T, keep, n int) []T {
+	s = slices.Grow(s[:keep], n-keep)[:n]
+	clear(s[keep:])
+	return s
+}
+
+// headsOf returns the factorable members of class c: the first member
+// per header, and for projections the first per effect.
+func (r *gammaRules) headsOf(c int32) []int32 {
+	r.fit(c)
+	if s := r.heads[c]; s.done {
+		return r.headArena[s.lo:s.hi:s.hi]
+	}
+	lo := len(r.headArena)
 	seen := 0
 	for link := r.members.first(c); link != 0 && seen < gammaMembers; link = r.members.next[link-1] {
 		nd := &r.p.nodes[link-1]
@@ -108,14 +185,20 @@ func (r *gammaRules) headsOf(c int32) classHeads {
 			continue
 		}
 		seen++
-		key := nodeHead{nd.Op, nd.Imm, nd.Text, len(nd.Kids)}
-		if _, ok := h.byHead[key]; !ok {
-			h.byHead[key] = link - 1
-			h.order = append(h.order, link-1)
+		dup := false
+		for _, m := range r.headArena[lo:] {
+			if h := &r.p.nodes[m]; sameHead(h, nd) && (nd.Op != "proj" || r.p.find(h.Kids[0]) == r.p.find(nd.Kids[0])) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			r.headArena = append(r.headArena, link-1)
 		}
 	}
-	r.heads[c] = h
-	return h
+	hi := len(r.headArena)
+	r.heads[c] = span{int32(lo), int32(hi), true}
+	return r.headArena[lo:hi:hi]
 }
 
 // isBool reports whether class x holds only 0 and 1: a comparison, the
@@ -123,9 +206,7 @@ func (r *gammaRules) headsOf(c int32) classHeads {
 // values, a choice between them, or such a value leaving a loop.
 func (r *gammaRules) isBool(x int32) bool {
 	c := r.p.find(x)
-	if int(c) >= len(r.bools) {
-		r.bools = append(r.bools, make([]int8, len(r.p.nodes)-len(r.bools))...)
-	}
+	r.fit(c)
 	switch r.bools[c] {
 	case 1:
 		return true
@@ -134,7 +215,7 @@ func (r *gammaRules) isBool(x int32) bool {
 	}
 	r.bools[c] = 3
 	ok := false
-	if v, isConst := r.konst[c]; isConst {
+	if v, isConst := r.konst.at(c); isConst {
 		ok = v <= 1
 	}
 	for link := r.members.first(c); link != 0 && !ok; link = r.members.next[link-1] {
@@ -158,26 +239,41 @@ func (r *gammaRules) isBool(x int32) bool {
 }
 
 func (r *gammaRules) isConst(x int32, v uint64) bool {
-	k, ok := r.konst[r.p.find(x)]
+	k, ok := r.konst.at(r.p.find(x))
 	return ok && k == v
 }
 
-// gamma adds gamma(c, t, f) with text w.
+// gamma adds gamma(c, t, f) with text w: the arm itself when the arms
+// meet or c is a constant.
 func (r *gammaRules) gamma(c, t, f int32, w string) (int32, bool) {
 	if r.p.find(t) == r.p.find(f) {
 		return t, true
 	}
-	return r.p.add(Node{Op: "gamma", Text: w, Kids: []int32{c, t, f}})
+	if v, ok := r.konst.at(r.p.find(c)); ok {
+		if v != 0 {
+			return t, true
+		}
+		return f, true
+	}
+	return r.p.addNode("gamma", 0, w, []int32{c, t, f})
+}
+
+// condForm is a binary xor, seteq, and or or member x op y of a
+// condition class.
+type condForm struct {
+	op   string
+	x, y int32
 }
 
 // conditionForms lists the members of class c (in the round's snapshot)
 // a gamma's condition is decomposed through — the binary xor, seteq, and
 // and or nodes — in member order, collected once per class.
-func (r *gammaRules) conditionForms(c int32) []int32 {
-	if l, ok := r.forms[c]; ok {
-		return l
+func (r *gammaRules) conditionForms(c int32) []condForm {
+	r.fit(c)
+	if s := r.forms[c]; s.done {
+		return r.formArena[s.lo:s.hi:s.hi]
 	}
-	var l []int32
+	lo := len(r.formArena)
 	for link := r.members.first(c); link != 0; link = r.members.next[link-1] {
 		nd := &r.p.nodes[link-1]
 		if len(nd.Kids) != 2 {
@@ -185,11 +281,12 @@ func (r *gammaRules) conditionForms(c int32) []int32 {
 		}
 		switch nd.Op {
 		case "xor", "seteq", "and", "or":
-			l = append(l, link-1)
+			r.formArena = append(r.formArena, condForm{nd.Op, nd.Kids[0], nd.Kids[1]})
 		}
 	}
-	r.forms[c] = l
-	return l
+	hi := len(r.formArena)
+	r.forms[c] = span{int32(lo), int32(hi), true}
+	return r.formArena[lo:hi:hi]
 }
 
 // assume rebuilds x's gamma tree with the condition class c decided as
@@ -200,24 +297,21 @@ func (r *gammaRules) assume(x, c int32, holds bool) (int32, bool) {
 		return x, false
 	}
 	root := r.p.find(x)
-	key := assumeKey{root, r.p.find(c), holds}
-	if y, ok := r.assumed[key]; ok {
-		return y, true
-	}
-	if r.assumeVisiting[key] {
+	key := assumeKey(root, r.p.find(c), holds)
+	switch y := r.assumed.get(key); y {
+	case 0:
+	case assumeVisiting:
 		return x, true
+	default:
+		return y - 1, true
 	}
-	if r.assumeVisiting == nil {
-		r.assumeVisiting = map[assumeKey]bool{}
-	}
-	r.assumeVisiting[key] = true
+	r.assumed.put(key, assumeVisiting)
 	y, ok := r.assumeGamma(x, root, c, holds)
-	delete(r.assumeVisiting, key)
 	if !ok {
 		r.assumeExhausted = true
 		return x, false
 	}
-	r.assumed[key] = y
+	r.assumed.put(key, y+1)
 	return y, true
 }
 
@@ -253,8 +347,9 @@ func (r *gammaRules) assumeGamma(x, root, c int32, holds bool) (int32, bool) {
 // snapshot) on an atomic condition, found once per class. A gamma on
 // another condition meets its decomposition into such gammas.
 func (r *gammaRules) firstGamma(root int32) (int32, bool) {
-	if m, ok := r.gammaOf[root]; ok {
-		return m, m >= 0
+	r.fit(root)
+	if m := r.gammaOf[root]; m != 0 {
+		return m - 1, m > 0
 	}
 	m := int32(-1)
 	for link := r.members.first(root); link != 0; link = r.members.next[link-1] {
@@ -263,25 +358,114 @@ func (r *gammaRules) firstGamma(root int32) (int32, bool) {
 			break
 		}
 	}
-	r.gammaOf[root] = m
+	if m >= 0 {
+		r.gammaOf[root] = m + 1
+	} else {
+		r.gammaOf[root] = -1
+	}
 	return m, m >= 0
+}
+
+// top returns the least condition class (by root) among the gammas of
+// class x on atoms, in the round's snapshot, found once per class.
+func (r *gammaRules) top(x int32) (int32, bool) {
+	root := r.p.find(x)
+	r.fit(root)
+	switch m := r.tops[root]; {
+	case m > 0:
+		return r.p.find(m - 1), true
+	case m < 0:
+		return 0, false
+	}
+	best := int32(-1)
+	for link := r.members.first(root); link != 0; link = r.members.next[link-1] {
+		if nd := &r.p.nodes[link-1]; nd.Op == "gamma" && len(nd.Kids) == 3 && r.atomic(nd.Kids[0]) {
+			if k := r.p.find(nd.Kids[0]); best < 0 || k < best {
+				best = k
+			}
+		}
+	}
+	r.tops[root] = best + 1
+	if best < 0 {
+		r.tops[root] = -1
+	}
+	return best, best >= 0
+}
+
+// order rewrites gamma(c, t, f) on an atom c whose arms hold gammas on a
+// lesser atom d (top) into gamma(d, gamma(c, t|d, f|d), gamma(c, t|¬d,
+// f|¬d)), x|d being the arm a gamma on d in x's class takes where d
+// holds, or x itself (cofactor): both choose t or f by c, and where d
+// holds (does not) each arm is its cofactor. Nested gammas so test their
+// atoms in class order, as decision diagrams do, and the choices two
+// programs nest in different orders meet. The trees it builds can grow
+// exponentially, so it runs only in Prove's ordered retry.
+func (r *gammaRules) order(c, t, f int32, w string) (int32, bool) {
+	c = r.p.find(c)
+	d := c
+	if x, ok := r.top(t); ok && x < d {
+		d = x
+	}
+	if x, ok := r.top(f); ok && x < d {
+		d = x
+	}
+	if d == c {
+		return 0, false
+	}
+	hi, ok := r.gamma(c, r.cofactor(t, d, true), r.cofactor(f, d, true), w)
+	if !ok {
+		return 0, false
+	}
+	lo, ok := r.gamma(c, r.cofactor(t, d, false), r.cofactor(f, d, false), w)
+	if !ok {
+		return 0, false
+	}
+	return r.gamma(d, hi, lo, w)
+}
+
+// cofactor returns the arm the first gamma member of x's class on the
+// atom d (or its negation) takes where d holds (holds) or does not, and
+// x when no member tests d.
+func (r *gammaRules) cofactor(x, d int32, holds bool) int32 {
+	for link := r.members.first(r.p.find(x)); link != 0; link = r.members.next[link-1] {
+		nd := &r.p.nodes[link-1]
+		if nd.Op != "gamma" || len(nd.Kids) != 3 {
+			continue
+		}
+		if same, negated := r.p.find(nd.Kids[0]) == d, r.negates(nd.Kids[0], d); same || negated {
+			if holds != negated {
+				return nd.Kids[1]
+			}
+			return nd.Kids[2]
+		}
+	}
+	return x
 }
 
 // atomic reports whether condition class c is an atom: no member of it
 // negates a 0/1 value or joins two by and or or. A gamma on any other
 // condition is only decomposed (gammas), into gammas on atoms that the
 // other gamma rules rewrite; rewriting both forms would build the same
-// trees again under every form of each condition.
+// trees again under every form of each condition. A condition z and its
+// negation z ⊕ 1 each hold a negation of the other once booleans has
+// met z with (z ⊕ 1) ⊕ 1; then the smaller class is the atom, so that
+// one of the two is. In the ordered retry a chain that decomposes c into
+// no other atoms (decomposes) leaves it an atom.
 func (r *gammaRules) atomic(c int32) bool {
 	c = r.p.find(c)
-	if a, ok := r.atoms[c]; ok {
+	r.fit(c)
+	if a := r.atoms[c]; a != 0 {
 		return a == 1
 	}
-	_, negation := r.negated(c)
+	y, negation := r.negated(c)
 	atom := !negation
-	for _, m := range r.conditionForms(c) {
-		nd := &r.p.nodes[m]
-		if (nd.Op == "and" || nd.Op == "or") && r.isBool(nd.Kids[0]) && r.isBool(nd.Kids[1]) {
+	if negation {
+		if _, mutual := r.negated(y); mutual {
+			atom = c < r.p.find(y)
+		}
+	}
+	for _, fm := range r.conditionForms(c) {
+		if (fm.op == "and" || fm.op == "or") && r.isBool(fm.x) && r.isBool(fm.y) && (!r.p.ordered || r.decomposes(fm.op, c)) {
 			atom = false
 		}
 	}
@@ -292,55 +476,168 @@ func (r *gammaRules) atomic(c int32) bool {
 	return atom
 }
 
+// decomposes reports whether the op chain of class c (leavesOf, which
+// nest decomposes a gamma through) has two operands other than c itself
+// and constants: 1 ∧ c (a choice's condition split by a holding one) or
+// c ∧ x (c implying x) decomposes c into no other atoms.
+func (r *gammaRules) decomposes(op string, c int32) bool {
+	leaves, ok := r.leavesOf(op, c)
+	if !ok {
+		return true
+	}
+	others := 0
+	for _, l := range leaves {
+		if _, isConst := r.konst.at(l); !isConst && l != c {
+			others++
+		}
+	}
+	return others >= 2
+}
+
 // factor rewrites gamma(c, f(a…), f(b…)) to f(gamma(c, a, b)…) for the
 // first pair of members of the arms' classes applying one operation, a
-// projection of one effect included.
+// projection of one effect included. Of the pairs of projections, one of
+// two effects over one world is taken first: the same effect duplicated
+// into both paths of a branch.
 func (r *gammaRules) factor(c, t, f int32) (int32, bool) {
 	p := r.p
-	ft := r.headsOf(p.find(f)).byHead
+	ft := r.headsOf(p.find(f))
 	if len(ft) == 0 {
 		return 0, false
 	}
-	for _, at := range r.headsOf(p.find(t)).order {
+	effects := func(a, b *Node) (ea, eb *Node, ok bool) {
+		ea, eb = &p.nodes[a.Kids[0]], &p.nodes[b.Kids[0]]
+		return ea, eb, !structuralOp(ea.Op) && !pureNode(ea.Op, len(ea.Kids)) && ea.Op != "proj" && sameHead(ea, eb)
+	}
+	var proj [2]int32
+	found := false
+search:
+	for _, at := range r.headsOf(p.find(t)) {
 		a := &p.nodes[at]
-		if bf, ok := ft[nodeHead{a.Op, a.Imm, a.Text, len(a.Kids)}]; ok {
-			b := &p.nodes[bf]
-			if a.Op == "proj" {
-				// A projection of one effect: factor the effects.
-				ea, eb := &p.nodes[a.Kids[0]], &p.nodes[b.Kids[0]]
-				if structuralOp(ea.Op) || pureNode(ea.Op, len(ea.Kids)) || ea.Op == "proj" || ea.Op != eb.Op || ea.Imm != eb.Imm || ea.Text != eb.Text || len(ea.Kids) != len(eb.Kids) {
-					continue
-				}
-				e, ok := r.merged(c, ea, eb)
-				if !ok {
-					return 0, false
-				}
-				return p.add(Node{Op: "proj", Imm: a.Imm, Kids: []int32{e}})
+		for _, m := range ft {
+			b := &p.nodes[m]
+			if !sameHead(a, b) {
+				continue
 			}
-			return r.merged(c, a, b)
+			if a.Op != "proj" {
+				if found {
+					break
+				}
+				return r.merged(c, a, b)
+			}
+			ea, eb, ok := effects(a, b)
+			if !ok {
+				continue
+			}
+			if len(ea.Kids) > 0 && p.find(ea.Kids[0]) == p.find(eb.Kids[0]) {
+				proj, found = [2]int32{at, m}, true
+				break search
+			}
+			if !found {
+				proj, found = [2]int32{at, m}, true
+			}
 		}
 	}
-	return 0, false
+	if !found {
+		return 0, false
+	}
+	a, b := &p.nodes[proj[0]], &p.nodes[proj[1]]
+	ea, eb, _ := effects(a, b)
+	e, ok := r.merged(c, ea, eb)
+	if !ok {
+		return 0, false
+	}
+	return p.addNode("proj", a.Imm, "", []int32{e})
 }
 
 // merged adds a's operation over gamma(c, aₖ, bₖ) per operand.
 func (r *gammaRules) merged(c int32, a, b *Node) (int32, bool) {
-	kids := make([]int32, len(a.Kids))
+	var buf [8]int32
+	kids := buf[:0]
 	for k := range a.Kids {
 		g, ok := r.gamma(c, a.Kids[k], b.Kids[k], gammaWorld(a.Op, len(a.Kids), k))
 		if !ok {
 			return 0, false
 		}
-		kids[k] = g
+		kids = append(kids, g)
 	}
-	return r.p.add(Node{Op: a.Op, Imm: a.Imm, Text: a.Text, Kids: kids})
+	return r.p.addNode(a.Op, a.Imm, a.Text, kids)
 }
 
-// newGammaRules starts a round's gamma rules over the class snapshot.
-func (p *prover) newGammaRules(konst map[int32]uint64, members *classMembers) *gammaRules {
-	return &gammaRules{p: p, members: members, konst: konst, bools: make([]int8, len(p.nodes)),
-		heads: map[int32]classHeads{}, assumed: map[assumeKey]int32{}, forms: map[int32][]int32{}, gammaOf: map[int32]int32{}, atoms: map[int32]int8{},
-		chains: [2]map[int32]chainLeaves{{}, {}}, expanding: map[int32]bool{}}
+// identityOp reports whether x op 0 = x for the binary operation op.
+func identityOp(op string) bool {
+	switch op {
+	case "add", "sub", "or", "xor", "shl", "shr", "sar":
+		return true
+	}
+	return false
+}
+
+// factorIdentity rewrites gamma(c, f op a, f) to f op gamma(c, a, 0) and
+// gamma(c, t, t op b) to t op gamma(c, 0, b) for an operation op with
+// right identity 0 (identityOp; either operand order of a commutative
+// one): the arm without the operation is the arm with it applied to 0.
+// factor pairs only the first member per operation of each arm, which
+// misses the arm that is the other's operand.
+func (r *gammaRules) factorIdentity(c, t, f int32) (int32, bool) {
+	p := r.p
+	zero, ok := p.addNode("const", 0, "", nil)
+	if !ok {
+		return 0, false
+	}
+	// operand returns a member op(x, a) of class arm, a its operand
+	// beside x, with x in class base.
+	operand := func(arm, base int32) (nd *Node, a int32, found bool) {
+		base = p.find(base)
+		seen := 0
+		for link := r.members.first(p.find(arm)); link != 0 && seen < gammaMembers; link = r.members.next[link-1] {
+			m := &p.nodes[link-1]
+			if structuralOp(m.Op) {
+				continue
+			}
+			seen++
+			if !identityOp(m.Op) || len(m.Kids) != 2 || m.Text != "" {
+				continue
+			}
+			switch {
+			case p.find(m.Kids[0]) == base:
+				return m, m.Kids[1], true
+			case commutativeOp(m.Op) && p.find(m.Kids[1]) == base:
+				return m, m.Kids[0], true
+			}
+		}
+		return nil, 0, false
+	}
+	if m, a, ok := operand(t, f); ok {
+		g, ok := r.gamma(c, a, zero, "")
+		if !ok {
+			return 0, false
+		}
+		return p.addNode(m.Op, m.Imm, "", []int32{f, g})
+	}
+	if m, b, ok := operand(f, t); ok {
+		g, ok := r.gamma(c, zero, b, "")
+		if !ok {
+			return 0, false
+		}
+		return p.addNode(m.Op, m.Imm, "", []int32{t, g})
+	}
+	return 0, false
+}
+
+// newGammaRules starts a round's gamma rules over the class snapshot,
+// reusing the prover's memo arrays.
+func (p *prover) newGammaRules(members *classMembers) *gammaRules {
+	r := &p.gammaWork
+	r.p, r.members, r.konst = p, members, &p.konst
+	r.size = 0
+	r.resize(len(p.nodes))
+	r.headArena, r.formArena, r.chainArena, r.flipArena = r.headArena[:0], r.formArena[:0], r.chainArena[:0], r.flipArena[:0]
+	r.conjArena = r.conjArena[:0]
+	r.flipEpoch = 0
+	r.assumed.reset(r.assumed.used)
+	r.assumeExhausted = false
+	return r
 }
 
 // gammas applies the gamma rules to the first n nodes.
@@ -363,9 +660,8 @@ func (p *prover) gammas(n int32, r *gammaRules) bool {
 		// chain associated differently (flatten makes them meet), and
 		// nesting through each would multiply the gammas each round.
 		nested := false
-		for _, m := range r.conditionForms(c) {
-			// Adding nodes may move p.nodes: read the member first.
-			op, x, y := p.nodes[m].Op, p.nodes[m].Kids[0], p.nodes[m].Kids[1]
+		for _, fm := range r.conditionForms(c) {
+			op, x, y := fm.op, fm.x, fm.y
 			switch {
 			case op == "xor" && r.isConst(y, 1) && r.isBool(x),
 				op == "seteq" && r.isConst(y, 0) && r.isBool(x):
@@ -388,7 +684,14 @@ func (p *prover) gammas(n int32, r *gammaRules) bool {
 			g, ok := r.gamma(c, t, f2, nd.Text)
 			note(i, g, ok)
 		}
+		if p.ordered {
+			g, ok := r.order(c, t, f, nd.Text)
+			note(i, g, ok)
+		}
 		if g, ok := r.factor(c, t, f); ok {
+			note(i, g, ok)
+		}
+		if g, ok := r.factorIdentity(c, t, f); ok {
 			note(i, g, ok)
 		}
 	}
@@ -398,10 +701,23 @@ func (p *prover) gammas(n int32, r *gammaRules) bool {
 // booleans normalizes the 0/1 tests among the first n nodes: over a 0/1
 // value z, z = 1 and z ≠ 0 are z, z = 0 is z ⊕ 1, and (z ⊕ 1) ⊕ 1 is z,
 // so every negation form of z meets z ⊕ 1 and every double negation z.
+// A value choice of 1 or 0 on a 0/1 condition z — a comparison a branch
+// materializes — is z, and of 0 or 1 is z ⊕ 1.
 func (p *prover) booleans(n int32, r *gammaRules) bool {
 	changed := false
 	for i := range n {
 		nd := &p.nodes[i]
+		if nd.Op == "gamma" && nd.Text == "" && len(nd.Kids) == 3 && r.isBool(nd.Kids[0]) {
+			switch z := nd.Kids[0]; {
+			case r.isConst(nd.Kids[1], 1) && r.isConst(nd.Kids[2], 0):
+				changed = p.union(i, z) || changed
+			case r.isConst(nd.Kids[1], 0) && r.isConst(nd.Kids[2], 1):
+				if not, ok := r.negation(z); ok {
+					changed = p.union(i, not) || changed
+				}
+			}
+			continue
+		}
 		if len(nd.Kids) != 2 {
 			continue
 		}
@@ -416,41 +732,85 @@ func (p *prover) booleans(n int32, r *gammaRules) bool {
 			if not, ok := r.negation(z); ok {
 				changed = p.union(i, not) || changed
 			}
+			changed = r.deMorgan(i, z) || changed
 		case nd.Op == "xor" && v == 1:
 			if y, ok := r.negated(z); ok {
 				changed = p.union(i, y) || changed
 			}
+			changed = r.deMorgan(i, z) || changed
 		}
 	}
 	return changed
 }
 
+// deMorgan unions the negation i of 0/1 class z with b₁ ∨ b₂ (b₁ ∧ b₂)
+// when z holds the conjunction (disjunction) of the negations ¬b₁ and
+// ¬b₂: ¬(¬b₁ ∧ ¬b₂) = b₁ ∨ b₂. The result holds no negation, so the
+// rule does not apply to it again.
+func (r *gammaRules) deMorgan(i, z int32) bool {
+	p := r.p
+	for link := r.members.first(p.find(z)); link != 0; link = r.members.next[link-1] {
+		nd := &p.nodes[link-1]
+		if (nd.Op != "and" && nd.Op != "or") || len(nd.Kids) != 2 {
+			continue
+		}
+		b1, ok1 := r.negated(nd.Kids[0])
+		b2, ok2 := r.negated(nd.Kids[1])
+		if !ok1 || !ok2 {
+			continue
+		}
+		dual := "or"
+		if nd.Op == "or" {
+			dual = "and"
+		}
+		d, ok := p.addNode(dual, 0, "", []int32{b1, b2})
+		return ok && p.union(i, d)
+	}
+	return false
+}
+
 // constOperand splits a binary node into its other operand and its
 // constant operand (either side).
 func (r *gammaRules) constOperand(nd *Node) (x int32, v uint64, ok bool) {
-	if v, ok := r.konst[r.p.find(nd.Kids[1])]; ok {
+	if v, ok := r.konst.at(r.p.find(nd.Kids[1])); ok {
 		return nd.Kids[0], v, true
 	}
-	if v, ok := r.konst[r.p.find(nd.Kids[0])]; ok {
+	if v, ok := r.konst.at(r.p.find(nd.Kids[0])); ok {
 		return nd.Kids[1], v, true
 	}
 	return 0, 0, false
 }
 
 // negated returns y when 0/1 class z holds y ⊕ 1 or y = 0 of a 0/1
-// value y.
+// value y. The answer depends only on the classes (isBool is memoized
+// for the round), so it is reused until the next union.
 func (r *gammaRules) negated(z int32) (int32, bool) {
-	for link := r.members.first(r.p.find(z)); link != 0; link = r.members.next[link-1] {
+	c := r.p.find(z)
+	r.fit(c)
+	epoch := r.p.unions + 1
+	if r.negatedAt[c] == epoch {
+		y := r.negatedOf[c]
+		return y - 1, y > 0
+	}
+	y, found := int32(0), false
+	for link := r.members.first(c); link != 0; link = r.members.next[link-1] {
 		nd := &r.p.nodes[link-1]
 		if len(nd.Kids) != 2 || nd.Op != "xor" && nd.Op != "seteq" {
 			continue
 		}
-		y, v, ok := r.constOperand(nd)
-		if ok && (nd.Op == "xor" && v == 1 || nd.Op == "seteq" && v == 0) && r.isBool(y) {
-			return y, true
+		x, v, ok := r.constOperand(nd)
+		if ok && (nd.Op == "xor" && v == 1 || nd.Op == "seteq" && v == 0) && r.isBool(x) {
+			y, found = x, true
+			break
 		}
 	}
-	return 0, false
+	// isBool may have grown the memos; index them afresh.
+	r.negatedAt[c] = epoch
+	r.negatedOf[c] = -1
+	if found {
+		r.negatedOf[c] = y + 1
+	}
+	return y, found
 }
 
 // nest decomposes gamma(c, t, f) on the and (or) chain c into gammas on
@@ -509,7 +869,7 @@ func (p *prover) sameOperands(i int32, nd *Node) bool {
 	default:
 		return false
 	}
-	c, ok := p.add(Node{Op: "const", Imm: v})
+	c, ok := p.addNode("const", v, "", nil)
 	return ok && p.union(i, c)
 }
 
@@ -558,7 +918,7 @@ func (p *prover) flatten(n int32, r *gammaRules) bool {
 			return changed
 		}
 		if folded {
-			if c, ok := p.add(Node{Op: "const", Imm: v}); ok {
+			if c, ok := p.addNode("const", v, "", nil); ok {
 				changed = p.union(i, c) || changed
 			}
 			continue
@@ -608,32 +968,45 @@ func (r *gammaRules) leavesOf(op string, c int32) ([]int32, bool) {
 	if op == "or" {
 		k = 1
 	}
-	if m, ok := r.chains[k][c]; ok {
-		return m.leaves, m.ok
+	r.fit(c)
+	if m := r.chains[k][c]; m.set {
+		return r.chainArena[m.lo:m.hi:m.hi], m.ok
 	}
+	lo := int32(len(r.chainArena))
 	if r.expanding[c] {
-		return []int32{c}, true
+		r.chainArena = append(r.chainArena, c)
+		return r.chainArena[lo : lo+1 : lo+1], true
 	}
-	m := chainLeaves{leaves: []int32{c}, ok: true}
+	m := chainLeaves{ok: true, set: true}
 	if inner, found := r.opMember(c, op); found {
 		r.expanding[c] = true
 		a, okA := r.leavesOf(op, inner.Kids[0])
 		b, okB := r.leavesOf(op, inner.Kids[1])
-		delete(r.expanding, c)
-		m.leaves, m.ok = nil, okA && okB
+		r.expanding[c] = false
+		m.ok = okA && okB
 		if m.ok {
-			m.leaves = unionSorted(unionSorted(nil, a), b)
-			m.ok = len(m.leaves) <= acLeaves
+			lo = int32(len(r.chainArena))
+			r.chainArena = appendUnion(r.chainArena, a, b)
+			m.lo, m.hi = lo, int32(len(r.chainArena))
+			m.ok = m.hi-m.lo <= acLeaves
 		}
+	} else {
+		r.chainArena = append(r.chainArena, c)
+		m.lo, m.hi = lo, lo+1
 	}
 	r.chains[k][c] = m
-	return m.leaves, m.ok
+	return r.chainArena[m.lo:m.hi:m.hi], m.ok
 }
 
 // unionSorted returns the sorted union of the sorted sets a and b in a
 // new slice.
 func unionSorted(a, b []int32) []int32 {
-	out := make([]int32, 0, len(a)+len(b))
+	return appendUnion(make([]int32, 0, len(a)+len(b)), a, b)
+}
+
+// appendUnion appends the sorted union of the sorted sets a and b to out,
+// which must not overlap them beyond its length.
+func appendUnion(out, a, b []int32) []int32 {
 	i, j := 0, 0
 	for i < len(a) || j < len(b) {
 		switch {
@@ -667,7 +1040,7 @@ func (r *gammaRules) rebuild(op string, leaves []int32) (int32, bool) {
 	acc := leaves[0]
 	for _, l := range leaves[1:] {
 		var ok bool
-		if acc, ok = r.p.add(Node{Op: op, Kids: []int32{acc, l}}); !ok {
+		if acc, ok = r.p.addNode(op, 0, "", []int32{acc, l}); !ok {
 			return 0, false
 		}
 	}
@@ -754,7 +1127,7 @@ func (r *gammaRules) mergeAdjacent(leaves []int32) ([]int32, bool) {
 // 1 for and over 0/1 values). folded reports that the chain is the
 // constant v: an absorbing constant (0 for and, all ones for or, 1 for
 // or over 0/1 values), a 0/1 operand and its negation (x ∧ ¬x is 0;
-// x ∨ ¬x is 1 when every operand is 0/1), or constants only. ok is false
+// x ∨ ¬x ∨ c is 1 | c when every operand is 0/1), or constants only. ok is false
 // when the budget is exhausted.
 func (r *gammaRules) simplifyChain(op string, leaves []int32) (out []int32, v uint64, folded, ok bool) {
 	and := op == "and"
@@ -764,7 +1137,7 @@ func (r *gammaRules) simplifyChain(op string, leaves []int32) (out []int32, v ui
 	}
 	out = leaves[:0]
 	for _, l := range leaves {
-		if k, isConst := r.konst[l]; isConst {
+		if k, isConst := r.konst.at(l); isConst {
 			if and {
 				cv &= k
 			} else {
@@ -781,16 +1154,30 @@ func (r *gammaRules) simplifyChain(op string, leaves []int32) (out []int32, v ui
 	for _, l := range out {
 		bools = bools && r.isBool(l)
 	}
+	// Only a pair one of whose roots lists the other as its x ⊕ 1
+	// partner (or has several partners) can negate: the partners are
+	// fixed while no union happens, and none happens in this loop.
+	roots := r.pairScratch[:0]
+	for _, l := range out {
+		x := r.p.find(l)
+		roots = append(roots, x, r.partner(x))
+	}
+	r.pairScratch = roots
 	for a, x := range out {
 		if !and && !bools || !r.isBool(x) {
 			continue
 		}
-		for _, y := range out[a+1:] {
-			if r.negates(x, y) {
+		rx, px := roots[2*a], roots[2*a+1]
+		for b := a + 1; b < len(out); b++ {
+			ry, py := roots[2*b], roots[2*b+1]
+			if px != ry+1 && px != -1 && py != rx+1 && py != -1 {
+				continue
+			}
+			if r.negates(x, out[b]) {
 				if and {
 					return nil, 0, true, true
 				}
-				return nil, 1, true, true
+				return nil, 1 | cv, true, true
 			}
 		}
 	}
@@ -805,7 +1192,7 @@ func (r *gammaRules) simplifyChain(op string, leaves []int32) (out []int32, v ui
 	case !and && bools && cv&1 == 1:
 		return nil, cv, true, true
 	}
-	c, ok := r.p.add(Node{Op: "const", Imm: cv})
+	c, ok := r.p.addNode("const", cv, "", nil)
 	if !ok {
 		return nil, 0, false, false
 	}

@@ -45,29 +45,24 @@ func Populations(v *domains.View) ([]Population, error) {
 	var out []Population
 	for _, m := range ppl.Models(v) {
 		p := Population{Model: m, Parity: -1, Opportunity: -1}
-		contract := false
-		for _, a := range m.Decl.Attributes {
-			name, args := domains.AttributeName(a), domains.AttributeArgs(a)
-			switch name {
-			case "parity", "opportunity":
-				if len(args) != 1 {
-					return nil, domains.Diagnostic(DiagCode, m.Span(), "@[%s(ε)] takes the bound in thousandths", name)
-				}
-				eps, err := strconv.ParseInt(args[0], 10, 64)
-				if err != nil || eps < 0 || eps > 1000 {
-					return nil, domains.Diagnostic(DiagCode, m.Span(), "@[%s(%s)]: the bound is a gap in thousandths (0 … 1000)", name, args[0])
-				}
-				if name == "parity" {
-					p.Parity = eps
-				} else {
-					p.Opportunity = eps
-				}
-				contract = true
-			case "admissible":
-				p.Admissible = append(p.Admissible, args...)
+		for _, bound := range []struct {
+			name string
+			eps  *int64
+		}{{"parity", &p.Parity}, {"opportunity", &p.Opportunity}} {
+			args, ok := m.Decl.Attr(bound.name)
+			if !ok {
+				continue
 			}
+			eps, err := strconv.ParseInt(args[0], 10, 64)
+			if err != nil || eps > 1000 {
+				return nil, domains.Diagnostic(DiagCode, m.Span(), "@[%s(%s)]: the bound is a gap in thousandths (0 … 1000)", bound.name, args[0])
+			}
+			*bound.eps = eps
 		}
-		if contract {
+		for _, args := range m.Decl.AttrEach("admissible") {
+			p.Admissible = append(p.Admissible, args...)
+		}
+		if p.Parity >= 0 || p.Opportunity >= 0 {
 			out = append(out, p)
 		}
 	}

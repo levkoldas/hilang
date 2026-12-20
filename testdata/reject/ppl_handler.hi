@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=6 message="handler uniformly handles Prob: inference handlers are std::dist's enumerate, importance"
 module example::ppl_handler where
   @[open] import std::dist
 

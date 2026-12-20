@@ -23,6 +23,8 @@ type Object struct {
 	Exports []string
 	// Interrupts are the interrupt handlers, by vector (freestanding.go).
 	Interrupts []Interrupt
+	// BPF is an eBPF program's section, license and maps (Module.BPF).
+	BPF *BPFProgram
 	// Text is the machine code (Wasm and eBPF: the whole module image). The
 	// bytes a relocation covers hold zero until it is applied.
 	Text []byte
@@ -88,6 +90,9 @@ const (
 	RelocRVPCRelLo12I
 	// RelocRVCallPLT is R_RISCV_CALL_PLT (an auipc+jalr pair).
 	RelocRVCallPLT
+	// RelocBPF64 is R_BPF_64_64: the 64-bit immediate of an lddw that
+	// loads a map, which the loader replaces with the map.
+	RelocBPF64
 )
 
 // Reloc is one unresolved reference at byte Offset of Text: the target is

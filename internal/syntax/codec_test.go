@@ -17,7 +17,6 @@ func TestCSTEncodingMatchesJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Comments = []Comment{{Text: "<tag>&\u2028\u2029\xff"}}
-	file.Directives = []Directive{{Name: "opt", Args: []string{"4"}}}
 	file.Attributes = []Attribute{{Name: "attr"}}
 	file.ProofNotes = []string{"note"}
 	file.Spans = append(file.Spans,

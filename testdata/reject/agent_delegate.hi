@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=17 message="session reader delegates to helper, which holds capability money that reader does not"
 module example::agent_delegate where
   @[open] import std::agent
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=8 message="flight: ctl arrives every 8µs, its analysis relies on ≥ 10µs"
 module example::rt_rely where
   @[open] import std::rt
 

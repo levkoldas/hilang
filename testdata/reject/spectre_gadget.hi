@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-checks line=6 message="the compiled code of main: a load in block main$body.inl2.gadget$body.inl1.bounds_hi_ok"
 /// Rejected by spec-ct-check: the classic bounds-check-bypass gadget.
 /// Under a mispredicted bounds check, a[i] may read out of bounds, and the
 /// load of b at that value leaves its address in the cache.

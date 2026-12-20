@@ -2,14 +2,13 @@ package p4
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+
+	"hilang/internal/domains"
 )
 
 // P4 compiles the pipeline to P4₁₆ for the v1model architecture
@@ -230,28 +229,21 @@ var (
 	reTable      = regexp.MustCompile(`(?m)^\s*table (\w+) \{`)
 )
 
-// ValidateP4 validates P4₁₆ source: with p4test (the P4 reference
-// front end) on the PATH it must accept the program; otherwise the
-// source is checked structurally — balanced delimiters, every parser
-// transition to a state of its parser or accept/reject, every table entry
-// and default action a declared action, every applied table declared, and
-// one main package.
-func ValidateP4(src string) error {
-	if path, err := exec.LookPath("p4test"); err == nil {
-		dir, err := os.MkdirTemp("", "hilang-p4")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(dir)
-		file := filepath.Join(dir, "switch.p4")
-		if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
-			return err
-		}
-		if out, err := exec.Command(path, file).CombinedOutput(); err != nil {
-			return fmt.Errorf("p4test rejects the program: %v\n%s", err, out)
-		}
-		return nil
+// ValidateP4 validates P4₁₆ source structurally — balanced delimiters,
+// every parser transition to a state of its parser or accept/reject, every
+// table entry and default action a declared action, every applied table
+// declared, and one main package — and with p4test (the P4 reference front
+// end) when it is installed; without it the outcome says p4test was
+// skipped.
+func ValidateP4(src string) (domains.External, error) {
+	if err := structural(src); err != nil {
+		return domains.External{}, err
 	}
+	ext, _, err := domains.RunExternal("p4test", "switch.p4", []byte(src))
+	return ext, err
+}
+
+func structural(src string) error {
 	depth := map[rune]int{}
 	pairs := map[rune]rune{'}': '{', ')': '('}
 	for i, r := range src {

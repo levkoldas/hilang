@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-attest line=7 message="pad has no kernel-proved theorem `pad … = padRef …` stating it computes its reference"
 /// Rejected by crypto-verify: the function names a reference
 /// implementation but no theorem proves it computes it.
 module example::crypto_spec where

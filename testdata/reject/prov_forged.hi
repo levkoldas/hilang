@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-prov line=9 message="audit: provenance is forged here: tokens are issued only by Lineage.insert on a base"
 /// A token the module builds itself: provenance that no base tuple was
 /// issued, so forgery-prevent rejects it.
 module example::prov_forged where

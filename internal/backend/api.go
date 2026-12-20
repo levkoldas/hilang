@@ -15,8 +15,9 @@ import (
 // Pipeline: Build (SSA with phis) → [profile: instrument, or apply
 // counts] → expandBitCounts → verifySSA → [opt ≥ 1: Optimize, which
 // runs verifySSA after every round, inlining and superoptimization] →
-// formAndNot → expandOverflowChecks → verifySSA → destroySSA → layoutBlocks →
-// [opt ≥ 1: list scheduling (schedule.go)] → Allocate →
+// formAndNot → expandOverflowChecks → verifySSA → formTestBranches →
+// destroySSA → layoutBlocks → [opt ≥ 1: list scheduling (schedule.go)] →
+// Allocate →
 // ValidateModule → Encode. Opt 0 keeps the builder's code as is apart from
 // removing unreachable blocks.
 //
@@ -69,6 +70,10 @@ func Emit(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engin
 	}
 	report.InstructionsOut = countInstructions(m)
 	sigs := m.signatures()
+	traps := bpfTraps{}
+	if m.Target == BPF {
+		traps = bpfTrapsOf(m.Functions, m.Entry)
+	}
 	for i := range m.Functions {
 		fn := &m.Functions[i]
 		for j := range fn.Blocks {
@@ -78,7 +83,13 @@ func Emit(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engin
 				}
 			}
 		}
-		report.StackBytes = max(report.StackBytes, frameFor(fn, sigs))
+		if m.Target == BPF {
+			// The frame below r10: frame blocks, spill slots, helper
+			// scratch and the trap word.
+			report.StackBytes = max(report.StackBytes, traps.frameBytes(fn))
+		} else {
+			report.StackBytes = max(report.StackBytes, frameFor(fn, sigs))
+		}
 		for j := range fn.Blocks {
 			if fn.Blocks[j].Cold {
 				report.ColdBlocks++
@@ -101,6 +112,10 @@ type Options struct {
 	// exits and traps call hi_halt, console output calls hi_write, and
 	// the arena is the startup code's region (codegen runtime.go).
 	Freestanding bool
+	// CRuntime: C code is linked into the program (codegen crt.go), so
+	// every spawned thread gets a TLS area of its own, with its thread
+	// pointer and arena record (concurrency.go).
+	CRuntime bool
 	// DisableStages disables named optimization stages (e.g. "aegraph",
 	// "vectorize", "inline", "superopt", "schedule") for per-pass A/B
 	// ablation measurements.
@@ -121,13 +136,16 @@ func Lower(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engi
 	if err != nil {
 		return nil, Report{}, err
 	}
+	m.build = &in
 	var report Report
-	recordBuild(m, in, coreHash, &report)
+	if err := recordBuild(m, in, coreHash, &report); err != nil {
+		return nil, report, err
+	}
 	switch {
 	case profile.Instrument && profile.Counts != nil:
 		return nil, report, fmt.Errorf("backend: a build either collects a profile or uses one")
 	case profile.Instrument && target == BPF:
-		return nil, report, fmt.Errorf("backend: eBPF programs cannot be instrumented: they have no arena")
+		return nil, report, limitf(CapHeap, "backend: eBPF programs cannot be instrumented: they have no arena")
 	case profile.Instrument:
 		instrument(m)
 		report.ProfileCounters = profileBlocks(m)
@@ -139,6 +157,7 @@ func Lower(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engi
 	if err := checkPlatformCalls(m, o.Freestanding); err != nil {
 		return nil, report, err
 	}
+	m.CRuntime = o.CRuntime && !o.Freestanding
 	if o.Freestanding {
 		if err := makeFreestanding(m); err != nil {
 			return nil, report, err
@@ -181,6 +200,9 @@ func Lower(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engi
 	} else {
 		report.Strategies = append(report.Strategies, "no-opt")
 	}
+	if err := exposeModuleTailCalls(m, &report); err != nil {
+		return nil, report, err
+	}
 	recordChecks(stageFlow, m, &report)
 	if report.ConstantTimeVerified, err = verifyConstantTime(m); err != nil {
 		return nil, report, err
@@ -191,6 +213,11 @@ func Lower(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engi
 	}
 	recordChecks(stageNoAlloc, m, &report)
 	report.Grades, report.WCET = gradeReport(m, &report)
+	if m.Target == BPF {
+		if err := placeModuleFrames(m, &report); err != nil {
+			return nil, report, err
+		}
+	}
 	if err := runModuleStage(stageAndNot, m, &report, nil, func() error { formAndNot(m); return nil }); err != nil {
 		return nil, report, err
 	}
@@ -205,6 +232,11 @@ func Lower(md core.ModuleData, coreHash hash.Hash, o Options, engine *query.Engi
 	sums := computeModRef(m)
 	if report.RegionsVerified, err = verifyModuleRegions(m, sums); err != nil {
 		return nil, report, err
+	}
+	if report.calls != nil {
+		if err := recordCallSummaries(m, report.calls, &report); err != nil {
+			return nil, report, err
+		}
 	}
 	if _, err := verifyReclaim(m, sums); err != nil {
 		return nil, report, err
@@ -270,11 +302,18 @@ func OptimizeWithDisabled(m *Module, opt int, disabled []string, rep *Report, en
 	// unoptimized module stay sound for the whole pipeline.
 	sums := computeModRef(m)
 	classes := classifyCalls(m, sums)
+	// The provers model calls by these summaries for the rest of the
+	// compilation; Lower checks them again on the final MIR.
+	calls := computeCallSummaries(m)
+	if err := checkCallSummaries(m, calls); err != nil {
+		return err
+	}
+	rep.calls = calls
 	sccs := callGraphSCCs(m)
 	// The queries exchange functions as MIR text, without positions: they
 	// are restored at the end, by value (debug.go).
 	positions := valuePositions(m)
-	env := &optimizeEnv{m: m, pure: pure, sums: sums, classes: classes, engine: engine, positions: positions}
+	env := &optimizeEnv{m: m, pure: pure, sums: sums, classes: classes, calls: calls, engine: engine, positions: positions}
 	in := newInliner(m, sccs, positions)
 	keys := newOptimizeKeys(m, in.byName, opt)
 	runOpt := func(fi int) error {
@@ -354,10 +393,29 @@ func optimizeFunctionWithDisabled(fn *Function, m *Module, pure map[string]bool,
 	// Capture before/beforeHash prior to all rewrites (including constant-result
 	// specialization) so the pipeline as a whole is translation-validated.
 	before, beforeHash := cloneFunction(fn), fn.Hash()
-	specializeConstantResult(fn, rep)
 	var queryErr error
 	stages := borrowStageRecorder()
 	defer stages.release()
+	// Validated on its own like every pass of the rounds: the pipeline's
+	// record is left out when unproved as a whole, on the premise that
+	// each of its rewrites was.
+	if !stageDisabled(disabled, stageSCCP) {
+		stages.record(stageSCCP, fn, rep, func() bool {
+			if fn.Facts.Constant == nil {
+				return false
+			}
+			pre := cloneFunction(fn)
+			if !specializeConstantResult(fn, rep) {
+				return false
+			}
+			// The constant is the CORE's: its claim stands when the
+			// provers cannot see it.
+			if c, ok := constResultClaim(m, pre); ok {
+				rep.ruleClaims = append(rep.ruleClaims, c)
+			}
+			return true
+		})
+	}
 	seen := map[hash.Hash]bool{beforeHash: true}
 	converged := false
 	for range maxPipelineRounds {
@@ -381,7 +439,10 @@ func optimizeFunctionWithDisabled(fn *Function, m *Module, pure map[string]bool,
 			{stageVector, func() bool { return vectorizeLoops(fn, m.Target, vectorLanes(m.Target, m.CPU), rep) }},
 			{stageSCCP, func() bool { return sparseConditionalConstantPropagation(fn, rep) }},
 			{stageRanges, func() bool { return rangesWithClaim(fn, rep) }},
-			{stageMemory, func() bool { return optimizeMemory(fn, sums, rep) }},
+			{stageMemory, func() bool {
+				forwarded := optimizeMemory(fn, sums, rep)
+				return scalarReplaceAggregates(fn, rep) || forwarded
+			}},
 			{stageAegraph, func() bool {
 				ch, err := optimizeAegraph(fn, m, pure, rep, engine)
 				queryErr = err
@@ -436,24 +497,33 @@ func optimizeFunctionWithDisabled(fn *Function, m *Module, pure map[string]bool,
 }
 
 // specializeConstantResult applies a frontend-proved constant result to every
-// value the function hands back. Effects inside the function still happen.
-func specializeConstantResult(fn *Function, rep *Report) {
+// value the function returns, and reports whether it changed one. Effects
+// inside the function still happen, and a process exit keeps its status:
+// a trap's code is not the function's result, and an entry wrapper's
+// normal exit already carries the constant (constantExit).
+func specializeConstantResult(fn *Function, rep *Report) bool {
 	if fn.Facts.Constant == nil {
-		return
+		return false
 	}
 	c := immediate(*fn.Facts.Constant)
+	changed := false
 	for bi := range fn.Blocks {
 		t := &fn.Blocks[bi].Term
-		if (t.Kind == TermReturn || t.Kind == TermExit) && t.Value != c {
+		if t.Kind == TermReturn && t.Value != c {
 			t.Value = c
 			rep.ConstantsFolded++
+			changed = true
 		}
 	}
+	return changed
 }
 
 // lowerFromSSA prepares an SSA module for register allocation.
 // Each step runs under translation validation (validation.go).
 func lowerFromSSA(m *Module, rep *Report) error {
+	if err := runModuleStage(stageTestBranch, m, rep, nil, func() error { formTestBranches(m); return nil }); err != nil {
+		return err
+	}
 	for i := range m.Functions {
 		fn := &m.Functions[i]
 		if _, err := runStage(stageRegions, fn, m, rep, func() bool { expandRegions(fn); return true }); err != nil {
@@ -507,7 +577,7 @@ func ParseTarget(s string) (Target, error) {
 		return RISCV64, nil
 	case "bpf", "bpfel-unknown-none":
 		return BPF, nil
-	case "wasm32", "wasm32-wasi":
+	case "wasm32", "wasm32-wasi", "wasm32-wasi-threads":
 		return WASM32, nil
 	case "wasm64", "wasm64-wasi":
 		return WASM64, nil

@@ -20,6 +20,7 @@ import (
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 	"hilang/internal/passes"
+	"hilang/internal/pkgs"
 	"hilang/internal/stdlib"
 	"hilang/internal/syntax"
 	"hilang/pkg/manifest"
@@ -75,10 +76,10 @@ type domainTool struct {
 }
 
 var domainTools = []domainTool{
-	{Name: "hicomponent", Summary: "Verify component/WIT boundaries and export declarations.", Check: checkComponent},
+	{Name: "hicomponent", Summary: "Generate and verify the WIT component interface and canonical ABI of @[export] functions.", Check: checkComponent},
 	{Name: "higrad", Summary: "Report CORE grades and the cost bounds AARA infers for list-recursive functions.", Check: checkGrad},
 	{Name: "hisem", Summary: "Normalize, bound and symbolically execute functions; test the executable semantics.", Check: checkSem},
-	{Name: "hizk", Summary: "Build and verify zero-knowledge statement digests from kernel certificates.", Check: checkZK},
+	{Name: "hizk", Summary: "Compile @[zk] functions to R1CS proved determined and equal to the function; fold @[ivc] chains with committed witnesses.", Check: checkZK},
 	{Name: "hisync", Summary: "Check task trees, cancellation and deterministic parallelism.", Check: checkSync},
 	{Name: "himon", Summary: "Synthesize and check monitors and shields of std::temporal properties.", Check: checkMon},
 	{Name: "hiprov", Summary: "Inspect SLSA provenance notes and verify material digests.", Check: checkProv},
@@ -95,7 +96,7 @@ var domainTools = []domainTool{
 	{Name: "hifed", Summary: "Check std::federated round protocols, aggregation laws and DP budgets.", Check: checkFed},
 	{Name: "hiftqc", Summary: "Audit fault-tolerant distributed quantum declarations.", Check: checkFTQC},
 	{Name: "hionline", Summary: "Report online-algorithm competitive-ratio grades.", Check: checkOnline},
-	{Name: "hilineage", Summary: "Trace artifact lineage from provenance and manifests.", Check: checkLineage},
+	{Name: "hilineage", Summary: "Explore std::provenance lineage: provenance types, semiring laws, traced rows and the lineage index.", Check: checkLineage},
 	{Name: "hicodec", Summary: "Verify codec round-trip laws and declarations.", Check: checkCodec},
 	{Name: "hipersistent", Summary: "Audit persistent and bitemporal version contracts.", Check: checkPersistent},
 	{Name: "hitee", Summary: "Audit TEE capability and attestation contracts.", Check: checkTEE},
@@ -106,11 +107,11 @@ var domainTools = []domainTool{
 	{Name: "hirt", Summary: "Prove std::rt mixed-criticality task sets schedulable with their schedule tables.", Check: checkRT},
 	{Name: "hirate", Summary: "Check std::rt stream rates, buffers, overflow strategies and clocks.", Check: checkRate},
 	{Name: "hiprob", Summary: "Check std::dist models: measures, commutativity, independence, posteriors.", Check: checkProb},
-	{Name: "hicgra", Summary: "Map array and matrix shapes onto a deterministic CGRA fabric.", Check: checkCGRA},
+	{Name: "hicgra", Summary: "Map @[cgra] kernels onto their arrays: modulo schedule, placement and routing, verified.", Check: checkCGRA},
 	{Name: "hineuro", Summary: "Report neuromorphic neuron/synapse mapping.", Check: checkNeuro},
 	{Name: "hiams", Summary: "Audit analog/mixed-signal ODE, event, and clock contracts.", Check: checkAMS},
 	{Name: "hidqc", Summary: "Audit distributed quantum protocols and fault models.", Check: checkDQC},
-	{Name: "hiproto", Summary: "Check session duality and progress contracts.", Check: checkProto},
+	{Name: "hiproto", Summary: "Check std::protocol models against an active Dolev–Yao attacker: secrecy, agreement, leaks, forward secrecy and implementations.", Check: checkProto},
 	{Name: "hifair", Summary: "Certify std::fair parity and opportunity contracts, audits and pipelines.", Check: checkFair},
 	{Name: "hiagentsec", Summary: "Check std::agent control and data flow for prompt injection and target admission.", Check: checkAgentSec},
 	{Name: "hitx", Summary: "Check transaction histories against their isolation level.", Check: checkTx},
@@ -118,7 +119,7 @@ var domainTools = []domainTool{
 	{Name: "hishift", Summary: "Certify std::nn distribution-shift risk bounds.", Check: checkShift},
 	{Name: "hidistributed", Summary: "Verify sources across multiple target triples.", Check: checkDistributed},
 	{Name: "hiparse", Summary: "Dump deterministic tokens and concrete syntax trees as JSON.", Check: checkParse},
-	{Name: "hihls", Summary: "Estimate HLS latency and area from loop contracts and grades.", Check: checkHLS},
+	{Name: "hihls", Summary: "Synthesize @[hls] and @[hw] designs: timing types, verified schedule and binding, RTL simulated against the function.", Check: checkHLS},
 }
 
 func init() {
@@ -126,6 +127,7 @@ func init() {
 		tool := t
 		opts := []Option{
 			{Name: "verify", Kind: FlagBool, Default: "true", Help: "compile and verify each source"},
+			{Name: "module-path", Kind: FlagList, Help: "directory searched for imports; repeatable"},
 			{Name: "target", Kind: FlagValue, Help: "target triple (default: this machine)"},
 			{Name: "target-cpu", Kind: FlagValue, Help: "the exact CPU (default: native)"},
 			{Name: "opt", Kind: FlagValue, Default: "0", Help: "optimization level"},
@@ -135,7 +137,6 @@ func init() {
 			{Name: "out", Kind: FlagValue, Help: "write the JSON report to a file"},
 			{Name: "name", Kind: FlagValue, Help: "filter by declaration name"},
 			{Name: "bundle", Kind: FlagValue, Help: "write certification bundle"},
-			{Name: "cache", Kind: FlagValue, Default: ".hicache", Help: "CAS/provenance directory"},
 			{Name: "dump", Kind: FlagValue, Help: "write parse dump"},
 			{Name: "root", Kind: FlagValue, Default: ".", Help: "artifact root"},
 		}
@@ -167,22 +168,31 @@ func runDomain(ctx *Context, tool domainTool) Result {
 	compileOpt := CompilerOptions(ctx.Flags)
 	compileOpt.Emit = "check"
 	compileOpt.Explain = false
+	failed := false
 	for _, s := range srcs {
 		// AnalyzeSource's diagnostics carry its error; a source that does
 		// not analyze is not compiled again to report the same error.
-		info, diags, err := AnalyzeSource(s)
+		info, diags, err := AnalyzeSource(s, compileOpt.ModulePath)
 		in.Infos = append(in.Infos, info)
 		for _, d := range diags {
 			ctx.Diag(d)
 		}
-		if err == nil && !ctx.Flags.Bool("rules-only") && ctx.Flags.Bool("verify") {
-			cres, _ := Compile(s, compileOpt)
+		if err != nil {
+			failed = true
+		} else if !ctx.Flags.Bool("rules-only") && ctx.Flags.Bool("verify") {
+			cres, err := Compile(s, compileOpt)
+			if err != nil {
+				failed = true
+			}
 			for _, d := range cres.Diagnostics {
 				ctx.Diag(d)
 			}
 		}
 	}
 	rpt, code := tool.Check(in)
+	if failed && code == ExitOK {
+		code = ExitError
+	}
 	rpt.Tool = tool.Name
 	rpt.Files = len(srcs)
 	for _, d := range in.Infos {
@@ -248,91 +258,6 @@ func domainExitCode(r domainReport) int {
 
 func errorFinding(src, decl, code, msg string, span Span) domainFinding {
 	return domainFinding{Path: src, Decl: decl, Code: code, Severity: "error", Message: msg, Span: span}
-}
-
-func hasKind(d DeclInfo, kinds ...string) bool {
-	for _, k := range kinds {
-		if d.Kind == k {
-			return true
-		}
-	}
-	return false
-}
-
-func hasContract(d DeclInfo, prefixes ...string) bool {
-	for _, c := range d.Contracts {
-		for _, p := range prefixes {
-			if strings.HasPrefix(c, p) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func typeContains(d DeclInfo, names ...string) bool {
-	for _, n := range names {
-		if strings.Contains(d.Type, n) || strings.Contains(d.Name, n) {
-			return true
-		}
-	}
-	return false
-}
-
-func numericGrade(s string) int {
-	n := 0
-	for _, r := range s {
-		if r >= '0' && r <= '9' {
-			n = n*10 + int(r-'0')
-		} else if n > 0 {
-			break
-		}
-	}
-	return n
-}
-
-func allDecls(in domainInput) []struct {
-	Info DeclInfo
-	Path string
-} {
-	var out []struct {
-		Info DeclInfo
-		Path string
-	}
-	for i, info := range in.Infos {
-		for _, d := range info.Decls {
-			out = append(out, struct {
-				Info DeclInfo
-				Path string
-			}{d, in.Sources[i].Path})
-		}
-	}
-	return out
-}
-
-// checkComponent verifies that component boundaries are explicit.
-func checkComponent(in domainInput) (domainReport, int) {
-	r := domainReport{Metrics: map[string]int{"components": 0, "boundaries": 0, "features": 0}}
-	for _, item := range allDecls(in) {
-		d := item.Info
-		switch {
-		case hasKind(d, "research") && strings.Contains(strings.ToLower(d.Name+d.Path), "component"):
-			r.Metrics["components"]++
-			if len(in.Infos[0].Imports) == 0 && len(d.Contracts) == 0 {
-				r.Findings = append(r.Findings, finding(item.Path, d.Name, "W.COMPONENT.BOUNDARY",
-					"component has no explicit import boundary or contract", d.Span))
-			} else {
-				r.Metrics["boundaries"]++
-			}
-		case hasKind(d, "feature"):
-			r.Metrics["features"]++
-			if len(d.Contracts) == 0 {
-				r.Findings = append(r.Findings, finding(item.Path, d.Name, "W.COMPONENT.WIT",
-					"feature has no WIT-facing contract", d.Span))
-			}
-		}
-	}
-	return r, domainExitCode(r)
 }
 
 // checkPIM reports, for every std::pim program a source offloads, the
@@ -436,7 +361,7 @@ func stdlibInvariantFindings(lib StdlibReport, expectedManifest string, expected
 	var out []domainFinding
 	seen := map[string]bool{}
 	for _, d := range lib.Declarations {
-		isLaw := d.Kind == "theorem" || d.Kind == "lemma" || d.Kind == "law"
+		isLaw := d.Kind == "theorem" || d.Kind == "lemma"
 		if d.Name == "" || d.Kind == "" || d.Signature == "" || isLaw && d.Law == "" {
 			out = append(out, errorFinding(d.Name, d.Law, "E.MATH.FIELD",
 				"standard-library declaration has an empty field", Span{}))
@@ -458,39 +383,14 @@ func stdlibInvariantFindings(lib StdlibReport, expectedManifest string, expected
 	return out
 }
 
-// checkZK verifies the certificates of each compiled artifact: every
-// statement is one certificate of an artifact's chain, re-checked from the
-// embedded manifest by the independent checkers (manifest.VerifyArtifact),
-// and the artifact's statement digest is its translation-validation
-// certificate.
-func checkZK(in domainInput) (domainReport, int) {
-	r := domainReport{Metrics: map[string]int{"artifacts": 0, "statements": 0, "verified": 0, "failed": 0}}
-	for _, a := range verifyArtifacts(in, "E.ZK") {
-		r.Findings = append(r.Findings, a.findings...)
-		if a.manifest == nil {
-			r.Metrics["failed"]++
-			continue
-		}
-		r.Metrics["artifacts"]++
-		r.Metrics["statements"] += len(a.manifest.Validation.Entries)
-		r.Metrics["verified"] += a.verifiedEntries
-		r.Metrics["failed"] += len(a.report.Failures)
-		if a.report.Valid {
-			r.Evidence = append(r.Evidence, a.source.Path+"="+a.manifest.TranslationValidation.String())
-		}
-	}
-	code := ExitOK
-	if r.Metrics["failed"] > 0 {
-		code = ExitError
-	}
-	return r, code
-}
-
 func checkProv(in domainInput) (domainReport, int) {
 	r := domainReport{Metrics: map[string]int{"notes": 0, "materials": 0, "verified": 0, "mismatched": 0}}
-	cache := in.Ctx.Flags.String("cache")
-	if cache == "" {
-		cache = ".hicache"
+	// The provenance notes are in the store directory hibuild used: the
+	// workspace's setting.
+	cache, err := pkgs.CachePath(in.Ctx.Dir)
+	if err != nil {
+		r.Findings = append(r.Findings, errorFinding(pkgs.ManifestFile, "-", "E.PROV.WORKSPACE", err.Error(), Span{}))
+		return r, domainExitCode(r)
 	}
 	dir := filepath.Join(cache, "provenance")
 	entries, err := os.ReadDir(dir)
@@ -573,153 +473,6 @@ func coreQubitLinearityFindings(srcs []Source) (int, []domainFinding) {
 		}
 	}
 	return total, out
-}
-
-func checkLineage(in domainInput) (domainReport, int) {
-	sourceEdges, sourceFindings := sourceImportFindings(in)
-	r := domainReport{
-		Metrics:  map[string]int{"artifacts": 0, "edges": 0, "roots": 0, "sourceEdges": sourceEdges, "cycles": 0},
-		Findings: sourceFindings,
-	}
-	for _, f := range sourceFindings {
-		if strings.Contains(f.Code, "CYCLE") {
-			r.Metrics["cycles"]++
-		}
-	}
-	root := in.Ctx.Flags.String("root")
-	if root == "" {
-		root = in.Ctx.Dir
-	}
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(path, ".manifest.json") && !strings.HasSuffix(path, ".json") {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
-		var m map[string]any
-		if json.Unmarshal(data, &m) != nil {
-			return nil
-		}
-		if _, ok := m["subject"]; ok {
-			r.Metrics["artifacts"]++
-			if files, ok := m["sources"].([]any); ok {
-				r.Metrics["edges"] += len(files)
-			}
-			r.Evidence = append(r.Evidence, path)
-		}
-		return nil
-	})
-	for i, info := range in.Infos {
-		for _, imp := range info.Imports {
-			r.Metrics["roots"]++
-			r.Evidence = append(r.Evidence, in.Sources[i].Path+" -> "+imp)
-		}
-	}
-	return r, domainExitCode(r)
-}
-
-func sourceImportFindings(in domainInput) (int, []domainFinding) {
-	byModule := make(map[string]int)
-	for i, info := range in.Infos {
-		if info.Module != "" {
-			byModule[info.Module] = i
-		}
-	}
-	edges := make([][]int, len(in.Infos))
-	total := 0
-	var out []domainFinding
-	for i, info := range in.Infos {
-		path := "-"
-		if i < len(in.Sources) {
-			path = in.Sources[i].Path
-		}
-		for _, imp := range info.Imports {
-			total++
-			j, ok := byModule[imp]
-			if !ok {
-				out = append(out, finding(path, info.Module, "W.LINEAGE.UNRESOLVED",
-					"import has no source module in this run", Span{}))
-				continue
-			}
-			if i == j {
-				out = append(out, errorFinding(path, info.Module, "E.LINEAGE.CYCLE",
-					"module imports itself", Span{}))
-				continue
-			}
-			edges[i] = append(edges[i], j)
-		}
-	}
-	const white, gray, black = 0, 1, 2
-	state := make([]int, len(in.Infos))
-	var dfs func(int) bool
-	dfs = func(i int) bool {
-		state[i] = gray
-		for _, j := range edges[i] {
-			if state[j] == gray {
-				return true
-			}
-			if state[j] == white && dfs(j) {
-				return true
-			}
-		}
-		state[i] = black
-		return false
-	}
-	reported := make(map[int]bool)
-	for i := range in.Infos {
-		if state[i] != white {
-			continue
-		}
-		if dfs(i) {
-			for j := range state {
-				if state[j] == gray && !reported[j] {
-					reported[j] = true
-					path := "-"
-					if j < len(in.Sources) {
-						path = in.Sources[j].Path
-					}
-					out = append(out, errorFinding(path, in.Infos[j].Module, "E.LINEAGE.CYCLE",
-						"module participates in an import cycle", Span{}))
-				}
-			}
-		}
-	}
-	return total, out
-}
-
-func checkCGRA(in domainInput) (domainReport, int) {
-	r := domainReport{Metrics: map[string]int{"arrays": 0, "tiles": 0, "pes": 0, "schedules": 0, "ii": 0, "ops": 0}}
-	for _, src := range in.Sources {
-		lines, ii, count, active, err := simulateCGRASchedule(string(src.Data))
-		if err != nil {
-			r.Findings = append(r.Findings, errorFinding(src.Path, "cgra", "E.CGRA.SCHED", err.Error(), Span{}))
-			continue
-		}
-		if !active {
-			continue
-		}
-		r.Metrics["schedules"]++
-		r.Metrics["ii"] += ii
-		r.Metrics["ops"] += count
-		r.Evidence = append(r.Evidence, cgraEvidence(src.Path, lines))
-	}
-	for _, item := range allDecls(in) {
-		if !typeContains(item.Info, "Array", "Matrix", "SparseTensor") {
-			continue
-		}
-		r.Metrics["arrays"]++
-		size := max(1, numericGrade(item.Info.Grade))
-		tiles := (size + 31) / 32
-		r.Metrics["tiles"] += tiles
-		r.Metrics["pes"] += tiles * 32
-		r.Evidence = append(r.Evidence, item.Info.Name+": "+fmt.Sprint(tiles)+" tiles")
-	}
-	return r, domainExitCode(r)
 }
 
 func checkDistributed(in domainInput) (domainReport, int) {
@@ -838,34 +591,6 @@ func checkParse(in domainInput) (domainReport, int) {
 			if err := os.WriteFile(out, append(b, '\n'), 0o644); err == nil {
 				r.Artifacts = append(r.Artifacts, domainArtifact{Path: out, Hash: hashBytes(b)})
 			}
-		}
-	}
-	return r, domainExitCode(r)
-}
-
-func checkHLS(in domainInput) (domainReport, int) {
-	r := domainReport{Metrics: map[string]int{"loops": 0, "pipelined": 0, "cycles": 0, "area": 0}}
-	for i, s := range in.Sources {
-		lines := strings.Split(string(s.Data), "\n")
-		for n, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if !strings.HasPrefix(trimmed, "for ") && !strings.HasPrefix(trimmed, "while ") {
-				continue
-			}
-			r.Metrics["loops"]++
-			cost := 1
-			for _, d := range in.Infos[i].Decls {
-				if d.Span.Lo <= uint32(n+1) && uint32(n+1) <= d.Span.Hi {
-					cost = max(1, numericGrade(d.Grade))
-					if hasContract(d, "pipeline", "unroll") {
-						r.Metrics["pipelined"]++
-						cost /= 2
-					}
-				}
-			}
-			r.Metrics["cycles"] += cost
-			r.Metrics["area"] += cost * 8
-			r.Evidence = append(r.Evidence, fmt.Sprintf("%s:%d: %d cycles", s.Path, n+1, cost))
 		}
 	}
 	return r, domainExitCode(r)

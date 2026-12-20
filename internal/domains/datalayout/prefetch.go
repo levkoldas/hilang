@@ -60,7 +60,7 @@ const (
 	loopOverheadOp = 3 // compare, branch and induction update
 )
 
-// PlacePrefetch is prefetch-place (IMPLEMENTATION.md §13.3) for the loops
+// PlacePrefetch is prefetch-place (implementation.md §13.3) for the loops
 // of functions marked @[prefetch] or @[prefetch(d)]: a self-recursive
 // function is a loop, a parameter every self-call advances by a constant
 // is an induction variable with that stride, and a parameter every
@@ -86,21 +86,17 @@ func PlacePrefetch(v *domains.View) (*core.ModuleData, []Prefetch, error) {
 	var out *core.ModuleData
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		args, ok := attr(d, "prefetch")
+		args, ok := d.Attr("prefetch")
 		if !ok {
 			continue
 		}
 		fixed := int64(0)
-		switch len(args) {
-		case 0:
-		case 1:
+		if len(args) == 1 {
 			n, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil || n < 1 || n > 1024 {
 				return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[prefetch(d)] takes a distance 1 ≤ d ≤ 1024, not %q", d.Name, args[0])
 			}
 			fixed = n
-		default:
-			return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[prefetch] takes at most one distance", d.Name)
 		}
 		if d.Kind != "fn" && d.Kind != "def" || d.Body == nil || len(d.Params) == 0 {
 			return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[prefetch] applies to loop functions", d.Name)

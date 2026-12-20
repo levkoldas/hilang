@@ -85,7 +85,7 @@ func walkTerm(t *core.Term, fn func(*core.Term)) {
 func TestCodecAndPersistentRejections(t *testing.T) {
 	rejectedAt(t, "../../testdata/reject/codec_unlawful.hi", "codec-law-check", "domain-codec", "instance reversedCodec…")
 	rejectedAt(t, "../../testdata/reject/codec_lossy.hi", "roundtrip-verify", "domain-codec", "instance clampedCodec…")
-	rejectedAt(t, "../../testdata/reject/persist_rawnode.hi", "finger-tree-invariant-check", "domain-persist", "Bin Tip 1 10 { size := 7 } Tip")
+	rejectedAt(t, "../../testdata/reject/persist_rawnode.hi", "finger-tree-invariant-check", "domain-persist", "Bin 0 1 { size := 7 } (Leaf 0 10) (Leaf 1 20)")
 	rejectedAt(t, "../../testdata/reject/persist_durable.hi", "durable-linearizability-check", "domain-persist", "perform complete(1)")
 	rejectedAt(t, "../../testdata/reject/persist_snapshot.hi", "transient-batch-verify", "domain-persist", `perform snapshot("mid")`)
 	rejectedAt(t, "../../testdata/reject/persist_ghost.hi", "ghost-ownership-check", "domain-persist", `perform mutate("counter", "t2")`)

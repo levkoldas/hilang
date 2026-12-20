@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-refinement line=6 message="obligation precondition of main not discharged"
+module example::mmio_out_of_range where
+  // The UART's capability covers 8 bytes from 0x10000000; the write is
+  // one byte past them.
+  fn main (u : cap<MMIO(0x10000000, 8), R|W>) : Int ! {mmio}
+    = let w = mmio_write8 u 0x10000008 65 in 0

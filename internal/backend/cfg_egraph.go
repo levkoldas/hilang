@@ -108,7 +108,7 @@ func saturateCFG(fn *Function, rep *Report) bool {
 		ret := &fn.Blocks[r]
 		if !cfg.reachable(r) || g.find(r) != r || len(ret.Insts) > 4 ||
 			ret.Term.Kind != TermReturn && ret.Term.Kind != TermExit ||
-			slices.ContainsFunc(ret.Insts, func(in Inst) bool { return in.Op == OpCall }) {
+			slices.ContainsFunc(ret.Insts, func(in Inst) bool { return isCall(in.Op) }) {
 			continue
 		}
 		for p := range fn.Blocks {
@@ -222,7 +222,7 @@ func cfgLocalBlocks(fn *Function, cfg *cfgInfo) []bool {
 		}
 		ok := true
 		for _, inst := range fn.Blocks[b].Insts {
-			if inst.Op == OpSpawn || inst.Op == OpAtomic || inst.Op == OpFence {
+			if inst.Op == OpSpawn || inst.Op == OpAtomic || inst.Op == OpFence || inst.Op == OpMMIORead || inst.Op == OpMMIOWrite {
 				ok = false
 				break
 			}

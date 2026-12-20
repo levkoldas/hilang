@@ -3,8 +3,9 @@ package core
 import (
 	"errors"
 	"fmt"
-	"slices"
+	"sync"
 
+	"hilang/internal/core/track"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 )
@@ -13,12 +14,24 @@ import (
 // certificates, kernel typing, QTT usage, effects, grades, sessions,
 // capabilities and termination before a module may proceed in the pipeline.
 func Check(m ir.Module) error {
+	if m.IR == ir.CORE || m.IR == ir.ELAB {
+		if _, ok := admitted.Load(m.Hash); ok && hash.Bytes(m.Data) == m.Hash {
+			return nil
+		}
+	}
 	_, err := CheckAndDecode(m, nil)
 	return err
 }
 
 // CheckAndDecode admits a CORE/ELAB module and returns the checked tree.
-// With a decoder, the payload and returned tree must remain immutable.
+// With a decoder, the returned tree is shared and must remain immutable.
+//
+// Admission is a deterministic function of the payload's bytes, so a
+// payload this process's kernel admitted before (the same content address,
+// verified against the bytes here) is admitted again without repeating the
+// check: the pass pipeline re-admits the module after every pass, most of
+// which leave it unchanged. Nothing outside the process stands in for a
+// check, and any changed byte is a new payload, checked in full.
 func CheckAndDecode(m ir.Module, cache *Decoder) (ModuleData, error) {
 	if m.IR != ir.CORE && m.IR != ir.ELAB {
 		return ModuleData{}, fmt.Errorf("core: cannot check IR layer %s", m.IR)
@@ -27,6 +40,7 @@ func CheckAndDecode(m ir.Module, cache *Decoder) (ModuleData, error) {
 		return ModuleData{}, errors.New("core: module hash does not match its payload")
 	}
 	var md ModuleData
+	var digests []hash.Hash
 	if cache == nil {
 		decoded, err := DecodeData(m.Data)
 		if err != nil {
@@ -34,37 +48,65 @@ func CheckAndDecode(m ir.Module, cache *Decoder) (ModuleData, error) {
 		}
 		md = decoded
 	} else {
-		decoded, err := cache.Decode(m.Data)
+		decoded, err := cache.decodeAddressed(m.Data, m.Hash) // verified above
 		if err != nil {
 			return ModuleData{}, err
 		}
 		md = *decoded
+		if _, ok := admitted.Load(m.Hash); !ok {
+			digests = cache.declDigests()
+		}
 	}
-	if err := checkModule(md); err != nil {
+	if _, ok := admitted.Load(m.Hash); ok {
+		return md, nil
+	}
+	if err := checkModuleWith(md, digests, nil); err != nil {
 		return ModuleData{}, err
 	}
+	admitted.Store(m.Hash, struct{}{})
 	return md, nil
 }
 
+// admitted holds the content addresses of the payloads this process's
+// kernel admitted.
+var admitted sync.Map // hash.Hash → struct{}
+
 // checkModule validates the tree without modifying it.
-func checkModule(md ModuleData) error {
+func checkModule(md ModuleData) error { return checkModuleWith(md, nil, nil) }
+
+// checkModuleWith is checkModule given the content digests of md's
+// declarations (one per declaration, from the decoder) or nil. With
+// digests, a declaration admitted before in an environment that agrees on
+// everything its check read is not checked again (declmemo.go). With
+// cert, the run certifies md (certifyAdmission) instead of admitting it.
+func checkModuleWith(md ModuleData, digests []hash.Hash, cert *certification) error {
 	var err error
 	if md.Version != 1 {
 		return fmt.Errorf("core: unsupported module version %d", md.Version)
 	}
-	env := moduleEnv(md)
-	proved, err := checkCertificates(md)
+	var prints *declPrints
+	if digests != nil {
+		prints = newDeclPrints(md, digests)
+	}
+	sp := prints.sp()
+	env := moduleEnvWith(md, prints)
+	proved, err := checkCertificates(md, sp)
 	if err != nil {
 		return err
 	}
-	functions := map[string]*Decl{}
-	handlers := map[string]*Decl{}
+	env.oracle = &oracle{proved: proved}
+	if cert != nil {
+		env.oracle.search = cert.search
+	}
+	declFP := termPrintDecl(prints)
+	functions := newTable(sp, tableFunctions, declFP)
+	handlers := newTable(sp, tableHandlers, declFP)
 	for i := range md.Decls {
 		switch md.Decls[i].Kind {
-		case "fn", "research":
-			functions[md.Decls[i].Name] = &md.Decls[i]
+		case "fn":
+			functions.Set(md.Decls[i].Name, &md.Decls[i])
 		case "handler":
-			handlers[md.Decls[i].Name] = &md.Decls[i]
+			handlers.Set(md.Decls[i].Name, &md.Decls[i])
 		}
 	}
 	decls := make([]*Decl, len(md.Decls))
@@ -74,42 +116,60 @@ func checkModule(md ModuleData) error {
 	if err := checkProjections(env, functions); err != nil {
 		return err
 	}
-	proofs := newProofEnv(env, decls)
+	proofs := newProofEnvWith(env, decls, prints)
+	decreases := &decreaseProofs{env: proofs}
+	if cert != nil {
+		decreases.propose = cert.propose
+	}
+	model, err := newByteModel(md.Decls, sp, env.oracle)
+	if err != nil {
+		return err
+	}
+	consts := moduleConstants(functions, sp)
+	unique := uniqueTable(md, sp)
 	vcs := newVCGen(env, functions)
-	for i := range md.Decls {
-		d := &md.Decls[i]
+	checkDecl := func(d *Decl) error {
 		k := env
 		if d.Kind == "data" {
 			if err := checkData(env, d); err != nil {
 				return fmt.Errorf("core: %s: %w", d.Name, err)
 			}
-			continue
+			if err := proofs.checkClassData(d); err != nil {
+				return err
+			}
+			return nil
+		}
+		if d.Kind == "protocol" {
+			if err := checkSessionProtocol(env, d); err != nil {
+				return fmt.Errorf("core: %s: %w", d.Name, err)
+			}
+			return nil
 		}
 		for _, b := range d.Params {
 			if b.Type == nil {
 				return typeError(d.Span, "parameter %s has no type", b.Name)
 			}
-			if err = checkType(k, b.Type); err != nil {
+			if err := checkType(k, b.Type); err != nil {
 				return err
 			}
 			k = k.bind(b.Name, b.Type, b.Mult)
 		}
 		if d.Result != nil {
-			if err = checkType(k, d.Result); err != nil {
+			if err := checkType(k, d.Result); err != nil {
 				return err
 			}
 		}
 		if d.Body != nil {
-			if _, err = check(k, d.Body, d.Result); err != nil {
+			if _, err := check(k, d.Body, d.Result); err != nil {
 				return fmt.Errorf("core: %s: %w", d.Name, err)
 			}
-			if _, err = checkCoverage(env, d); err != nil {
+			if _, err := checkCoverage(env, d); err != nil {
 				return fmt.Errorf("core: %s: %w", d.Name, err)
 			}
-			if err = checkFlow(d); err != nil {
+			if err := checkFlow(env, d); err != nil {
 				return fmt.Errorf("core: %s: %w", d.Name, err)
 			}
-			if d.Kind == "fn" || d.Kind == "research" {
+			if d.Kind == "fn" {
 				row, err := effectOf(k, d.Body, handlers)
 				if err != nil {
 					return fmt.Errorf("core: %s: %w", d.Name, err)
@@ -120,103 +180,157 @@ func checkModule(md ModuleData) error {
 			}
 		}
 		if d.Kind == "handler" {
-			if err = checkHandler(k, d); err != nil {
+			if err := checkHandler(k, d); err != nil {
 				return fmt.Errorf("core: handler %s: %w", d.Name, err)
 			}
 		}
 		switch {
-		case d.Kind == "theorem" || d.Kind == "lemma" || d.Kind == "law":
-			if err = proofs.checkTheorem(d); err != nil {
+		case d.Kind == "theorem" || d.Kind == "lemma":
+			if err := proofs.checkTheorem(d); err != nil {
 				return fmt.Errorf("core: proof of %s: %w", d.Name, err)
 			}
 		case d.Proof != nil:
 			return fmt.Errorf("core: %s %s carries a proof but states no theorem", d.Kind, d.Name)
 		}
+		if hasModifier(d, "instance") {
+			if err := proofs.checkInstanceLaws(d); err != nil {
+				return err
+			}
+		}
+		if err := checkClassConstruction(env, d); err != nil {
+			return err
+		}
 		if d.Body != nil || len(d.Clauses) != 0 {
-			if err = checkVCs(vcs.declVCs(d), proved); err != nil {
+			if err := checkVCs(vcs.declVCs(d), proved); err != nil {
 				return fmt.Errorf("core: %s: %w", d.Name, err)
 			}
 		}
 		if d.Metric != nil {
-			if _, err = check(k, d.Metric, nil); err != nil {
+			if _, err := check(k, d.Metric, nil); err != nil {
 				return err
 			}
 		}
-		if err = checkLinearity(env, d); err != nil {
+		if err := checkLinearity(env, d); err != nil {
 			return fmt.Errorf("core: %s: %w", d.Name, err)
 		}
-		if err = checkCapabilities(d, functions); err != nil {
+		if err := checkUniqueness(env, d, unique); err != nil {
 			return fmt.Errorf("core: %s: %w", d.Name, err)
 		}
-		if err = checkSessionUse(d, env.protocols); err != nil {
+		if err := checkCapabilities(env, d); err != nil {
 			return fmt.Errorf("core: %s: %w", d.Name, err)
 		}
-		if _, err = checkTermination(env, d, functions, md.Source); err != nil {
+		if err := checkSessionUse(env, d); err != nil {
 			return fmt.Errorf("core: %s: %w", d.Name, err)
 		}
-		if err = checkGradeContracts(d); err != nil {
+		if _, err := checkTermination(env, d, functions, md.Source, decreases); err != nil {
 			return fmt.Errorf("core: %s: %w", d.Name, err)
+		}
+		if err := checkContracts(env, d, functions, model, consts, unique, md.Source); err != nil {
+			return fmt.Errorf("core: %s: %w", d.Name, err)
+		}
+		return nil
+	}
+	for i := range md.Decls {
+		if prints == nil {
+			if err := checkDecl(&md.Decls[i]); err != nil {
+				return err
+			}
+			continue
+		}
+		if prints.admitted(i, md.Source) {
+			continue
+		}
+		sp.Begin()
+		if err := checkDecl(&md.Decls[i]); err != nil {
+			sp.Abort()
+			return err
+		}
+		deps := sp.End()
+		// A certifying run's search settled what admission must find
+		// recorded: its checks admit nothing.
+		if cert == nil {
+			prints.admit(i, md.Source, deps)
 		}
 	}
 	if _, err := Laws(md); err != nil {
 		return err
 	}
 	for i := range md.Decls {
-		if _, err := ReprOf(&md.Decls[i]); err != nil {
+		if _, err := reprOf(&md.Decls[i], env.oracle); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// termPrintDecl fingerprints tables of the module's declarations.
+func termPrintDecl(p *declPrints) func(string, *Decl) track.Fingerprint {
+	if p == nil {
+		return nil
+	}
+	return p.decl
+}
+
+// moduleEnv is the kernel context of md's declarations outside admission:
+// its oracle proves by search (searchingOracle).
 func moduleEnv(md ModuleData) *kenv {
+	k := moduleEnvWith(md, nil)
+	k.oracle = searchingOracle()
+	return k
+}
+
+// moduleEnvWith is moduleEnv with tables tracked in prints' space (none
+// when prints is nil).
+func moduleEnvWith(md ModuleData, p *declPrints) *kenv {
+	sp := p.sp()
+	var declFP func(string, *Decl) track.Fingerprint
+	var dataFP func(string, *dataInfo) track.Fingerprint
+	var ctorFP func(string, *ctorInfo) track.Fingerprint
+	var rolesFP func(string, []*protocolRole) track.Fingerprint
+	if p != nil {
+		declFP, dataFP, ctorFP, rolesFP = p.decl, p.dataInfo, p.ctorInfo, p.roles
+	}
 	k := &kenv{
-		globals: map[string]*Term{}, effects: map[string][]*Op{},
-		ctors: map[string]*Term{}, file: md.Source,
-		defs: map[string]*Decl{}, data: map[string]*dataInfo{}, ctorInfo: map[string]*ctorInfo{},
+		globals: newTable(sp, tableGlobals, termPrint), effects: newTable(sp, tableEffects, opsPrint),
+		ctors: newTable(sp, tableCtors, termPrint), protocols: newTable(sp, tableProtocols, rolesFP),
+		file: md.Source, defs: newTable(sp, tableDefs, declFP),
+		data: newTable(sp, tableData, dataFP), ctorInfo: newTable(sp, tableCtorInfo, ctorFP),
+		native: newTable(sp, tableNative, boolPrint),
 	}
 	for i := range md.Decls {
-		if d := &md.Decls[i]; d.Kind == "fn" || d.Kind == "research" {
-			k.defs[d.Name] = d
+		if d := &md.Decls[i]; d.Kind == "fn" {
+			k.defs.Set(d.Name, d)
 		}
 	}
-	protocols := map[string]*sessionType{}
 	for i := range md.Decls {
 		d := &md.Decls[i]
 		switch d.Kind {
 		case "effect":
-			k.effects[d.Name] = d.Ops
+			k.effects.Set(d.Name, d.Ops)
+			if d.HasAttr("native") {
+				k.native.Set(d.Name, true)
+			}
 		case "data":
 			if err := k.registerData(d); err != nil {
 				// Check reports the malformed declaration (checkData).
 				for _, c := range d.Ctors {
-					k.ctors[c.Name] = c.Type
-					k.globals[c.Name] = c.Type
+					k.ctors.Set(c.Name, c.Type)
+					k.globals.Set(c.Name, c.Type)
 				}
 			}
 		case "protocol":
-			for _, f := range d.Fields {
-				text := sessionText(f.Type)
-				if text == "" {
-					text = f.Name
-				}
-				if s, err := parseSession(text); err == nil {
-					protocols[f.Name] = s
-					if _, ok := protocols[d.Name]; !ok {
-						protocols[d.Name] = s
-					}
-				}
-			}
-			k.globals[d.Name] = &Term{Kind: KSess, Name: d.Name}
+			k.globals.Set(d.Name, &Term{Kind: KSess, Name: d.Name})
 		case "handler":
-			k.globals[d.Name] = con("Handler")
+			k.globals.Set(d.Name, con("Handler"))
 		case "measure":
-			k.globals[d.Name] = con("Measure")
+			k.globals.Set(d.Name, con("Measure"))
 		default:
-			k.globals[d.Name] = signatureOf(d)
+			k.globals.Set(d.Name, signatureOf(d))
 		}
 	}
-	k.protocols = protocols
+	for role, rs := range registerProtocols(md) {
+		k.protocols.Set(role, rs)
+	}
 	k.registerRecursors()
 	return k
 }
@@ -246,7 +360,7 @@ func signatureOf(d *Decl) *Term {
 // checkCertificates replays every obligation's certificate against the
 // obligation's own goal and hypotheses, and indexes the proved
 // obligations by goal.
-func checkCertificates(md ModuleData) (map[string][]*Obligation, error) {
+func checkCertificates(md ModuleData, sp *track.Space) (*track.Table[[]*Obligation], error) {
 	byHash := make(map[hash.Hash]*Certificate, len(md.Certificates))
 	for i := range md.Certificates {
 		c := &md.Certificates[i]
@@ -269,161 +383,25 @@ func checkCertificates(md ModuleData) (map[string][]*Obligation, error) {
 		}
 		proved[o.Goal] = append(proved[o.Goal], o)
 	}
-	return proved, nil
+	out := newTable(sp, tableProved, obligationsPrint)
+	for goal, os := range proved {
+		out.Set(goal, os)
+	}
+	return out, nil
 }
 
 // checkVCs requires a proved obligation for every verification condition
 // the kernel derives, proved under hypotheses that hold where it arises.
-func checkVCs(vcs []VC, proved map[string][]*Obligation) error {
+// Certification does not prove them: their producers do (the elaborator,
+// Recertify).
+func checkVCs(vcs []VC, proved *track.Table[[]*Obligation]) error {
 	for _, vc := range vcs {
 		if vc.Err != nil {
 			return fmt.Errorf("obligation %s cannot be stated: %w", vc.Kind, vc.Err)
 		}
-		allowed := make(map[string]bool, len(vc.Hyps)+2*len(vc.Ints))
-		for _, h := range vc.Hyps {
-			allowed[h] = true
-		}
-		for _, h := range rangeFacts(vc.Ints) {
-			allowed[h] = true
-		}
-		found := false
-		for _, o := range proved[vc.Goal] {
-			ok := true
-			for _, a := range o.Assumptions {
-				if !allowed[a] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !covered(proved, vc.Goal, vc.Hyps, vc.Ints) {
 			return fmt.Errorf("obligation %s (%s) has no certificate proved under its hypotheses", vc.Kind, vc.Goal)
 		}
 	}
 	return nil
-}
-
-func checkGradeContracts(d *Decl) error {
-	var constraints []gradeConstraint
-	for _, c := range d.Contracts {
-		if (c.Kind == "allocation" || c.Kind == "stack") && c.Grade != nil {
-			expr, inf := gradeAffine(*c.Grade)
-			if inf || expr == nil {
-				return typeError(c.Span, "infinite grade bound")
-			}
-			constraints = append(constraints, gradeConstraint{Expr: expr, Kind: c.Kind, Span: c.Span})
-		}
-	}
-	if len(constraints) > 0 {
-		_, err := solveGrades(constraints, nil)
-		return err
-	}
-	return nil
-}
-
-// Stats reports the obligation and proof-erasure counts recorded in a module.
-func Stats(m ir.Module) (obligations, proofsErased int) {
-	md, err := Decode(m)
-	if err != nil {
-		return 0, 0
-	}
-	return len(md.Obligations), int(md.ProofsErased)
-}
-
-// Diagnostics returns the diagnostics carried by a module payload.
-func Diagnostics(m ir.Module) []Diagnostic {
-	md, err := Decode(m)
-	if err != nil {
-		return nil
-	}
-	return append([]Diagnostic(nil), md.Diagnostics...)
-}
-
-// EraseProofs returns the module without runtime proofs. Unchanged parts
-// are shared with the read-only input; neither tree may be mutated.
-func EraseProofs(md ModuleData) (ModuleData, int) {
-	erased := 0
-	var decls []Decl
-	for i := range md.Decls {
-		d := &md.Decls[i]
-		body := eraseTerm(d.Body, &erased)
-		if body == d.Body && d.Proof == nil && d.DecreaseProof == nil {
-			continue
-		}
-		if decls == nil {
-			decls = slices.Clone(md.Decls)
-		}
-		if d.Proof != nil {
-			erased++
-		}
-		if d.DecreaseProof != nil {
-			erased++
-		}
-		decls[i].Body, decls[i].Proof, decls[i].DecreaseProof = body, nil, nil
-	}
-	if decls != nil {
-		md.Decls = decls
-	}
-	md.ProofsErased += uint64(erased)
-	return md, erased
-}
-
-func eraseTerm(t *Term, count *int) *Term {
-	if t == nil {
-		return nil
-	}
-	if t.Kind == KProof || t.Kind == KAssume {
-		(*count)++
-		return &Term{ID: t.ID, Span: t.Span, Kind: KUnit, Type: unitType()}
-	}
-	var args []*Term
-	for i, arg := range t.Args {
-		if a := eraseTerm(arg, count); a != arg {
-			if args == nil {
-				args = slices.Clone(t.Args)
-			}
-			args[i] = a
-		}
-	}
-	var binds []*Binding
-	for i, b := range t.Binds {
-		if typ := eraseTerm(b.Type, count); typ != b.Type {
-			if binds == nil {
-				binds = slices.Clone(t.Binds)
-			}
-			v := *b
-			v.Type = typ
-			binds[i] = &v
-		}
-	}
-	var cases []*Case
-	for i, c := range t.Cases {
-		if body := eraseTerm(c.Body, count); body != c.Body {
-			if cases == nil {
-				cases = slices.Clone(t.Cases)
-			}
-			v := *c
-			v.Body = body
-			cases[i] = &v
-		}
-	}
-	if args == nil && binds == nil && cases == nil && t.Proof == nil {
-		return t
-	}
-	out := *t
-	out.Proof = nil
-	if args != nil {
-		out.Args = args
-	}
-	if binds != nil {
-		out.Binds = binds
-	}
-	if cases != nil {
-		out.Cases = cases
-	}
-	return &out
 }

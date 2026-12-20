@@ -16,16 +16,16 @@ const (
 // ResourceBudget holds explicit, deterministic resource and memory bounds for
 // the backend optimizer and proof engines. Zero fields select DefaultBudget().
 type ResourceBudget struct {
-	PipelineRounds      int // outer CGSCC per-function fixpoint safety cap
-	CFGRounds           int // CFG simplify/if-convert/tailrec fixpoint safety cap
-	EGraphNodes         int // maximum e-graph nodes per function
-	BaseEGraphNodes     int // cross-function shared e-graph compaction threshold
-	TensorNodes         int // maximum tensor e-graph nodes
-	InlineSearchEvals   int // unified monotone B&B evaluation budget per connected component
-	SuperoptCandidates  int // candidate evaluation budget per peephole window
-	MemWalkSteps        int // maximum memory-SSA walk steps per query
-	RangeNarrowingCap   int // descending-chain narrowing iteration limit
-	VGNodeBudget        int // maximum value-graph nodes per equivalence proof
+	PipelineRounds     int // outer CGSCC per-function fixpoint safety cap
+	CFGRounds          int // CFG simplify/if-convert/tailrec fixpoint safety cap
+	EGraphNodes        int // maximum e-graph nodes per function
+	BaseEGraphNodes    int // cross-function shared e-graph compaction threshold
+	TensorNodes        int // maximum tensor e-graph nodes
+	InlineSearchEvals  int // search nodes per inlining plan
+	SuperoptCandidates int // candidate evaluation budget per peephole window
+	MemWalkSteps       int // maximum memory-SSA walk steps per query
+	RangeNarrowingCap  int // descending-chain narrowing iteration limit
+	VGNodeBudget       int // maximum value-graph nodes per equivalence proof
 }
 
 // DefaultBudget returns the principled default resource bounds.

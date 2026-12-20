@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ledger line=19 message="rpc: message 1 is Server->Client:Resp, the protocol expects Client->Server:Req"
 module example::mpst_deviate where
   data Role where
     Client : Role

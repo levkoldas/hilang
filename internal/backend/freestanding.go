@@ -1,8 +1,13 @@
 package backend
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+)
 
-// Freestanding code (IMPLEMENTABLE-SPEC §5.5) runs without an operating
+// Freestanding code (specification.md §5.5) runs without an operating
 // system, linked with the startup object of codegen's runtime.go, which
 // calls the entry as hi_main. Every service the Linux code gets from a
 // system call comes from that object instead:
@@ -67,9 +72,9 @@ func InterruptVectors(t Target) int {
 	return 0
 }
 
-// checkPlatformCalls rejects interrupt handlers and SBI calls a target
-// does not have: handlers need a freestanding target, SBI calls a RISC-V
-// one.
+// checkPlatformCalls rejects interrupt handlers, SBI calls and device
+// accesses a target does not have: handlers and device accesses need a
+// freestanding target, SBI calls a RISC-V one.
 func checkPlatformCalls(m *Module, freestanding bool) error {
 	if len(m.Interrupts) > 0 {
 		if !freestanding {
@@ -87,6 +92,9 @@ func checkPlatformCalls(m *Module, freestanding bool) error {
 				if inst.Op == OpCall && (inst.Target == rtSBICall || inst.Target == rtSBIValue) && (!freestanding || m.Target != RISCV64) {
 					return fmt.Errorf("backend: %s: SBI calls exist only on riscv64-unknown-none-elf, not %s", m.Functions[fi].Name, m.Target)
 				}
+				if (inst.Op == OpMMIORead || inst.Op == OpMMIOWrite || inst.Op == OpFence && inst.Target == fenceIO) && !freestanding {
+					return fmt.Errorf("backend: %s: memory-mapped I/O exists only on a freestanding target (-unknown-none-elf), not %s", m.Functions[fi].Name, m.Target)
+				}
 			}
 		}
 	}
@@ -101,6 +109,28 @@ func makeFreestanding(m *Module) error {
 	case X86_64, AArch64, RISCV64:
 	default:
 		return fmt.Errorf("backend: %s has no freestanding code", m.Target)
+	}
+	// A freestanding program has no C runtime (no startup object, no
+	// thread pointer, no arena record): no C calls and no function C calls.
+	for _, name := range slices.Sorted(maps.Keys(m.External)) {
+		if m.External[name].C != nil {
+			return limitf(CapForeign, "backend: %s is a C function, but a freestanding program has no C runtime", strings.TrimSuffix(name, foreignTarget("")))
+		}
+	}
+	for fi := range m.Functions {
+		if m.Functions[fi].C != nil {
+			return limitf(CapForeign, "backend: %s is called by C, but a freestanding program has no C runtime", m.Functions[fi].Name)
+		}
+	}
+	// One thread: the output needs no lock (io.go).
+	m.Functions = slices.DeleteFunc(m.Functions, func(fn Function) bool { return fn.Name == rtLock || fn.Name == rtUnlock })
+	for fi := range m.Functions {
+		for bi := range m.Functions[fi].Blocks {
+			blk := &m.Functions[fi].Blocks[bi]
+			blk.Insts = slices.DeleteFunc(blk.Insts, func(inst Inst) bool {
+				return inst.Op == OpCall && (inst.Target == rtLock || inst.Target == rtUnlock)
+			})
+		}
 	}
 	for fi := range m.Functions {
 		fn := &m.Functions[fi]
@@ -118,10 +148,12 @@ func makeFreestanding(m *Module) error {
 				case inst.Op == OpSys && inst.Target == sysPoll:
 					// No kernel to poll: the descriptor counts as ready.
 					*inst = Inst{Op: OpMov, Dst: inst.Dst, A: immediate(1), pos: inst.pos, scope: inst.scope}
+				case inst.Op == OpCall && slices.Contains(ioRuntime, inst.Target):
+					return limitf(CapFileSystem, "backend: %s: a freestanding program has no operating system (%s)", fn.Name, inst.Target)
 				case inst.Op == OpSys && inst.Target != sysWrite:
-					return fmt.Errorf("backend: %s: a freestanding program has no file system (%s)", fn.Name, inst.Target)
+					return limitf(CapFileSystem, "backend: %s: a freestanding program has no file system (%s)", fn.Name, inst.Target)
 				case inst.Op == OpSpawn || inst.Op == OpJoin:
-					return fmt.Errorf("backend: %s: threads need an operating system; a freestanding program has none", fn.Name)
+					return limitf(CapThreads, "backend: %s: threads need an operating system; a freestanding program has none", fn.Name)
 				}
 			}
 		}
@@ -137,10 +169,14 @@ func makeFreestanding(m *Module) error {
 }
 
 // linkData reports whether a data reference to name is the linker's to
-// resolve: a constant of m's pool, or (freestanding) an arena bound of
-// the startup object.
+// resolve: a constant of m's pool, the TLS area of the main thread
+// (spawn copies its layout, concurrency.go) or (freestanding) an arena
+// bound of the startup object.
 func (m *Module) linkData(name string) bool {
 	if _, ok := m.rodata.symbol(name); ok {
+		return true
+	}
+	if m.CRuntime && slices.Contains(threadAreaSymbols, name) {
 		return true
 	}
 	return m.Freestanding && (name == rtArenaStart || name == rtArenaEnd)

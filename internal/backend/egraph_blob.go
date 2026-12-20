@@ -16,7 +16,7 @@ import (
 // nodes a count and per node kind, op, three kids and imm; parent, pending
 // counted lists; classOf, termClass and defBlock counted (key, value) pairs
 // in key order; origName counted (class, register list) pairs in class
-// order; pure the sorted names of the pure callees. Saturation rebuilds
+// order; pure the sorted names of the mergeable callees (mergeableBlob). Saturation rebuilds
 // every index. Extraction keeps the member lists, constants and proof
 // forest but does not need the indexes for adding or merging operations.
 const egBlobMagic = "HILEG2"

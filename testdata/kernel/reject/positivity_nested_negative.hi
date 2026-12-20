@@ -1,0 +1,9 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=9 message="constructor B: Bad occurs negatively (to the left of an arrow) in (ω _:Bad) -> Int: the type is not strictly positive (in Neg's constructor MkNeg at Neg<Bad>)"
+module kernel::positivity_nested_negative where
+  // Neg uses its parameter to the left of an arrow, so Bad nested in
+  // Neg occurs negatively: unfolding Neg Bad gives B : (Bad -> Int) -> Bad.
+  data Neg (a : Type) where
+    MkNeg : (a -> Int) -> Neg a
+
+  data Bad where
+    B : Neg Bad -> Bad

@@ -50,14 +50,18 @@ func (r *regFile) count() int { return bits.OnesCount64(r.avail) }
 func (r *regFile) calleeSaved() uint64 { return r.avail &^ r.callerSaved }
 
 // argLocs appends to dst the location of each parameter of a call with
-// classes params (§5.1): integer parameters take argColor in order and
+// signature sig (§5.1): integer parameters take argColor in order and
 // float ones fpArgColor in order (argColor too on a target without FP
 // argument registers); the rest are stack words in parameter order. A
 // location ≥ 0 is a color, -1-k is stack word k: at the bottom of the
-// caller's frame, just above the return address in the callee's.
-func (r *regFile) argLocs(dst []int, params []Class) []int {
+// caller's frame, just above the return address in the callee's. A C
+// signature carries its own locations (CConv, cabi.go).
+func (r *regFile) argLocs(dst []int, sig Signature) []int {
+	if sig.C != nil {
+		return append(dst, sig.C.Locs...)
+	}
 	ints, floats, stack := 0, 0, 0
-	for _, c := range params {
+	for _, c := range sig.Params {
 		switch {
 		case c == ClassFloat && r.fpArgColor != nil:
 			if floats < len(r.fpArgColor) {
@@ -76,12 +80,15 @@ func (r *regFile) argLocs(dst []int, params []Class) []int {
 	return dst
 }
 
-// stackArgs is the number of stack words a call with classes params
-// passes.
-func (r *regFile) stackArgs(params []Class) int {
+// stackArgs is the number of outgoing stack words a call with signature
+// sig uses.
+func (r *regFile) stackArgs(sig Signature) int {
+	if sig.C != nil {
+		return sig.C.Stack
+	}
 	var buf [16]int
 	n := 0
-	for _, loc := range r.argLocs(buf[:0], params) {
+	for _, loc := range r.argLocs(buf[:0], sig) {
 		if loc < 0 {
 			n++
 		}
@@ -89,9 +96,26 @@ func (r *regFile) stackArgs(params []Class) int {
 	return n
 }
 
-// resultColor is the color a result of class c is returned in.
-func (r *regFile) resultColor(c Class) int {
-	if c == ClassFloat && r.fpArgColor != nil {
+// popped is the number of stack words a callee of signature sig removes
+// on its return: HILANG functions pop their stack parameters (callee-
+// pops, so a tail call may pass more stack words than its caller
+// received; tailcalls.go), rounded up to an even count, which keeps the
+// stack pointer 16-byte aligned across calls and tail calls. A C call
+// leaves its stack words to the caller.
+func (r *regFile) popped(sig Signature) int {
+	if sig.C != nil {
+		return 0
+	}
+	return (r.stackArgs(sig) + 1) &^ 1
+}
+
+// resultColor is the color the result of a call with signature sig
+// comes back in (its first word, for a C struct returned in registers).
+func (r *regFile) resultColor(sig Signature) int {
+	if sig.C != nil && len(sig.C.Results) > 0 {
+		return sig.C.Results[0]
+	}
+	if sig.Result == ClassFloat && r.fpArgColor != nil {
 		return r.fpRetColor
 	}
 	return r.retColor
@@ -102,14 +126,15 @@ func (r *regFile) resultColor(c Class) int {
 // allocatable. Six of them (RBX, RBP, R12–R15) survive calls under the System
 // V ABI; the encoder saves the ones a function uses. Binary64 values live
 // in XMM0–XMM13 (colors 16+n), all caller-saved; XMM14 and XMM15 are the
-// encoder's scratch and vector loops use XMM0–XMM7.
+// encoder's scratch and vector loops use XMM0–XMM7, and XMM8–XMM15 for
+// their broadcast invariants.
 var x86RegFile = regFile{
 	avail: maskOf(append([]int{x86RAX, x86RCX, x86RDX, x86RBX, x86RBP, x86RSI, x86RDI,
 		x86R8, x86R9, x86R12, x86R13, x86R14, x86R15}, colorRange(x86XMM0, x86XMM0+13)...)...),
 	fpAvail: maskOf(colorRange(x86XMM0, x86XMM0+13)...),
 	callerSaved: maskOf(append([]int{x86RAX, x86RCX, x86RDX, x86RSI, x86RDI, x86R8, x86R9},
 		colorRange(x86XMM0, x86XMM0+13)...)...),
-	vectorClobber: maskOf(colorRange(x86XMM0, x86XMM0+7)...),
+	vectorClobber: maskOf(colorRange(x86XMM0, x86XMM0+13)...),
 	divClobber:    maskOf(x86RAX, x86RDX),
 	shiftClobber:  maskOf(x86RCX),
 	order: append([]int{x86RAX, x86RCX, x86RDX, x86RSI, x86RDI, x86R8, x86R9,
@@ -138,7 +163,7 @@ var x86RegFile = regFile{
 // Binary64 values live in the SIMD&FP registers, colors 32+n for vn:
 // v0–v7 and v18–v31 are caller-saved, d8–d15 callee-saved (their low 64
 // bits, all a double uses); v16 and v17 are the encoder's scratch. Vector
-// loops use v0–v7.
+// loops use v0–v7, and v18–v25 for their broadcast invariants.
 var armRegFile = regFile{
 	avail: maskOf(append(append(append(append(colorRange(armX0, 7), colorRange(armX9, 15)...), colorRange(armX19, armX28)...),
 		colorRange(armV0, armV0+15)...), colorRange(armV0+18, armV0+31)...)...),
@@ -146,7 +171,8 @@ var armRegFile = regFile{
 	callerSaved: maskOf(append(append(append(colorRange(armX0, 7), colorRange(armX9, 15)...),
 		colorRange(armV0, armV0+7)...), colorRange(armV0+18, armV0+31)...)...),
 	atomicClobber: maskOf(armX9, 10),
-	vectorClobber: maskOf(append([]int{armX9, 10, 11, 12}, colorRange(armV0, armV0+7)...)...),
+	vectorClobber: maskOf(append(append([]int{armX9, 10, 11, 12}, colorRange(armV0, armV0+7)...),
+		colorRange(armV0+armVectorArg, armV0+armVectorArg+maxVectorArgs-1)...)...),
 	order: append(append(append(append(append(colorRange(armX9, 15), colorRange(armX0, 7)...), colorRange(armX19, armX28)...),
 		colorRange(armV0+18, armV0+31)...), colorRange(armV0, armV0+7)...), colorRange(armV0+8, armV0+15)...),
 	argColor:   colorRange(armX0, 7),
@@ -164,7 +190,8 @@ var armRegFile = regFile{
 // encoder's scratch registers; zero, ra, sp, gp and tp are never
 // allocated. Argument parsing returns in a0, a compare-and-swap loop
 // keeps its new value in t4 and the store-conditional status in t3, and
-// vector code does not exist on RISC-V.
+// RVV vector loops (vector_rvv.go) keep their addresses and count in
+// t3–t6; the vector registers are never allocated.
 //
 // Binary64 values live in the F registers, colors 32+n for fn: ft2–ft11
 // and fa0–fa7 are caller-saved, fs0–fs11 callee-saved; ft0 and ft1 are
@@ -176,6 +203,7 @@ var riscvRegFile = regFile{
 	callerSaved: maskOf(append(append(append(append(colorRange(riscvA0, riscvA7), colorRange(riscvT3, riscvT6)...),
 		colorRange(riscvF0+2, riscvF0+7)...), colorRange(riscvF0+10, riscvF0+17)...), colorRange(riscvF0+28, riscvF0+31)...)...),
 	atomicClobber: maskOf(riscvT3, riscvT4),
+	vectorClobber: maskOf(colorRange(riscvT3, riscvT6)...),
 	order: append(append(append(append(append(append(append(colorRange(riscvT3, riscvT6), colorRange(riscvA0, riscvA7)...),
 		colorRange(riscvS0, riscvS1)...), colorRange(riscvS2, riscvS11)...),
 		colorRange(riscvF0+2, riscvF0+7)...), colorRange(riscvF0+28, riscvF0+31)...), colorRange(riscvF0+10, riscvF0+17)...),

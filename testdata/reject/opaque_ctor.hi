@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-lang line=9 message="client uses Pos.mk of opaque Pos; its interface is mkPos, getPos"
 module reject::opaque_ctor where
   @[opaque(mkPos, getPos)]
   structure Pos where

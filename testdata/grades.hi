@@ -1,0 +1,24 @@
+module example::grades where
+  /// A leaf: its own frame and nothing allocated.
+  total fn ident (x : Int) : Int
+    stack ≤ 3, allocation ≤ 0
+    no_alloc, no_syscall, no_race
+    = x
+
+  /// One frame per call down to zero: n + 1 frames.
+  total fn depth (n : Nat) : Nat
+    termination_by n
+    decreasing_by omega
+    stack ≤ n + 1, allocation ≤ 0
+    = if n = 0 then 0 else 1 + depth (n - 1)
+
+  /// An array of n words: a length word and n elements.
+  total fn buffer (n : Nat) : Int
+    allocation ≤ 8 * n + 8
+    stack ≤ 1
+    = array_len (array_new n 0)
+
+  /// A tick charges a unit of cost and is its operand's value.
+  total fn main : Int
+    stack ≤ 5
+    = tick (ident (depth 3) + buffer 4)

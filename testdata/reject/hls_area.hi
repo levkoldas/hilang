@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-hls line=4 message="mac: the shared datapath needs 2 functional units; the area budget is 1"
 module example::hls_area where
   // A multiplier and an adder are two functional units, not one.
   @[hls(20, 1)]

@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="linear resource loc has inconsistent usage across branches (1 vs 0)"
+module kernel::capability_branch where
+  // One branch consumes the capability and the other drops it.
+  effect Atom { act : 1 cap<L> -> Int }
+  total fn run (b : Bool, 1 loc : cap<L>) : Int ! {Atom, atom<L>} = if b then perform act(loc) else 0

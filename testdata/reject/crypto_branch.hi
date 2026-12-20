@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-attest line=7 message="leak: control flow depends on a secret"
 /// Rejected by crypto-verify: the secret key decides a branch, so the
 /// running time depends on it.
 module example::crypto_branch where

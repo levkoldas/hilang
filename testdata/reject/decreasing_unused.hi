@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="decreasing_by of id proves nothing"
+module reject::decreasing_unused where
+  /// A termination proof of a function that makes no recursive call.
+  total fn id (n : Nat) : Nat
+    decreasing_by omega
+    = n

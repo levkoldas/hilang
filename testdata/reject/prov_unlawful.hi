@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-prov line=7 message="instance maxDerivations of ProvSemiring has no proved commutativity law: a theorem"
 /// A provenance semiring without its laws: semiring-law-check rejects the
 /// instance.
 module example::prov_unlawful where

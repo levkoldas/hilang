@@ -21,6 +21,8 @@ func Handlers(md *core.ModuleData) []string {
 
 // EffectLowering is the certified effect lowering of a module.
 type EffectLowering struct {
+	// Entry is the root lowered from: the entry, or "" for a library
+	// lowered from its exported functions.
 	Entry string
 	Stats core.EffectStats
 	// Native are the operations left for the platform's default handler
@@ -29,29 +31,30 @@ type EffectLowering struct {
 }
 
 // LowerEffects runs the compiler's effect lowering from the module's
-// entry (core.LowerEffects) and certifies its result: no handle and no
+// roots (core.LowerEffects: the exported functions of a separately
+// compiled library, else the entry) and certifies its result: no handle and no
 // resume remains, and every perform left is an operation of a native
 // effect, which the platform's default handler performs; every other
 // operation was resolved to its clause at compile time. The statistics
 // tell how many continuation constructors the non-tail-resumptive clauses
 // needed — the only places a continuation is reified.
 func LowerEffects(md *core.ModuleData) (EffectLowering, error) {
-	entry := backend.EntryOf(*md)
-	if entry == nil {
+	root, ok := backend.EffectRoot(*md)
+	if !ok {
 		return EffectLowering{}, fmt.Errorf("lambda: the module has no entry to lower effects from")
 	}
-	out, stats, err := core.LowerEffects(*md, entry.Name)
+	out, stats, err := core.LowerEffects(*md, root)
 	if err != nil {
 		return EffectLowering{}, err
 	}
 	native := map[string]bool{}
 	for i := range out.Decls {
 		d := &out.Decls[i]
-		if d.Kind == "effect" && slices.ContainsFunc(d.Attributes, func(a string) bool { return a == "native" }) {
+		if d.Kind == "effect" && d.HasAttr("native") {
 			native[d.Name] = true
 		}
 	}
-	res := EffectLowering{Entry: entry.Name, Stats: stats}
+	res := EffectLowering{Entry: root, Stats: stats}
 	var bad error
 	var walk func(d *core.Decl, t *core.Term)
 	walk = func(d *core.Decl, t *core.Term) {
@@ -64,7 +67,10 @@ func LowerEffects(md *core.ModuleData) (EffectLowering, error) {
 			return
 		case core.KPerform:
 			eff := core.OperationEffect(t.Name)
-			if !native[eff] && !nativeQualified(native, eff) {
+			// The built-in exception (exn<E>, `throw` of no declared
+			// effect) is native: uncaught, it exits with its value.
+			builtinThrow := eff == "" && t.Name == "throw"
+			if !builtinThrow && !native[eff] && !nativeQualified(native, eff) {
 				bad = fmt.Errorf("lambda: %s still performs %s after effect lowering", d.Name, t.Name)
 				return
 			}

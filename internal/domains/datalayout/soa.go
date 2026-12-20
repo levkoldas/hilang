@@ -68,8 +68,8 @@ func ToSoA(v *domains.View) (*core.ModuleData, []Columns, error) {
 	var order []string
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		args, ok := attr(d, "layout")
-		if !ok || !slices.Contains(args, "soa") {
+		args, ok := d.Attr("layout")
+		if !ok || args[0] != "soa" {
 			continue
 		}
 		p, err := planSoA(v, d)
@@ -267,7 +267,8 @@ func (c *soaConv) unpackable(md *core.ModuleData) map[string]*unpacked {
 		if d.Kind != "fn" || d.Body == nil {
 			continue
 		}
-		if _, ok := attr(d, "export"); ok {
+		// A function an outside caller runs keeps its parameter list.
+		if d.Exposed() {
 			continue
 		}
 		u := &unpacked{params: d.Params, split: make([]*soaPlan, len(d.Params))}

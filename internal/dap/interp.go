@@ -47,7 +47,6 @@ type interpSession struct {
 	path        string
 	src         []byte
 	decls       map[string]*syntax.Decl
-	regions     []string // the program's region declarations
 	opt         compiler.Options
 	args        []uint64
 	stopOnEntry bool
@@ -66,6 +65,9 @@ type interpSession struct {
 	modeDepth int
 	started   bool
 	finished  *exitState
+	// live are the argument words of the call the interpreter is parked
+	// at: the callee reads them when it resumes.
+	live []uint64
 }
 
 func newInterpSession(program string, src []byte, target string, modulePath []string, args []string, stopOnEntry bool) (*interpSession, error) {
@@ -100,11 +102,7 @@ func newInterpSession(program string, src []byte, target string, modulePath []st
 		funcBps:     map[string]int{},
 	}
 	for i := range f.Decls {
-		d := &f.Decls[i]
-		switch {
-		case d.Kind == syntax.DeclRegion:
-			r.regions = append(r.regions, d.Name)
-		case d.Body != nil && d.Name != "":
+		if d := &f.Decls[i]; d.Body != nil && d.Name != "" {
 			r.decls[d.Name] = d
 		}
 	}
@@ -269,11 +267,14 @@ func (r *interpSession) onCall(fn string, depth int, args []uint64) error {
 		return nil
 	}
 	st.thread = 1
+	r.mu.Lock()
+	r.live = args
+	r.mu.Unlock()
 	r.stopCh <- st
 	select {
 	case mode := <-r.resumeCh:
 		r.mu.Lock()
-		r.mode, r.modeDepth = mode, depth
+		r.mode, r.modeDepth, r.live = mode, depth, nil
 		r.mu.Unlock()
 		return nil
 	case <-r.detach:
@@ -333,23 +334,66 @@ func (r *interpSession) frame(id int) (callFrame, error) {
 	return r.stack[id-1], nil
 }
 
-// locals are a frame's runtime parameters (explicit binders with nonzero
-// multiplicity, in order) and their argument words as Int values.
-func locals(f callFrame) []variable {
-	var vars []variable
+// runtimeParams are the indexes into a frame's argument words of its
+// runtime parameters (explicit binders with nonzero multiplicity, in
+// order), by binder.
+func runtimeParams(f callFrame) []int {
+	idx := make([]int, len(f.decl.Binders))
 	i := 0
-	for _, b := range f.decl.Binders {
+	for k, b := range f.decl.Binders {
+		idx[k] = -1
 		if b.Kind != syntax.BinderExplicit || b.Mult == 0 || i >= len(f.args) {
 			continue
 		}
-		typ := ""
-		if b.Type != nil {
-			typ = b.Type.Name
-		}
-		vars = append(vars, variable{Name: b.Name, Value: strconv.FormatInt(int64(f.args[i]), 10), Type: typ})
+		idx[k] = i
 		i++
 	}
+	return idx
+}
+
+func binderType(b syntax.Binder) string {
+	if b.Type == nil {
+		return ""
+	}
+	return b.Type.Name
+}
+
+// locals are a frame's runtime parameters with their argument words as
+// values of their types.
+func locals(f callFrame) []variable {
+	var vars []variable
+	for k, i := range runtimeParams(f) {
+		if i < 0 {
+			continue
+		}
+		b := f.decl.Binders[k]
+		typ := binderType(b)
+		value := fmt.Sprintf("%#x", f.args[i])
+		if v, err := wordValue(f.args[i], typ, nil); err == nil {
+			value = v.String()
+		}
+		vars = append(vars, variable{Name: b.Name, Value: value, Type: typ})
+	}
 	return vars
+}
+
+// scope resolves a frame's variables: its runtime parameters; an erased
+// one has no value.
+func scopeOfFrame(f callFrame) scopeOf {
+	idx := runtimeParams(f)
+	return func(name string) (dval, bool, error) {
+		for k, b := range f.decl.Binders {
+			if b.Name != name {
+				continue
+			}
+			if idx[k] < 0 {
+				return dval{}, true, errors.New("erased: it has no run-time value")
+			}
+			v, err := wordValue(f.args[idx[k]], binderType(b), nil)
+			return v, true, err
+		}
+		return dval{}, false, nil
+	}
 }
 
 func (r *interpSession) scopes(id int) ([]scopeGroup, error) {
@@ -381,16 +425,14 @@ func (r *interpSession) scopes(id int) ([]scopeGroup, error) {
 	if d.Grade != nil {
 		grade = append(grade, variable{Name: "grade", Value: gradeText(d.Grade), Type: "Grade"})
 	}
-	regions := make([]variable, len(r.regions))
-	for i, name := range r.regions {
-		regions[i] = variable{Name: name, Value: "region", Type: "Region"}
-	}
 	return []scopeGroup{
 		{name: "Locals", hint: "locals", vars: locals(f)},
 		{name: "Proof", hint: "virtual", vars: proof},
 		{name: "EffectRow", hint: "virtual", vars: effects},
 		{name: "Grade", hint: "virtual", vars: grade},
-		{name: "Region", hint: "virtual", vars: regions},
+		// Every frame stands at its function's declaration, outside any
+		// lexical region.
+		{name: "Region", hint: "virtual"},
 	}, nil
 }
 
@@ -408,27 +450,67 @@ func gradeText(g *syntax.GradeExpr) string {
 	return g.Name + "(" + strings.Join(args, ",") + ")"
 }
 
-// evaluate returns the value of a variable of the stopped frame.
-func (r *interpSession) evaluate(id int, expr string) (string, error) {
+// frameID is the frame id 0 names: the innermost source function call.
+func (r *interpSession) frameID(id int) (int, error) {
+	if id != 0 {
+		return id, nil
+	}
+	_, ids := r.sourceFrames()
+	if len(ids) == 0 {
+		return 0, errors.New("the program is not stopped in a function")
+	}
+	return ids[0], nil
+}
+
+func (r *interpSession) evalIn(id int, f func(scopeOf) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if id == 0 {
-		frames, ids := r.sourceFrames()
-		if len(frames) == 0 {
-			return "", errors.New("the program is not stopped in a function")
-		}
-		id = ids[0]
-	}
-	f, err := r.frame(id)
+	id, err := r.frameID(id)
 	if err != nil {
-		return "", err
+		return err
 	}
-	for _, v := range locals(f) {
-		if v.Name == expr {
-			return v.Value, nil
+	fr, err := r.frame(id)
+	if err != nil {
+		return err
+	}
+	return f(scopeOfFrame(fr))
+}
+
+// setVariable assigns a runtime parameter of the call the interpreter is
+// parked at, before its body runs; the outer calls have read theirs.
+func (r *interpSession) setVariable(id int, name, value string) (variable, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, err := r.frameID(id)
+	if err != nil {
+		return variable{}, err
+	}
+	fr, err := r.frame(id)
+	if err != nil {
+		return variable{}, err
+	}
+	if id != len(r.stack) || r.live == nil {
+		return variable{}, fmt.Errorf("%s has started: only the parameters of the call the program is stopped at can be set", fr.decl.Name)
+	}
+	idx := runtimeParams(fr)
+	for k, b := range fr.decl.Binders {
+		if b.Name != name || idx[k] < 0 {
+			continue
 		}
+		v, err := evalString(value, scopeOfFrame(fr))
+		if err != nil {
+			return variable{}, err
+		}
+		typ := binderType(b)
+		w, err := v.word(typ)
+		if err != nil {
+			return variable{}, err
+		}
+		r.live[idx[k]], fr.args[idx[k]] = w, w
+		shown, _ := wordValue(w, typ, nil)
+		return variable{Name: name, Value: shown.String(), Type: typ}, nil
 	}
-	return "", fmt.Errorf("%q is not a variable of %s", expr, f.decl.Name)
+	return variable{}, fmt.Errorf("%s is not a runtime parameter of %s", name, fr.decl.Name)
 }
 
 // describe formats a failed run's located diagnostics.

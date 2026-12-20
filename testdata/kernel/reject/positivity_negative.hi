@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="constructor MkBad: Bad occurs negatively (to the left of an arrow) in (ω _:Bad) -> Int:"
+module kernel::positivity_negative where
+  // Bad occurs to the left of an arrow in its own constructor.
+  data Bad : Type where
+    MkBad : (Bad -> Int) -> Bad

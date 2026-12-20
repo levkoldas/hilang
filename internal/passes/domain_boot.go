@@ -143,7 +143,7 @@ func litmusRun(fn func(weakmem.Program, [][]weakmem.Instr) (any, error)) domainR
 			return domainOutcome{}, true, err
 		}
 		return perDecl(gs, func(g weakmem.Program) string { return g.Decl }, func(g weakmem.Program) (any, error) {
-			machine, err := litmusMachine(*v.Data, g)
+			machine, err := litmusMachine(v, g)
 			if err != nil {
 				return nil, err
 			}

@@ -51,22 +51,14 @@ func Variants(v *domains.View) (core.ModuleData, map[string][]string, error) {
 	return md, added, nil
 }
 
+// diverseCount is the n of d's @[diverse(n)].
 func diverseCount(d *core.Decl) (int, error) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) != "diverse" {
-			continue
-		}
-		args := domains.AttributeArgs(a)
-		if len(args) != 1 {
-			return 0, Diagnostic(d, "@[diverse(n)] takes the number of variants")
-		}
-		n, err := strconv.Atoi(args[0])
-		if err != nil || n < 1 {
-			return 0, Diagnostic(d, "@[diverse(%s)]: the number of variants must be a positive integer", args[0])
-		}
-		return n, nil
+	args, _ := d.Attr("diverse")
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 1 {
+		return 0, Diagnostic(d, "@[diverse(%s)]: the number of variants must be a positive integer", args[0])
 	}
-	return 0, Diagnostic(d, "%s has no @[diverse(n)]", d.Name)
+	return n, nil
 }
 
 // variantSource writes f and its n variants as a HILANG module.

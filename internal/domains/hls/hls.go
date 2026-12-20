@@ -15,10 +15,14 @@ package hls
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
+	"hilang/internal/domains"
 	"hilang/internal/domains/sat"
 	"hilang/internal/ir"
 )
@@ -27,9 +31,11 @@ type Unit struct {
 	Count, Latency int
 }
 
+// Node is one operation: its result's name, the operation (ops.go) and
+// its operands (inputs, constants or earlier nodes).
 type Node struct {
-	Name, Class string
-	Args        []string
+	Name, Op string
+	Args     []string
 }
 
 type Design struct {
@@ -72,8 +78,8 @@ func (d Design) preds() [][]int {
 // defined before use (the dataflow is acyclic), and outputs exist.
 func (d Design) Typecheck() error {
 	for i, n := range d.Nodes {
-		if _, ok := d.Units[n.Class]; !ok {
-			return fmt.Errorf("hls: %s: node %s uses undeclared unit %s", d.Decl, n.Name, n.Class)
+		if _, ok := d.Units[n.unit()]; !ok {
+			return fmt.Errorf("hls: %s: node %s uses undeclared unit %s", d.Decl, n.Name, n.unit())
 		}
 		for _, a := range n.Args {
 			if j, ok := d.index[a]; ok && j >= i {
@@ -114,11 +120,11 @@ func (d Design) ListSchedule() Schedule {
 	resources := make([]resource, 0, min(n, len(d.Units)))
 	length := 0
 	for i, nd := range d.Nodes {
-		c, ok := byClass[nd.Class]
+		c, ok := byClass[nd.unit()]
 		if !ok {
 			c = len(resources)
-			byClass[nd.Class] = c
-			resources = append(resources, resource{Unit: d.Units[nd.Class]})
+			byClass[nd.unit()] = c
+			resources = append(resources, resource{Unit: d.Units[nd.unit()]})
 		}
 		nodes[i].class = c
 		for _, name := range nd.Args {
@@ -260,19 +266,19 @@ func (d Design) VerifySchedule(s Schedule) error {
 	preds := d.preds()
 	use := map[string]map[int]int{}
 	for i, n := range d.Nodes {
-		u := d.Units[n.Class]
+		u := d.Units[n.unit()]
 		for _, p := range preds[i] {
-			if s.Start[i] < s.Start[p]+d.Units[d.Nodes[p].Class].Latency {
+			if s.Start[i] < s.Start[p]+d.Units[d.Nodes[p].unit()].Latency {
 				return fmt.Errorf("hls: %s: %s starts before operand %s is ready", d.Decl, n.Name, d.Nodes[p].Name)
 			}
 		}
-		if use[n.Class] == nil {
-			use[n.Class] = map[int]int{}
+		if use[n.unit()] == nil {
+			use[n.unit()] = map[int]int{}
 		}
 		for k := range u.Latency {
-			use[n.Class][s.Start[i]+k]++
-			if use[n.Class][s.Start[i]+k] > u.Count {
-				return fmt.Errorf("hls: %s: more than %d %s units busy in cycle %d", d.Decl, u.Count, n.Class, s.Start[i]+k)
+			use[n.unit()][s.Start[i]+k]++
+			if use[n.unit()][s.Start[i]+k] > u.Count {
+				return fmt.Errorf("hls: %s: more than %d %s units busy in cycle %d", d.Decl, u.Count, n.unit(), s.Start[i]+k)
 			}
 		}
 	}
@@ -287,7 +293,7 @@ func (d Design) VerifySchedule(s Schedule) error {
 func (d Design) encode(bound int) (*sat.Formula, [][]int) {
 	f := &sat.Formula{}
 	preds := d.preds()
-	lat := func(i int) int { return d.Units[d.Nodes[i].Class].Latency }
+	lat := func(i int) int { return d.Units[d.Nodes[i].unit()].Latency }
 	x := make([][]int, len(d.Nodes))
 	for i := range d.Nodes {
 		x[i] = make([]int, bound)
@@ -315,7 +321,7 @@ func (d Design) encode(bound int) (*sat.Formula, [][]int) {
 	}
 	byClass := map[string][]int{}
 	for i, n := range d.Nodes {
-		byClass[n.Class] = append(byClass[n.Class], i)
+		byClass[n.unit()] = append(byClass[n.unit()], i)
 	}
 	for class, members := range byClass {
 		u := d.Units[class]
@@ -430,7 +436,7 @@ func (d Design) Bind(s Schedule) Binding {
 	sort.SliceStable(order, func(a, c int) bool { return s.Start[order[a]] < s.Start[order[c]] })
 	freeAt := map[string][]int{}
 	for _, i := range order {
-		class := d.Nodes[i].Class
+		class := d.Nodes[i].unit()
 		inst := -1
 		for k, t := range freeAt[class] {
 			if t <= s.Start[i] {
@@ -482,7 +488,7 @@ func (d Design) lifetimes(s Schedule) (born, lastUse []int) {
 	n := len(d.Nodes)
 	born, lastUse = make([]int, n), make([]int, n)
 	for i, nd := range d.Nodes {
-		born[i] = s.Start[i] + d.Units[nd.Class].Latency
+		born[i] = s.Start[i] + d.Units[nd.unit()].Latency
 		lastUse[i] = born[i]
 		for _, o := range d.Outputs {
 			if o == nd.Name {
@@ -492,7 +498,7 @@ func (d Design) lifetimes(s Schedule) (born, lastUse []int) {
 	}
 	for i, ps := range d.preds() {
 		for _, p := range ps {
-			lastUse[p] = max(lastUse[p], s.Start[i]+d.Units[d.Nodes[i].Class].Latency-1)
+			lastUse[p] = max(lastUse[p], s.Start[i]+d.Units[d.Nodes[i].unit()].Latency-1)
 		}
 	}
 	return born, lastUse
@@ -502,10 +508,10 @@ func (d Design) lifetimes(s Schedule) (born, lastUse []int) {
 func (d Design) VerifyBinding(s Schedule, b Binding) error {
 	for i := range d.Nodes {
 		for j := i + 1; j < len(d.Nodes); j++ {
-			if d.Nodes[i].Class != d.Nodes[j].Class || b.Instance[i] != b.Instance[j] {
+			if d.Nodes[i].unit() != d.Nodes[j].unit() || b.Instance[i] != b.Instance[j] {
 				continue
 			}
-			li, lj := d.Units[d.Nodes[i].Class].Latency, d.Units[d.Nodes[j].Class].Latency
+			li, lj := d.Units[d.Nodes[i].unit()].Latency, d.Units[d.Nodes[j].unit()].Latency
 			if s.Start[i] < s.Start[j]+lj && s.Start[j] < s.Start[i]+li {
 				return fmt.Errorf("hls: %s: %s and %s share an instance while both busy", d.Decl, d.Nodes[i].Name, d.Nodes[j].Name)
 			}
@@ -544,12 +550,11 @@ func (d Design) Verilog(s Schedule, b Binding) string {
 		writeInt(i)
 		w.WriteByte(']')
 	}
-	operand := func(a string) {
+	operand := func(a string) string {
 		if j, ok := d.index[a]; ok {
-			writeReg(b.Registers[j])
-		} else {
-			w.WriteString(a)
+			return "r[" + strconv.Itoa(b.Registers[j]) + "]"
 		}
+		return a
 	}
 	w.WriteString("module ")
 	w.WriteString(verilogModuleName.Replace(d.Decl))
@@ -581,7 +586,7 @@ func (d Design) Verilog(s Schedule, b Binding) string {
 		first := make(map[int]int, min(len(d.Nodes), s.Latency))
 		next := make([]int, len(d.Nodes))
 		for i := len(d.Nodes) - 1; i >= 0; i-- {
-			end := s.Start[i] + d.Units[d.Nodes[i].Class].Latency - 1
+			end := s.Start[i] + d.Units[d.Nodes[i].unit()].Latency - 1
 			if end >= 0 && end < s.Latency {
 				next[i], first[end] = first[end], i+1
 			}
@@ -593,30 +598,14 @@ func (d Design) Verilog(s Schedule, b Binding) string {
 			for link := first[c]; link != 0; link = next[link-1] {
 				i := link - 1
 				n := &d.Nodes[i]
-				op := byte('+')
-				switch n.Class {
-				case "sub":
-					op = '-'
-				case "mul":
-					op = '*'
-				case "and":
-					op = '&'
-				case "or":
-					op = '|'
-				case "xor":
-					op = '^'
-				}
 				w.WriteString("        ")
 				writeReg(b.Registers[i])
 				w.WriteString(" <= ")
+				args := make([]string, len(n.Args))
 				for j, a := range n.Args {
-					if j != 0 {
-						w.WriteByte(' ')
-						w.WriteByte(op)
-						w.WriteByte(' ')
-					}
-					operand(a)
+					args[j] = operand(a)
 				}
+				w.WriteString(verilogExpr(n.Op, args))
 				w.WriteString(";\n")
 			}
 			w.WriteString("      end\n")
@@ -627,7 +616,7 @@ func (d Design) Verilog(s Schedule, b Binding) string {
 		w.WriteString("  assign out_")
 		w.WriteString(o)
 		w.WriteString(" = ")
-		operand(o)
+		w.WriteString(operand(o))
 		w.WriteString(";\n")
 	}
 	w.WriteString("endmodule\n")
@@ -637,8 +626,14 @@ func (d Design) Verilog(s Schedule, b Binding) string {
 // Scheduled is the design's verified schedule and binding: the list
 // schedule, or, when it misses the latency budget, a schedule within the
 // budget found by SAT. ok is false when no schedule meets the budget; the
-// list schedule is returned then.
-func (d Design) Scheduled() (s Schedule, b Binding, ok bool, err error) {
+// list schedule is returned then. The result is computed once per design.
+func (d Design) Scheduled() (Schedule, Binding, bool, error) {
+	e := d.synthesis()
+	e.once.Do(func() { e.s, e.b, e.ok, e.err = d.schedule() })
+	return e.s, e.b, e.ok, e.err
+}
+
+func (d Design) schedule() (s Schedule, b Binding, ok bool, err error) {
 	s = d.ListSchedule()
 	if d.Latency > 0 && s.Latency > d.Latency {
 		within, found := d.ScheduleWithin(d.Latency)
@@ -667,7 +662,7 @@ func (d Design) ScheduleWithin(bound int) (Schedule, bool) {
 		for c, lit := range x[i] {
 			if model[lit] {
 				s.Start[i] = c
-				s.Latency = max(s.Latency, c+d.Units[d.Nodes[i].Class].Latency)
+				s.Latency = max(s.Latency, c+d.Units[d.Nodes[i].unit()].Latency)
 				break
 			}
 		}
@@ -680,13 +675,135 @@ func (d Design) Instances(b Binding) int {
 	seen := map[string]map[int]bool{}
 	n := 0
 	for i, nd := range d.Nodes {
-		if seen[nd.Class] == nil {
-			seen[nd.Class] = map[int]bool{}
+		if seen[nd.unit()] == nil {
+			seen[nd.unit()] = map[int]bool{}
 		}
-		if !seen[nd.Class][b.Instance[i]] {
-			seen[nd.Class][b.Instance[i]] = true
+		if !seen[nd.unit()][b.Instance[i]] {
+			seen[nd.unit()][b.Instance[i]] = true
 			n++
 		}
 	}
 	return n
+}
+
+// Timing types the design's operations in time ("time-affine-typecheck",
+// after Dahlia's time-sensitive affine types): with every unit fixed-
+// latency, each value has a static earliest cycle (ASAP over the dataflow,
+// resources aside) and, under a latency budget, a latest one (ALAP); a
+// value whose window is empty cannot be computed in time, whatever the
+// resources, and is rejected at its operation. It returns the critical
+// path and the summed slack of the windows.
+func (d Design) Timing() (critical, slack int, err error) {
+	preds := d.preds()
+	done := make([]int, len(d.Nodes))
+	for i, n := range d.Nodes {
+		start := 0
+		for _, p := range preds[i] {
+			start = max(start, done[p])
+		}
+		done[i] = start + d.Units[n.unit()].Latency
+		critical = max(critical, done[i])
+	}
+	if d.Latency == 0 {
+		return critical, 0, nil
+	}
+	latest := make([]int, len(d.Nodes)) // latest completion cycle
+	for i := range latest {
+		latest[i] = d.Latency
+	}
+	for i := len(d.Nodes) - 1; i >= 0; i-- {
+		begin := latest[i] - d.Units[d.Nodes[i].unit()].Latency
+		if latest[i] < done[i] {
+			return critical, 0, domains.Diagnostic(DiagCode, d.Spans[d.Nodes[i].Name], "%s: this operation completes at cycle %d at the earliest, after the latency budget of %d cycles", d.Decl, done[i], d.Latency)
+		}
+		slack += latest[i] - done[i]
+		for _, p := range preds[i] {
+			latest[p] = min(latest[p], begin)
+		}
+	}
+	return critical, slack, nil
+}
+
+// fingerprint identifies a design by everything synthesis reads.
+func (d Design) fingerprint() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%d|%d|", d.Decl, d.Latency, d.Area)
+	for _, c := range slices.Sorted(maps.Keys(d.Units)) {
+		fmt.Fprintf(&b, "%s=%d/%d,", c, d.Units[c].Count, d.Units[c].Latency)
+	}
+	for _, n := range d.Nodes {
+		b.WriteString(n.Name + "=" + n.Op + "(" + strings.Join(n.Args, ",") + ");")
+	}
+	for _, c := range slices.Sorted(maps.Keys(d.Consts)) {
+		fmt.Fprintf(&b, "%s=%d;", c, d.Consts[c])
+	}
+	b.WriteString(strings.Join(d.Outputs, ","))
+	return b.String()
+}
+
+// synthesis is the verified result of synthesizing one design, computed
+// once however many passes and emitters ask for it.
+type synthesis struct {
+	once    sync.Once
+	s       Schedule
+	b       Binding
+	ok      bool
+	err     error
+	rtlOnce sync.Once
+	rtl     string
+	rtlErr  error
+	satOnce sync.Once
+	sat     SATCertificate
+	satErr  error
+}
+
+var (
+	synthMu    sync.Mutex
+	synthCache = map[string]*synthesis{}
+)
+
+// maxCached bounds the synthesis cache; it is cleared when full.
+const maxCached = 1024
+
+func (d Design) synthesis() *synthesis {
+	key := d.fingerprint()
+	synthMu.Lock()
+	defer synthMu.Unlock()
+	e := synthCache[key]
+	if e == nil {
+		if len(synthCache) >= maxCached {
+			clear(synthCache)
+		}
+		e = &synthesis{}
+		synthCache[key] = e
+	}
+	return e
+}
+
+// VerifiedVerilog is the design's RTL ("rtl-emit"), emitted from its
+// verified schedule and binding and simulated against the dataflow and the
+// function; ok is false when no schedule meets the latency budget.
+func (d Design) VerifiedVerilog() (src string, ok bool, err error) {
+	s, b, ok, err := d.Scheduled()
+	if err != nil || !ok {
+		return "", ok, err
+	}
+	e := d.synthesis()
+	e.rtlOnce.Do(func() {
+		e.rtl = d.Verilog(s, b)
+		e.rtlErr = d.CheckVerilog(e.rtl)
+	})
+	return e.rtl, true, e.rtlErr
+}
+
+// SATValidated is ValidateWithSAT of the design's schedule, computed once
+// per design; ok is false when no schedule meets the latency budget.
+func (d Design) SATValidated() (cert SATCertificate, latency int, ok bool, err error) {
+	s, _, ok, err := d.Scheduled()
+	if err != nil || !ok {
+		return SATCertificate{}, s.Latency, ok, err
+	}
+	e := d.synthesis()
+	e.satOnce.Do(func() { e.sat, e.satErr = d.ValidateWithSAT(s) })
+	return e.sat, s.Latency, true, e.satErr
 }

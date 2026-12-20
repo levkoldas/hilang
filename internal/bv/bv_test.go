@@ -1,7 +1,9 @@
 package bv
 
 import (
+	"math/bits"
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -283,5 +285,170 @@ func TestSharedBDDOperandsKeepExactBudget(t *testing.T) {
 		if !ProveEqual(expr, Const(0), 194) || ProveEqual(expr, Const(0), 193) {
 			t.Fatal("repeated AND changed the proof's 194-node budget")
 		}
+	}
+}
+
+// evalWord evaluates the BDD word w of an expression on concrete inputs:
+// variable i*stride+v is bit i of input v.
+func (d *bdd) evalWord(w *[64]int, in []uint64) uint64 {
+	var out uint64
+	for bit, id := range w {
+		for id >= 2 {
+			n := &d.nodes[id]
+			if in[n.variable%d.stride]>>(n.variable/d.stride)&1 != 0 {
+				id = n.hi
+			} else {
+				id = n.lo
+			}
+		}
+		out |= uint64(id) << bit
+	}
+	return out
+}
+
+// Every operator's BDD encoding computes exactly what Eval computes, on
+// variable operands: exhaustively over the 5-bit two's-complement values
+// (sign-extended to 64 bits, 4 bits for three operands) and on random and
+// boundary 64-bit words. Products take one constant operand (the BDD of a
+// product of two variables is exponential); constants range over small,
+// negative, power-of-two and random words.
+func TestBDDEncodingMatchesEval(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 9))
+	x, y, z := Var(0), Var(1), Var(2)
+	consts := []uint64{0, 1, 2, 3, 7, 10, 1 << 62, 1 << 63, ^uint64(0), ^uint64(2), 0x5555555555555555}
+	for range 4 {
+		consts = append(consts, r.Uint64())
+	}
+	exprs := []*Expr{
+		Bin("add", x, y), Bin("sub", x, y), Bin("and", x, y), Bin("or", x, y), Bin("xor", x, y), Not(x),
+		Bin("sub", x, x), Bin("sub", Const(0), x), Bin("sub", x, Const(0)),
+		Set("eq", x, y), Set("ne", x, y), Set("lt", x, y), Set("le", x, y), Set("gt", x, y), Set("ge", x, y),
+		Select(x, y, z), Select(Set("lt", x, y), Bin("sub", x, y), Bin("sub", y, x)),
+	}
+	for n := range uint64(64) {
+		exprs = append(exprs, Shift("shl", x, n), Shift("sar", x, n))
+	}
+	for i, c := range consts {
+		exprs = append(exprs, Bin("sub", x, Const(c)), Bin("sub", Const(c), x),
+			Set("lt", x, Const(c)), Set("eq", Bin("sub", x, Const(c)), Const(0)))
+		if i < 8 { // a product's BDD grows with its multiplier's set bits
+			exprs = append(exprs, Bin("mul", x, Const(c)))
+		}
+	}
+	// The high word's BDD is exponential unless the multiplier is small
+	// and positive (its sign extension adds 64 partial products).
+	for _, c := range []uint64{0, 1, 2, 3, 1 << 62} {
+		exprs = append(exprs, MulHi(x, Const(c)), MulHi(Const(c), x), UMulHi(x, Const(c)))
+	}
+	var small []uint64
+	for v := int64(-16); v < 16; v++ {
+		small = append(small, uint64(v))
+	}
+	words := []uint64{0, 1, ^uint64(0), 1 << 63, 1<<63 - 1, 0x5555555555555555}
+	for range 64 {
+		words = append(words, r.Uint64())
+	}
+	for _, e := range exprs {
+		d := new(bdd)
+		d.reset(3, 1<<22)
+		w, ok := d.build(e)
+		if !ok {
+			t.Fatalf("op %d: no BDD within the budget", e.op)
+		}
+		check := func(in []uint64) {
+			if got, want := d.evalWord(w, in), Eval(e, in); got != want {
+				t.Fatalf("op %d on %#x: the BDD computes %#x, Eval %#x", e.op, in, got, want)
+			}
+		}
+		in := make([]uint64, 3)
+		dom := small
+		if e.op == opSelectNZ {
+			dom = small[8:24]
+		}
+		for _, a := range dom {
+			for _, b := range dom {
+				in[0], in[1] = a, b
+				if e.op != opSelectNZ {
+					check(in)
+					continue
+				}
+				for _, c := range dom {
+					in[2] = c
+					check(in)
+				}
+			}
+		}
+		for _, a := range words {
+			for k := range 8 {
+				in[0], in[1], in[2] = a, words[(k*7+int(a%13))%len(words)], words[k]
+				check(in)
+			}
+		}
+	}
+	// Subtraction is two's-complement subtraction on variables.
+	if !ProveEqual(Bin("sub", x, y), Bin("add", x, Bin("add", Not(y), Const(1))), ClaimLimit) ||
+		!ProveEqual(Bin("sub", x, Const(0)), x, ClaimLimit) ||
+		!ProveEqual(Set("eq", Bin("sub", x, y), Const(0)), Set("eq", x, y), ClaimLimit) {
+		t.Fatal("subtraction is not two's-complement subtraction")
+	}
+}
+
+// Neither the ring normal form nor the BDD proves a false equality: every
+// pair of random expressions Equivalent accepts agrees on random words.
+func TestEquivalentNeverClaimsFalseEquality(t *testing.T) {
+	r := rand.New(rand.NewPCG(17, 5))
+	inputs := make([][]uint64, 48)
+	for i := range inputs {
+		inputs[i] = []uint64{r.Uint64(), r.Uint64() >> r.IntN(64)}
+	}
+	inputs[0], inputs[1] = []uint64{0, 0}, []uint64{^uint64(0), 1 << 63}
+	proved := 0
+	for range 3000 {
+		left, right := randomExpr(r, 3), randomExpr(r, 3)
+		relation, ok := Equivalent(left, right, 1<<16)
+		if !ok {
+			continue
+		}
+		proved++
+		for _, in := range inputs {
+			if Eval(left, in) != Eval(right, in) {
+				t.Fatalf("%s proved %s = %s, but they differ on %#x", relation, exprString(left), exprString(right), in)
+			}
+		}
+	}
+	if proved == 0 {
+		t.Fatal("no random pair was proved equal")
+	}
+}
+
+// Ctz's BDD agrees with its evaluation: ctz(x | 1) is 0, ctz(x << 3) is
+// at least 3, and ctz(x) differs from popcount-free guesses.
+func TestCtzProofs(t *testing.T) {
+	x := Var(0)
+	if _, ok := Equivalent(Ctz(Bin("or", x, Const(1))), Const(0), ClaimLimit); !ok {
+		t.Fatal("ctz(x|1) = 0 not proved")
+	}
+	if _, ok := Equivalent(Ctz(Bin("or", x, Const(2))), Const(0), ClaimLimit); ok {
+		t.Fatal("ctz(x|2) = 0 proved")
+	}
+	if _, ok := Equivalent(Ctz(Const(0)), Const(64), ClaimLimit); !ok {
+		t.Fatal("ctz(0) = 64 not proved")
+	}
+	// ctz(x << 3) = min(ctz(x) + 3, 64) for x ≠ 0 shifted out; as a
+	// select over the shifted value being zero.
+	shifted := Shift("shl", x, 3)
+	want := Select(Set("eq", shifted, Const(0)), Const(64), Bin("add", Ctz(x), Const(3)))
+	if _, ok := Equivalent(Ctz(shifted), want, ClaimLimit); !ok {
+		t.Fatal("ctz(x<<3) not proved")
+	}
+	for _, v := range []uint64{0, 1, 2, 8, 1 << 63, 0xf0} {
+		if got := Eval(Ctz(x), []uint64{v}); got != uint64(bits.TrailingZeros64(v)) {
+			t.Fatalf("Eval ctz(%#x) = %d", v, got)
+		}
+	}
+	enc := Ctz(Bin("or", x, Const(1))).Encode()
+	d, err := Decode(enc)
+	if err != nil || !slices.Equal(d.Encode(), enc) {
+		t.Fatalf("round trip: %v", err)
 	}
 }

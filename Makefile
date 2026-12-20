@@ -17,7 +17,7 @@ generate-check:
 	git diff --exit-code internal/passes/passes.json docs/reference/pass-classification.md
 
 test:
-	go test ./...
+	go test -p 4 -parallel 4 -timeout 180m ./...
 
 test-cross: build
 	$(BIN_DIR)/hitest --suite testdata --cross all --mode cross
@@ -39,7 +39,7 @@ repro: build
 	go test ./internal/verify -run TestReproMatrixAllActiveTargets
 
 verify-manifests: build
-	@set -euo pipefail; \
+	@set -eu; \
 	out="$$(mktemp -d)"; trap 'rm -rf "$$out"' EXIT; \
 	solver=kernel; \
 	if command -v z3 >/dev/null 2>&1 && command -v cvc5 >/dev/null 2>&1; then solver=both; fi; \

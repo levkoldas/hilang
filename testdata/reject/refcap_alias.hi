@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-lang line=10 message="twice: buf is iso, but a path uses it 2 times (an iso is transferred, never aliased)"
 module reject::refcap_alias where
   @[open] import std::refcap
 

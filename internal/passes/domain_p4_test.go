@@ -1,6 +1,7 @@
 package passes
 
 import (
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +20,16 @@ func TestSwitchMarketPasses(t *testing.T) {
 	// The rate register counts 0..3 allowed packets.
 	if n, _ := arts.get("stateful-packet-verify").items[0].get("result").get("register_states").uintValue(); n != 4 {
 		t.Fatalf("register states %d", n)
+	}
+	// The verified switch lowers to P4 checked by p4test, or recorded as
+	// skipped when p4test is not installed.
+	ext := arts.get("whole-switch-verify").items[0].get("result").get("external")
+	want := "skipped"
+	if _, err := exec.LookPath("p4test"); err == nil {
+		want = "passed"
+	}
+	if ext.get("tool").text != "p4test" || ext.get("status").text != want {
+		t.Fatalf("external validation %+v, want p4test %s", ext, want)
 	}
 }
 
@@ -41,11 +52,11 @@ func TestEmitP4(t *testing.T) {
 			t.Fatalf("no %q in\n%s", want, src)
 		}
 	}
-	if err := p4.ValidateP4(src); err != nil {
+	if _, err := p4.ValidateP4(src); err != nil {
 		t.Fatal(err)
 	}
 	broken := strings.Replace(src, "default_action = a_allow();", "default_action = a_missing();", 1)
-	if err := p4.ValidateP4(broken); err == nil {
+	if _, err := p4.ValidateP4(broken); err == nil {
 		t.Fatal("the validator accepts a table with an undeclared action")
 	}
 }

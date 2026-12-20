@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-grammar line=10 message="runs does not accept the sentence \"b a\""
 /// A sentence the grammar does not derive: intrinsic-parser-verify
 /// rejects it.
 module example::grammar_sentence where

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-sparse line=5 message="firstOrZero violates permute on [58 69 24 50 92 68 -14]: 68, want 58"
 module reject::metamorphic_violation where
   @[open] import std::list
 

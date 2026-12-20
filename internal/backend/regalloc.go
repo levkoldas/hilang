@@ -382,7 +382,10 @@ func (a *allocator) assignClasses() {
 		b := &a.fn.Blocks[bi]
 		for ii := range b.Insts {
 			inst := &b.Insts[ii]
-			callee := a.sigs[inst.Target]
+			var callee Signature
+			if isCall(inst.Op) {
+				callee, _ = callSig(a.sigs, inst)
+			}
 			if d := a.nodeOf(inst.Dst); d >= 0 {
 				if inst.Op != OpLoad {
 					loadOnly[d] = false
@@ -392,7 +395,7 @@ func (a *allocator) assignClasses() {
 					movOnly[d] = false
 				case floatResult(inst.Op),
 					inst.Op == OpLoadParam && a.fn.paramClass(inst.B.Imm) == ClassFloat,
-					inst.Op == OpCall && callee.Result == ClassFloat:
+					isCall(inst.Op) && callee.Result == ClassFloat:
 					direct[d], movOnly[d] = true, false
 				case inst.Op == OpMov:
 					if s := a.nodeOf(inst.A); s >= 0 {
@@ -402,7 +405,10 @@ func (a *allocator) assignClasses() {
 					ok[d], movOnly[d] = false, false
 				}
 			}
-			if inst.Op == OpCall {
+			if isCall(inst.Op) {
+				if n := a.nodeOf(inst.A); n >= 0 {
+					ok[n] = false // an indirect call's code address
+				}
 				for i := range inst.Args {
 					n := a.nodeOf(inst.Args[i])
 					switch {
@@ -476,7 +482,7 @@ func (a *allocator) clobberOf(inst *Inst) uint64 { return clobberMask(a.rf, inst
 // clobberMask returns the colors of rf that inst destroys.
 func clobberMask(rf *regFile, inst *Inst) uint64 {
 	switch inst.Op {
-	case OpCall:
+	case OpCall, OpCallIndirect:
 		return rf.callerSaved
 	case OpDiv, OpMod, OpMulHi, OpUMulHi:
 		return rf.divClobber
@@ -697,7 +703,7 @@ func (a *allocator) build(c *cfgInfo) {
 		}
 		switch b.Term.Kind {
 		case TermReturn:
-			a.hint(a.nodeOf(b.Term.Value), a.rf.resultColor(a.fn.Result))
+			a.hint(a.nodeOf(b.Term.Value), a.rf.resultColor(a.fn.Signature()))
 		case TermExit:
 			a.hint(a.nodeOf(b.Term.Value), a.rf.retColor)
 		}
@@ -729,6 +735,19 @@ func (a *allocator) build(c *cfgInfo) {
 			}
 			a.hintInst(inst, d)
 			forEachUse(inst, touch)
+			if inst.Op == OpCallIndirect {
+				// The code address must survive the argument moves the
+				// call makes: never in one of its argument registers.
+				if n := a.nodeOf(inst.A); n >= 0 {
+					sig, _ := callSig(a.sigs, inst)
+					var buf [16]int
+					for _, loc := range a.rf.argLocs(buf[:0], sig) {
+						if loc >= 0 {
+							a.forbidden[n] |= 1 << loc
+						}
+					}
+				}
+			}
 		}
 	}
 	if a.edgeLog != nil {
@@ -752,15 +771,15 @@ func (a *allocator) hintInst(inst *Inst, d int) {
 	case OpLoadParam:
 		if i := int(inst.B.Imm); i < len(a.fn.Params) {
 			var buf [16]int
-			if loc := rf.argLocs(buf[:0], a.fn.Params[:i+1])[i]; loc >= 0 {
+			if loc := rf.argLocs(buf[:0], a.fn.Signature())[i]; loc >= 0 {
 				a.hint(d, loc)
 			}
 		}
-	case OpCall:
-		callee := a.sigs[inst.Target]
-		a.hint(d, rf.resultColor(callee.Result))
+	case OpCall, OpCallIndirect:
+		callee, _ := callSig(a.sigs, inst)
+		a.hint(d, rf.resultColor(callee))
 		var buf [16]int
-		for i, loc := range rf.argLocs(buf[:0], callee.Params) {
+		for i, loc := range rf.argLocs(buf[:0], callee) {
 			if loc >= 0 && i < len(inst.Args) {
 				a.hint(a.nodeOf(inst.Args[i]), loc)
 			}

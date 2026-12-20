@@ -19,9 +19,11 @@ import (
 // rendering (Formula.String of a canonFormula, choices.md C7), which is
 // what certificates are bound to. decodeFormula is the inverse of that
 // rendering: it accepts exactly the canonical notation (∧ ∨ ¬, the
-// comparisons ≤ < = ≠ ≥ >, + - * over integer literals and atoms) and is
+// comparisons ≤ < = ≠ ≥ >, + - * over integer literals and atoms, and
+// quantifiers (∀ %d ∈ [lo, hi], φ) with -∞ or ∞ for an absent end) and is
 // never given source text; source formulas reach the kernel as syntax
-// trees (formula.go).
+// trees (formula.go). A decoded formula is well scoped (checkScopes), and
+// its Float operations on literals are evaluated (floats.go floatApp).
 func decodeFormula(text string) (*Formula, error) {
 	p := &formulaParser{src: text}
 	p.next()
@@ -31,6 +33,9 @@ func decodeFormula(text string) (*Formula, error) {
 	}
 	if p.tok.kind != tokEOF {
 		return nil, fmt.Errorf("core: trailing formula input %q", p.tok.text)
+	}
+	if err := checkScopes(f, 0); err != nil {
+		return nil, err
 	}
 	return f, nil
 }
@@ -90,8 +95,9 @@ func (p *formulaParser) next() {
 			p.pos += n
 		}
 		p.tok = formulaToken{kind: tokNum, text: p.src[start:p.pos]}
-	case unicode.IsLetter(r) || r == '_' || r == '$':
+	case unicode.IsLetter(r) || r == '_' || r == '$' || r == '%':
 		start := p.pos
+		p.pos += size // the start, which a quantified variable's % does not continue
 		for p.pos < len(p.src) {
 			r, n := utf8.DecodeRuneInString(p.src[p.pos:])
 			if unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_'$?!.:", r) {
@@ -122,36 +128,47 @@ func (p *formulaParser) eat(text string) bool {
 	return false
 }
 
+// or parses a disjunction; a chain a ∨ b ∨ c is one disjunction of its
+// operands, as Formula.String renders one (a nested one is parenthesized).
 func (p *formulaParser) or() (*Formula, error) {
 	left, err := p.and()
 	if err != nil {
 		return nil, err
 	}
+	if !(p.tok.kind == tokOp && p.tok.text == "∨") {
+		return left, nil
+	}
+	f := &Formula{Kind: FormOr, Args: []*Formula{left}}
 	for p.tok.kind == tokOp && p.tok.text == "∨" {
 		p.next()
 		right, err := p.and()
 		if err != nil {
 			return nil, err
 		}
-		left = &Formula{Kind: FormOr, Args: []*Formula{left, right}}
+		f.Args = append(f.Args, right)
 	}
-	return left, nil
+	return f, nil
 }
 
+// and parses a conjunction, a chain as one conjunction like or.
 func (p *formulaParser) and() (*Formula, error) {
 	left, err := p.unary()
 	if err != nil {
 		return nil, err
 	}
+	if !(p.tok.kind == tokOp && p.tok.text == "∧") {
+		return left, nil
+	}
+	f := &Formula{Kind: FormAnd, Args: []*Formula{left}}
 	for p.tok.kind == tokOp && p.tok.text == "∧" {
 		p.next()
 		right, err := p.unary()
 		if err != nil {
 			return nil, err
 		}
-		left = &Formula{Kind: FormAnd, Args: []*Formula{left, right}}
+		f.Args = append(f.Args, right)
 	}
-	return left, nil
+	return f, nil
 }
 
 func (p *formulaParser) unary() (*Formula, error) {
@@ -176,6 +193,9 @@ func (p *formulaParser) unary() (*Formula, error) {
 		p.pos, p.tok = pos, tok
 		return p.atom()
 	}
+	if p.tok.kind == tokOp && (p.tok.text == "∀" || p.tok.text == "∃") {
+		return p.quantifier()
+	}
 	if p.tok.kind == tokIdent {
 		switch p.tok.text {
 		case "true":
@@ -187,6 +207,53 @@ func (p *formulaParser) unary() (*Formula, error) {
 		}
 	}
 	return p.atom()
+}
+
+// quantifier parses `∀ x ∈ [lo, hi], φ` (∃ alike), with -∞ or ∞ for an
+// absent end; the body extends as far as possible.
+func (p *formulaParser) quantifier() (*Formula, error) {
+	q := &Formula{Kind: FormForall}
+	if p.tok.text == "∃" {
+		q.Kind = FormExists
+	}
+	p.next()
+	if p.tok.kind != tokIdent {
+		return nil, fmt.Errorf("core: expected the quantified variable, found %q", p.tok.text)
+	}
+	q.Var = p.tok.text
+	p.next()
+	if !p.eat("∈") || !p.eat("[") {
+		return nil, errors.New("core: a quantifier ranges over [lo, hi]")
+	}
+	end := func(infinite string) (*LinExpr, error) {
+		if infinite == "-∞" && p.tok.text == "-" && strings.HasPrefix(strings.TrimLeft(p.src[p.pos:], " "), "∞") {
+			p.next()
+		}
+		if p.eat("∞") {
+			return nil, nil
+		}
+		l := &LinExpr{}
+		return l, p.lin(l, 1)
+	}
+	var err error
+	if q.Left, err = end("-∞"); err != nil {
+		return nil, err
+	}
+	if !p.eat(",") {
+		return nil, errors.New("core: a quantifier ranges over [lo, hi]")
+	}
+	if q.Right, err = end("∞"); err != nil {
+		return nil, err
+	}
+	if !p.eat("]") || !p.eat(",") {
+		return nil, errors.New("core: a quantifier ranges over [lo, hi]")
+	}
+	body, err := p.or()
+	if err != nil {
+		return nil, err
+	}
+	q.Args = []*Formula{body}
+	return q, nil
 }
 
 func (p *formulaParser) atom() (*Formula, error) {
@@ -311,23 +378,20 @@ func (p *formulaParser) factor() (*LinExpr, error) {
 		}
 		return f, negateLin(f)
 	}
-	name, err := p.atomName()
-	if err != nil {
-		return nil, err
-	}
-	return linAtom(name), nil
+	return p.atomTerm()
 }
 
-// atomName parses a variable or an application f(a, …) whose arguments
-// are polynomials; the application's key renders them canonically.
-func (p *formulaParser) atomName() (string, error) {
+// atomTerm parses a variable or an application f(a, …) whose arguments
+// are polynomials; the application's key renders them canonically. An
+// application of a Float operation is evaluated as floatApp evaluates it.
+func (p *formulaParser) atomTerm() (*LinExpr, error) {
 	if p.tok.kind != tokIdent {
-		return "", fmt.Errorf("core: expected arithmetic atom, found %q", p.tok.text)
+		return nil, fmt.Errorf("core: expected arithmetic atom, found %q", p.tok.text)
 	}
 	name := p.tok.text
 	p.next()
 	if p.tok.kind != tokLParen {
-		return name, nil
+		return linAtom(name), nil
 	}
 	p.next()
 	var args []*LinExpr
@@ -335,7 +399,7 @@ func (p *formulaParser) atomName() (string, error) {
 		for {
 			a := &LinExpr{}
 			if err := p.lin(a, 1); err != nil {
-				return "", err
+				return nil, err
 			}
 			args = append(args, a)
 			if p.tok.kind == tokOp && p.tok.text == "," {
@@ -346,9 +410,12 @@ func (p *formulaParser) atomName() (string, error) {
 		}
 	}
 	if !p.eat(")") {
-		return "", errors.New("core: unclosed application in formula")
+		return nil, errors.New("core: unclosed application in formula")
 	}
-	return appKey(name, args), nil
+	if isFloatHead(name) {
+		return floatApp(name, args...), nil
+	}
+	return linAtom(appKey(name, args)), nil
 }
 
 func parseNum(s string) (int64, error) {
@@ -391,6 +458,12 @@ func negateFormula(f *Formula) *Formula {
 			args = append(args, negateFormula(a))
 		}
 		return &Formula{Kind: FormAnd, Args: args}
+	case FormForall, FormExists:
+		kind := FormExists
+		if f.Kind == FormExists {
+			kind = FormForall
+		}
+		return &Formula{Kind: kind, Var: f.Var, Left: f.Left, Right: f.Right, Args: []*Formula{negateFormula(f.Args[0])}, Span: f.Span}
 	default:
 		var comp CompOp
 		switch f.Comp {
@@ -409,110 +482,23 @@ func negateFormula(f *Formula) *Formula {
 		}
 		out := *f
 		out.Comp = comp
+		out.Text = "" // the source spelling is the unnegated atom's
 		return &out
 	}
 }
 
-// maxBranches bounds the disjunctive normal form of a negated goal; a
-// goal whose refutation would need more cases is not decided in-process.
-const maxBranches = 64
-
 const refinementRowBudget = 4096
 
-// dnfPlan counts cases before expanding them. Nodes are in preorder, so
-// end skips a subtree and cases selects a disjunct without building
-// intermediate Cartesian products.
-type dnfPlan []dnfNode
-
-type dnfNode struct {
-	left, right *LinExpr
-	row, alt    *irow // the normalized row(s), exact
-	end         int
-	cases       uint8 // at most maxBranches
-	kind        LogicOp
-	comp        CompOp
-	normalized  bool
-}
-
-func (p dnfPlan) add(f *Formula) (dnfPlan, error) {
-	i := len(p)
-	p = append(p, dnfNode{kind: f.Kind, comp: f.Comp, left: f.Left, right: f.Right})
-	count := 1
-	switch f.Kind {
-	case FormFalse:
-		count = 0
-	case FormAnd, FormOr:
-		if f.Kind == FormOr {
-			count = 0
-		}
-		for _, a := range f.Args {
-			child := len(p)
-			var err error
-			p, err = p.add(a)
-			if err != nil {
-				return nil, err
-			}
-			n := int(p[child].cases)
-			if f.Kind == FormOr {
-				count += n
-			} else {
-				count *= n
-				if count > maxBranches {
-					return nil, errors.New("core: formula has too many disjunctive cases")
-				}
-			}
-		}
+// atomRows turns an atom other than a disequality into rows Σ c·a + c₀ ≤ 0
+// in exact arithmetic (a row's constant may lie outside int64:
+// x < −9223372036854775807 is x + 2^63 ≤ 0); an equality gives two rows.
+// A strict comparison is tightened over ℤ (a < b is a − b + 1 ≤ 0).
+func atomRows(f *Formula) ([]*irow, error) {
+	if f.Left == nil || f.Right == nil {
+		return nil, errors.New("core: malformed atom")
 	}
-	if count > maxBranches {
-		return nil, errors.New("core: formula has too many disjunctive cases")
-	}
-	p[i].end, p[i].cases = len(p), uint8(count)
-	return p, nil
-}
-
-// branch appends the atoms in case k in certificate order.
-func (p dnfPlan) branch(dst []int, n, k int) []int {
-	v := &p[n]
-	switch v.kind {
-	case FormTrue, FormFalse:
-	case FormOr:
-		for j := n + 1; j < v.end; j = p[j].end {
-			c := int(p[j].cases)
-			if k < c {
-				return p.branch(dst, j, k)
-			}
-			k -= c
-		}
-	case FormAnd:
-		// Earlier operands vary more slowly. Every child in a
-		// reachable conjunction has a nonzero case count.
-		stride := int(v.cases)
-		for j := n + 1; j < v.end; j = p[j].end {
-			if c := int(p[j].cases); c == 1 {
-				dst = p.branch(dst, j, 0)
-			} else {
-				stride /= c
-				dst = p.branch(dst, j, k/stride)
-				k %= stride
-			}
-		}
-	default:
-		dst = append(dst, n)
-	}
-	return dst
-}
-
-// normalize turns an atom into rows Σ c·a + c₀ ≤ 0 in exact arithmetic
-// (a row's constant may lie outside int64: x < −9223372036854775807 is
-// x + 2^63 ≤ 0). Each row is immutable and shared by every case
-// containing the atom: an equality gives two rows, a disequality one of
-// two alternatives.
-func (n *dnfNode) normalize() error {
-	if n.left == nil || n.right == nil {
-		return errors.New("core: malformed atom")
-	}
-	d := bigRow(n.left) // left − right
-	sub := bigRow(n.right)
+	d := bigRow(f.Left) // left − right
+	sub := bigRow(f.Right)
 	for k, x := range sub.coef {
 		v := new(big.Int).Sub(bigCoef(d, k), x)
 		if v.Sign() == 0 {
@@ -523,31 +509,22 @@ func (n *dnfNode) normalize() error {
 	}
 	d.c = new(big.Int).Sub(d.c, sub.c)
 	one := big.NewInt(1)
-	switch n.comp {
+	switch f.Comp {
 	case CompLe:
-		n.row = d
+		return []*irow{d}, nil
 	case CompLt:
 		d.c.Add(d.c, one)
-		n.row = d
+		return []*irow{d}, nil
 	case CompGe:
-		n.row = negRow(d)
+		return []*irow{negRow(d)}, nil
 	case CompGt:
 		r := negRow(d)
 		r.c.Add(r.c, one)
-		n.row = r
+		return []*irow{r}, nil
 	case CompEq:
-		n.row, n.alt = d, negRow(d)
-	case CompNe:
-		// d + 1 ≤ 0 or −d + 1 ≤ 0
-		a, b := negRow(negRow(d)), negRow(d)
-		a.c.Add(a.c, one)
-		b.c.Add(b.c, one)
-		n.row, n.alt = a, b
-	default:
-		return fmt.Errorf("core: unsupported atom comparison %d", n.comp)
+		return []*irow{d, negRow(d)}, nil
 	}
-	n.normalized = true
-	return nil
+	return nil, fmt.Errorf("core: unsupported atom comparison %d", f.Comp)
 }
 
 func bigCoef(r *irow, k string) *big.Int {
@@ -563,54 +540,6 @@ func negRow(r *irow) *irow {
 		out.coef[k] = new(big.Int).Neg(v)
 	}
 	return out
-}
-
-// appendCases resolves disequalities and lays out only the final rows.
-// An equality contributes both inequalities; a disequality selects one.
-func (p dnfPlan) appendCases(cases [][]*irow, atoms []int) ([][]*irow, error) {
-	choices, width := 1, len(atoms)
-	for _, i := range atoms {
-		n := &p[i]
-		if !n.normalized {
-			if err := n.normalize(); err != nil {
-				return nil, err
-			}
-		}
-		if n.comp == CompNe {
-			choices *= 2
-			if choices > maxBranches {
-				return nil, errors.New("core: refinement branch limit exceeded")
-			}
-		} else if n.alt != nil {
-			width++
-		}
-	}
-	if choices > maxBranches-len(cases) {
-		return nil, errors.New("core: goal splits into too many cases")
-	}
-	flat := make([]*irow, width*choices)
-	for j := range choices {
-		rows := flat[j*width : j*width : (j+1)*width]
-		stride := choices
-		for _, i := range atoms {
-			n := &p[i]
-			if n.comp == CompNe {
-				stride >>= 1
-				if j&stride != 0 {
-					rows = append(rows, n.alt)
-				} else {
-					rows = append(rows, n.row)
-				}
-			} else {
-				rows = append(rows, n.row)
-				if n.alt != nil {
-					rows = append(rows, n.alt)
-				}
-			}
-		}
-		cases = append(cases, rows)
-	}
-	return cases, nil
 }
 
 func gcd64(a, b int64) int64 {

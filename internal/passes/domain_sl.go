@@ -190,6 +190,7 @@ func talCode(v *domains.View) (tal.Code, []tal.Interface, error) {
 	if err != nil {
 		return code, nil, err
 	}
+	v.NoteRefused(code.Refused)
 	itfs, err := tal.Check(code)
 	return code, itfs, err
 }

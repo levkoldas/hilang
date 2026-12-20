@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-bdi line=8 message="courier: courier→hub sends ok, the session expects one of [pickup]"
 module example::bdi_session where
   @[open] import std::bdi
 

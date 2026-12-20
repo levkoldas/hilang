@@ -1,6 +1,8 @@
 package quantum
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -158,5 +160,93 @@ func TestPauliFrameIsTheSameChannel(t *testing.T) {
 	}
 	if Equivalent(c, lowered, nil, nil) == nil {
 		t.Fatal("the lowering without its bit flips accepted")
+	}
+}
+
+// The gate-local frame certificate proves the same rewrite the simulation
+// proves, refuses a rewrite with a wrong flip or a dropped correction, and
+// scales past the simulation bound: a 40-qubit GHZ-style circuit with
+// Pauli noise before its measurements.
+func TestPauliFrameCertificate(t *testing.T) {
+	c := Circuit{N: 3, Inputs: 2, Bits: 1, Gates: []Gate{
+		gate("h", 0), gate("x", 0), gate("t", 0), gate("z", 1), gate("cnot", 0, 1),
+		gate("y", 1), gate("s", 1), gate("tdg", 1), gate("h", 1), gate("alloc", 2), gate("x", 2), gate("cnot", 2, 0),
+		measure(2, 0), {Name: "x", Qubits: []int{1}, Cond: &Control{Bit: 0, Value: true}},
+	}}
+	lowered, flip, err := PauliFrame(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPauliFrame(c, lowered, flip); err != nil {
+		t.Fatal(err)
+	}
+	if VerifyPauliFrame(c, lowered, map[int]bool{}) == nil {
+		t.Fatal("a missing bit flip certified")
+	}
+	dropped := lowered
+	dropped.Gates = slices.DeleteFunc(slices.Clone(lowered.Gates), func(g Gate) bool { return g.Name == "sdg" })
+	if VerifyPauliFrame(c, dropped, flip) == nil {
+		t.Fatal("a dropped T correction certified")
+	}
+
+	const n = 40
+	big := Circuit{N: n, Bits: n, Gates: []Gate{gate("alloc", 0), gate("h", 0)}}
+	for q := 1; q < n; q++ {
+		big.Gates = append(big.Gates, gate("alloc", q), gate("cnot", q-1, q))
+		if q%3 == 0 {
+			big.Gates = append(big.Gates, gate("x", q), gate("z", q-1))
+		}
+	}
+	for q := range n {
+		big.Gates = append(big.Gates, measure(q, q))
+	}
+	out, flips, err := PauliFrame(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Equivalent(big, out, nil, flips); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("simulation of %d qubits: %v", n, err)
+	}
+	if err := VerifyPauliFrame(big, out, flips); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range out.Gates {
+		if g.Name == "x" || g.Name == "z" {
+			t.Fatalf("a Pauli gate %v left before the measurements", g)
+		}
+	}
+}
+
+// The node programs of a lowered remote CNOT run to completion as a
+// network of processes; a correction scheduled before the message carrying
+// its bit, or an operation on another unit's wire, violates its Hoare
+// condition.
+func TestNodeProgramsComposition(t *testing.T) {
+	c := Circuit{Decl: "remote", N: 2, Inputs: 2, Gates: []Gate{gate("h", 0), gate("cnot", 0, 1)}}
+	l, err := LowerTeleGates(c, []int{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := VerifyNodePrograms(c, l)
+	if err != nil || steps < len(l.Ops) {
+		t.Fatalf("%d steps: %v", steps, err)
+	}
+	late := l
+	late.Ops = slices.Clone(l.Ops)
+	for i, o := range late.Ops {
+		if o.Send == 0 {
+			late.Ops = append(late.Ops[:i], late.Ops[i+1:]...)
+			late.Ops = append(late.Ops, o)
+			break
+		}
+	}
+	if _, err := VerifyNodePrograms(c, late); err == nil || !strings.Contains(err.Error(), "before it holds it") {
+		t.Fatalf("a correction before its message: %v", err)
+	}
+	moved := l
+	moved.Circuit.Units = slices.Clone(l.Circuit.Units)
+	moved.Circuit.Units[1] = 0
+	if _, err := VerifyNodePrograms(c, moved); err == nil || !strings.Contains(err.Error(), "acts on wire 1") {
+		t.Fatalf("an operation on another unit's wire: %v", err)
 	}
 }

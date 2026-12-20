@@ -91,19 +91,12 @@ func isInt(t *core.Term) bool {
 
 func lower(v *domains.View, d *core.Decl) (*Program, error) {
 	p := &Program{Decl: d.Name}
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == "mpc" {
-			args := domains.AttributeArgs(a)
-			n := 0
-			if len(args) == 1 {
-				n, _ = strconv.Atoi(args[0])
-			}
-			if n < 2 {
-				return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[mpc(n)] needs n ≥ 2 parties", d.Name)
-			}
-			p.Parties = n
-		}
+	args, _ := d.Attr("mpc")
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 2 {
+		return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[mpc(n)] needs n ≥ 2 parties", d.Name)
 	}
+	p.Parties = n
 	if !isInt(d.Result) {
 		return nil, domains.Diagnostic(DiagCode, d.Span, "%s returns %s: a protocol computes an Int", d.Name, d.Result)
 	}

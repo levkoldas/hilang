@@ -60,8 +60,8 @@ type Run struct {
 
 func global(v domains.Value) (string, bool) { return v.Name, v.Kind == domains.VGlobal }
 
-// list reads a std::list value.
-func list(v domains.Value) ([]domains.Value, bool) {
+// List reads a std::list value.
+func List(v domains.Value) ([]domains.Value, bool) {
 	var out []domains.Value
 	for {
 		if v.Kind != domains.VCtor {
@@ -106,16 +106,16 @@ func Extract(v *domains.View) ([]Spec, error) {
 					abs, ok = global(vs[0])
 				}
 				if ok {
-					code, ok = list(vs[1])
+					code, ok = List(vs[1])
 				}
 				if !ok {
 					return nil, domains.Diagnostic(DiagCode, ev.Span, "%s: refines takes the abstraction function and a constant list of implementation states", t.Decl)
 				}
 				run := Run{Span: ev.Span}
 				for _, c := range code {
-					st, ok := apply(v, abs, c)
+					st, ok := Apply(v, abs, c)
 					if !ok {
-						return nil, domains.Diagnostic(DiagCode, ev.Span, "%s: %s does not map %s to a state", t.Decl, abs, show(c))
+						return nil, domains.Diagnostic(DiagCode, ev.Span, "%s: %s does not map %s to a state", t.Decl, abs, Show(c))
 					}
 					run.States = append(run.States, st)
 				}
@@ -123,7 +123,7 @@ func Extract(v *domains.View) ([]Spec, error) {
 			case "observed":
 				states, ok := []domains.Value(nil), len(vs) == 1
 				if ok {
-					states, ok = list(vs[0])
+					states, ok = List(vs[0])
 				}
 				if !ok {
 					return nil, domains.Diagnostic(DiagCode, ev.Span, "%s: observed takes a constant list of states", t.Decl)
@@ -172,8 +172,8 @@ func term(v domains.Value) *core.Term {
 	return v.Term
 }
 
-// apply evaluates fn applied to constant arguments.
-func apply(v *domains.View, fn string, args ...domains.Value) (domains.Value, bool) {
+// Apply evaluates the global fn applied to constant arguments.
+func Apply(v *domains.View, fn string, args ...domains.Value) (domains.Value, bool) {
 	ts := []*core.Term{{Kind: core.KVar, Name: fn}}
 	for _, a := range args {
 		ts = append(ts, term(a))
@@ -181,8 +181,8 @@ func apply(v *domains.View, fn string, args ...domains.Value) (domains.Value, bo
 	return v.Eval(&core.Term{Kind: core.KApp, Args: ts})
 }
 
-// show renders a constant value.
-func show(v domains.Value) string {
+// Show renders a constant value; equal constants render equally.
+func Show(v domains.Value) string {
 	switch v.Kind {
 	case domains.VCtor:
 		name := v.Name
@@ -194,7 +194,7 @@ func show(v domains.Value) string {
 		}
 		parts := []string{name}
 		for _, f := range v.Fields {
-			parts = append(parts, show(f))
+			parts = append(parts, Show(f))
 		}
 		return "(" + strings.Join(parts, " ") + ")"
 	case domains.VInt, domains.VNat:
@@ -208,17 +208,17 @@ func show(v domains.Value) string {
 }
 
 func (s Spec) next(st domains.Value, k int64) (domains.Value, error) {
-	n, ok := apply(s.view, s.Step, st, domains.Value{Kind: domains.VNat, Int: k})
+	n, ok := Apply(s.view, s.Step, st, domains.Value{Kind: domains.VNat, Int: k})
 	if !ok || n.Kind != domains.VCtor {
-		return domains.Value{}, domains.Diagnostic(DiagCode, s.Span, "%s: %s does not evaluate on %s with action %d", s.Decl, s.Step, show(st), k)
+		return domains.Value{}, domains.Diagnostic(DiagCode, s.Span, "%s: %s does not evaluate on %s with action %d", s.Decl, s.Step, Show(st), k)
 	}
 	return n, nil
 }
 
 func (s Spec) holds(st domains.Value) (bool, error) {
-	b, ok := apply(s.view, s.Invariant, st)
+	b, ok := Apply(s.view, s.Invariant, st)
 	if !ok || b.Kind != domains.VBool {
-		return false, domains.Diagnostic(DiagCode, s.Span, "%s: %s does not evaluate on %s", s.Decl, s.Invariant, show(st))
+		return false, domains.Diagnostic(DiagCode, s.Span, "%s: %s does not evaluate on %s", s.Decl, s.Invariant, Show(st))
 	}
 	return b.Bool, nil
 }
@@ -233,7 +233,7 @@ func (s Spec) Check() (int, error) {
 		action int64
 	}
 	nodes := []node{{st: s.Init, parent: -1}}
-	seen := map[string]bool{show(s.Init): true}
+	seen := map[string]bool{Show(s.Init): true}
 	for i := 0; i < len(nodes); i++ {
 		ok, err := s.holds(nodes[i].st)
 		if err != nil {
@@ -242,7 +242,7 @@ func (s Spec) Check() (int, error) {
 		if !ok {
 			var trace []string
 			for j := i; j >= 0; j = nodes[j].parent {
-				step := show(nodes[j].st)
+				step := Show(nodes[j].st)
 				if nodes[j].parent >= 0 {
 					step = fmt.Sprintf("action %d → %s", nodes[j].action, step)
 				}
@@ -255,7 +255,7 @@ func (s Spec) Check() (int, error) {
 			if err != nil {
 				return 0, err
 			}
-			if key := show(n); !seen[key] {
+			if key := Show(n); !seen[key] {
 				if len(nodes) >= MaxStates {
 					return 0, domains.Diagnostic(DiagCode, s.Span, "%s: more than %d reachable states", s.Decl, MaxStates)
 				}
@@ -274,12 +274,12 @@ func (s Spec) validate(r Run) ([]int64, error) {
 	if len(r.States) == 0 {
 		return nil, nil
 	}
-	if show(r.States[0]) != show(s.Init) {
-		return nil, domains.Diagnostic(DiagCode, r.Span, "%s: the run starts in %s, not the initial state %s", s.Decl, show(r.States[0]), show(s.Init))
+	if Show(r.States[0]) != Show(s.Init) {
+		return nil, domains.Diagnostic(DiagCode, r.Span, "%s: the run starts in %s, not the initial state %s", s.Decl, Show(r.States[0]), Show(s.Init))
 	}
 	var steps []int64
 	for i := 1; i < len(r.States); i++ {
-		from, to := show(r.States[i-1]), show(r.States[i])
+		from, to := Show(r.States[i-1]), Show(r.States[i])
 		action := int64(-1)
 		if from != to {
 			for k := range s.Actions {
@@ -287,7 +287,7 @@ func (s Spec) validate(r Run) ([]int64, error) {
 				if err != nil {
 					return nil, err
 				}
-				if show(n) == to {
+				if Show(n) == to {
 					action = k
 					break
 				}

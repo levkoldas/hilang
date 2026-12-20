@@ -26,7 +26,8 @@ func (e *armEncoder) emitAddress(rd int, sym string) {
 }
 
 // armModuleReloc turns a patch the module cannot resolve into a
-// relocation: a constant's address, or a call into another object.
+// relocation: a constant's or function's address, or a call into another
+// object.
 func armModuleReloc(m *Module, fm *FuncMap, p armPatch, at int) (Reloc, bool) {
 	switch p.kind {
 	case armPatchDataPage, armPatchDataLo12:
@@ -43,6 +44,20 @@ func armModuleReloc(m *Module, fm *FuncMap, p armPatch, at int) (Reloc, bool) {
 			fm.Data[at] = p.target
 		}
 		return Reloc{Offset: at, Kind: kind, Symbol: p.target}, true
+	case armPatchFuncPage, armPatchFuncLo12:
+		kind, sym := RelocA64AdrPage, p.target
+		if sig, ok := m.External[p.target]; ok {
+			sym = sig.linkSymbol(p.target)
+		}
+		if p.kind == armPatchFuncLo12 {
+			kind = RelocA64AddLo12
+		} else {
+			if fm.Funcs == nil {
+				fm.Funcs = map[int]string{}
+			}
+			fm.Funcs[at] = p.target
+		}
+		return Reloc{Offset: at, Kind: kind, Symbol: sym}, true
 	case armPatchBranch26:
 		sig, ok := m.External[p.target]
 		if !ok {
@@ -52,7 +67,7 @@ func armModuleReloc(m *Module, fm *FuncMap, p armPatch, at int) (Reloc, bool) {
 			fm.Calls = map[int]ExternCall{}
 		}
 		fm.Calls[at] = ExternCall{Symbol: p.target, Sig: sig}
-		return Reloc{Offset: at, Kind: RelocA64Call26, Symbol: p.target}, true
+		return Reloc{Offset: at, Kind: RelocA64Call26, Symbol: sig.linkSymbol(p.target)}, true
 	}
 	return Reloc{}, false
 }

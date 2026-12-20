@@ -1,6 +1,7 @@
 package dap
 
 import (
+	"debug/elf"
 	"errors"
 	"fmt"
 	"sort"
@@ -337,27 +338,64 @@ func execCFI(c *cie, instr []byte, fr *frameRules, initial *frameRules, loc, tar
 	return loc, b.err
 }
 
-// regSet holds the DWARF register columns 0..16 of an x86-64 frame
-// (general registers and the return address column) and which of them
-// are known.
-type regSet struct {
-	v     [17]uint64
-	known uint32
+// abi is what the unwinder and the location evaluator know of a
+// machine's DWARF register numbering: the stack pointer's column, the
+// column a regSet keeps the pc in, the registers a callee preserves
+// (their values in a caller's frame are recovered by the callee frames'
+// rules, while every other register is unknown there), and the columns
+// of the vector registers.
+type abi struct {
+	sp, pc      uint64
+	calleeSaved []uint64
+	vectorLo    uint64
+	vectorHi    uint64
 }
 
-// x86-64 DWARF register columns.
-const (
-	dwRSP = 7
-	dwRIP = 16
+var (
+	// x86-64: rsp is 7, the return address column 16 holds rip; rbx,
+	// rbp and r12–r15 are preserved; xmm0–xmm15 are 17–32.
+	x86ABI = &abi{sp: 7, pc: 16, calleeSaved: []uint64{3, 6, 12, 13, 14, 15}, vectorLo: 17, vectorHi: 32}
+	// AArch64: x0–x30 are 0–30 and sp 31; the pc has no column, so a
+	// regSet keeps it in 32; x19–x29 are preserved (x29 the frame
+	// pointer; the link register x30 is the return address column);
+	// v0–v31 are 64–95.
+	arm64ABI = &abi{sp: 31, pc: 32, calleeSaved: []uint64{19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, vectorLo: 64, vectorHi: 95}
 )
 
-// x86CalleeSaved are the registers a callee preserves (rbx, rbp,
-// r12-r15): their values in a caller's frame are recovered by the callee
-// frames' rules, while every other register is unknown there.
-var x86CalleeSaved = [...]uint64{3, 6, 12, 13, 14, 15}
+// abiOf is the register numbering of the machine m, nil for a machine
+// hidap does not debug natively.
+func abiOf(m elf.Machine) *abi {
+	switch m {
+	case elf.EM_X86_64:
+		return x86ABI
+	case elf.EM_AARCH64:
+		return arm64ABI
+	}
+	return nil
+}
 
-func (r *regSet) set(col uint64, v uint64) {
+// regSet holds the general register columns of a frame (and the pc, in
+// its abi's pc column), which of them are known, and where each known
+// one is kept: in the thread's register (slotLive), saved in the stack
+// slot at that address by a callee, or nowhere a write could reach
+// (slotNone).
+type regSet struct {
+	v     [33]uint64
+	slot  [33]uint64
+	known uint64
+}
+
+const (
+	slotLive = 0
+	slotNone = ^uint64(0)
+)
+
+// set records the value of the live register col.
+func (r *regSet) set(col uint64, v uint64) { r.setAt(col, v, slotLive) }
+
+func (r *regSet) setAt(col uint64, v, slot uint64) {
 	r.v[col] = v
+	r.slot[col] = slot
 	r.known |= 1 << col
 }
 
@@ -387,19 +425,39 @@ func (f *frame) lookupPC(bias uint64) uint64 {
 	return f.pc - bias
 }
 
+// rulesPC is the link-time address whose call frame rules give the
+// frame's CFA and saved registers: those in force where it resumes. A
+// caller frame resumes at its return address, where the rules already
+// account for the stack words a callee-pops callee freed on return (the
+// caller re-reserves them next); its call instruction's rules would place
+// the CFA too high by them. A return address past the end of the call's
+// FDE (a call that never returns, last in its function) has no rules of
+// its own: the call's apply.
+func (p *program) rulesPC(f *frame, bias uint64) uint64 {
+	at := f.lookupPC(bias)
+	if f.depth > 0 && p.fdeAt(at) != nil && p.fdeAt(at+1) == p.fdeAt(at) {
+		return at + 1
+	}
+	return at
+}
+
 const maxFrames = 4096
 
 // unwind walks the stack from the registers of a stopped thread, using
 // .eh_frame; read reads a word of the stopped program's memory.
 func (p *program) unwind(top regSet, bias uint64, read func(uint64) (uint64, error)) ([]frame, error) {
+	a := p.abi
+	if a == nil {
+		return nil, fmt.Errorf("no unwinder for %v code", p.machine)
+	}
 	var out []frame
 	regs := top
 	for depth := range maxFrames {
-		pc, _ := regs.get(dwRIP)
+		pc, _ := regs.get(a.pc)
 		f := frame{pc: pc, regs: regs, depth: depth}
 		addr := f.lookupPC(bias)
 		f.fn = p.funcAt(addr)
-		fr, err := p.rulesAt(addr)
+		fr, err := p.rulesAt(p.rulesPC(&f, bias))
 		if err != nil {
 			if depth == 0 {
 				return []frame{f}, nil
@@ -415,36 +473,47 @@ func (p *program) unwind(top regSet, bias uint64, read func(uint64) (uint64, err
 			return out, nil // no progress: stop rather than loop
 		}
 		out = append(out, f)
-		ra := fr.regs[fr.ra]
-		if ra.kind != ruleOffset {
+		// The return address: saved by the frame, or (a leaf that keeps
+		// it in a link register) in the register the rules name.
+		var retAddr uint64
+		switch ra := fr.regs[fr.ra]; {
+		case ra.kind == ruleOffset:
+			v, err := read(uint64(int64(f.cfa) + ra.off))
+			if err != nil {
+				return out, nil
+			}
+			retAddr = v
+		case ra.kind == ruleRegister:
+			retAddr, _ = regs.get(ra.reg)
+		case fr.ra != a.pc && (ra.kind == ruleUnspecified || ra.kind == ruleSame):
+			retAddr, _ = regs.get(fr.ra)
+		}
+		if retAddr == 0 {
 			return out, nil // the outermost frame
 		}
-		retAddr, err := read(uint64(int64(f.cfa) + ra.off))
-		if err != nil || retAddr == 0 {
-			return out, nil
-		}
 		var caller regSet
-		for _, col := range x86CalleeSaved {
+		for _, col := range a.calleeSaved {
 			r := fr.regs[col]
 			switch r.kind {
 			case ruleUnspecified, ruleSame:
 				if v, ok := regs.get(col); ok {
-					caller.set(col, v)
+					caller.setAt(col, v, regs.slot[col])
 				}
 			case ruleOffset:
-				if v, err := read(uint64(int64(f.cfa) + r.off)); err == nil {
-					caller.set(col, v)
+				at := uint64(int64(f.cfa) + r.off)
+				if v, err := read(at); err == nil {
+					caller.setAt(col, v, at)
 				}
 			case ruleValOffset:
-				caller.set(col, uint64(int64(f.cfa)+r.off))
+				caller.setAt(col, uint64(int64(f.cfa)+r.off), slotNone)
 			case ruleRegister:
 				if v, ok := regs.get(r.reg); ok {
-					caller.set(col, v)
+					caller.setAt(col, v, slotNone)
 				}
 			}
 		}
-		caller.set(dwRSP, f.cfa)
-		caller.set(dwRIP, retAddr)
+		caller.setAt(a.sp, f.cfa, slotNone)
+		caller.setAt(a.pc, retAddr, slotNone)
 		regs = caller
 	}
 	return out, nil
@@ -458,28 +527,84 @@ var errOptimizedOut = errors.New("optimized out")
 
 // machineState reads a stopped program for the location evaluator.
 type machineState struct {
+	abi   *abi
 	frame *frame
 	bias  uint64
 	read  func(uint64) (uint64, error)
-	// vector reads xmm register n of the innermost frame.
+	// vector reads the low 64 bits of vector register n of the innermost
+	// frame.
 	vector func(n int) (uint64, error)
 	fb     []byte
 }
 
-// paramValue is the value of a parameter in frame f.
-func (p *program) paramValue(prm *param, m machineState) (uint64, error) {
+// paramPlace is where a parameter is in frame f.
+func (p *program) paramPlace(prm *param, m machineState) (place, error) {
 	pc := m.frame.lookupPC(m.bias)
 	for _, l := range prm.locs {
 		if pc >= l.lo && pc < l.hi {
-			return evalLocation(l.expr, m)
+			return locate(l.expr, m)
 		}
 	}
-	return 0, errOptimizedOut
+	return place{}, errOptimizedOut
 }
 
-// evalLocation evaluates a DWARF location description to the value it
-// locates.
-func evalLocation(expr []byte, m machineState) (uint64, error) {
+// paramValue is the value of a parameter in frame f.
+func (p *program) paramValue(prm *param, m machineState) (uint64, error) {
+	pl, err := p.paramPlace(prm, m)
+	if err != nil {
+		return 0, err
+	}
+	return m.load(pl)
+}
+
+type placeKind uint8
+
+const (
+	inRegister placeKind = iota // a general register of the frame
+	inVector                    // a vector register of the innermost frame
+	inMemory                    // the word at addr
+	computed                    // a value with no storage
+)
+
+// place is where a DWARF location description puts a value: DWARF
+// register reg (a vector register for inVector), the word at addr, or the
+// computed value.
+type place struct {
+	kind  placeKind
+	reg   uint64
+	addr  uint64
+	value uint64
+}
+
+func registerPlace(col uint64, m machineState) (place, error) {
+	if col >= m.abi.vectorLo && col <= m.abi.vectorHi {
+		if m.frame.depth > 0 || m.vector == nil {
+			return place{}, errUnavailable
+		}
+		return place{kind: inVector, reg: col}, nil
+	}
+	if _, ok := m.frame.regs.get(col); !ok {
+		return place{}, errUnavailable
+	}
+	return place{kind: inRegister, reg: col}, nil
+}
+
+// load reads the value at p.
+func (m machineState) load(p place) (uint64, error) {
+	switch p.kind {
+	case inRegister:
+		v, _ := m.frame.regs.get(p.reg)
+		return v, nil
+	case inVector:
+		return m.vector(int(p.reg - m.abi.vectorLo))
+	case inMemory:
+		return m.read(p.addr)
+	}
+	return p.value, nil
+}
+
+// locate evaluates a DWARF location description to the place it names.
+func locate(expr []byte, m machineState) (place, error) {
 	b := &buf{data: expr}
 	var stack []uint64
 	pop := func() (uint64, error) {
@@ -491,11 +616,11 @@ func evalLocation(expr []byte, m machineState) (uint64, error) {
 		return v, nil
 	}
 	reg := func(col uint64) (uint64, error) {
-		if col >= 17 && col <= 32 {
+		if col >= m.abi.vectorLo && col <= m.abi.vectorHi {
 			if m.frame.depth > 0 || m.vector == nil {
 				return 0, errUnavailable
 			}
-			return m.vector(int(col - 17))
+			return m.vector(int(col - m.abi.vectorLo))
 		}
 		v, ok := m.frame.regs.get(col)
 		if !ok {
@@ -509,20 +634,20 @@ func evalLocation(expr []byte, m machineState) (uint64, error) {
 		switch {
 		case op >= 0x50 && op <= 0x6f: // reg0..reg31: the value is the register
 			if b.off != len(expr) {
-				return 0, errors.New("register location with pieces")
+				return place{}, errors.New("register location with pieces")
 			}
-			return reg(uint64(op - 0x50))
+			return registerPlace(uint64(op-0x50), m)
 		case op == 0x90: // regx
 			col := b.uleb()
 			if b.off != len(expr) {
-				return 0, errors.New("register location with pieces")
+				return place{}, errors.New("register location with pieces")
 			}
-			return reg(col)
+			return registerPlace(col, m)
 		case op >= 0x70 && op <= 0x8f: // breg0..breg31
 			off := b.sleb()
 			v, err := reg(uint64(op - 0x70))
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, uint64(int64(v)+off))
 		case op == 0x92: // bregx
@@ -530,22 +655,22 @@ func evalLocation(expr []byte, m machineState) (uint64, error) {
 			off := b.sleb()
 			v, err := reg(col)
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, uint64(int64(v)+off))
 		case op == 0x91: // fbreg
 			off := b.sleb()
 			if len(m.fb) == 0 {
-				return 0, errors.New("DW_OP_fbreg without a frame base")
+				return place{}, errors.New("DW_OP_fbreg without a frame base")
 			}
 			base, err := evalAddress(m.fb, m)
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, uint64(int64(base)+off))
 		case op == 0x9c: // call_frame_cfa
 			if m.frame.cfa == 0 {
-				return 0, errUnavailable
+				return place{}, errUnavailable
 			}
 			stack = append(stack, m.frame.cfa)
 		case op == 0x03: // addr
@@ -573,56 +698,59 @@ func evalLocation(expr []byte, m machineState) (uint64, error) {
 		case op == 0x23: // plus_uconst
 			v, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, v+b.uleb())
 		case op == 0x22: // plus
 			x, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			y, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, x+y)
 		case op == 0x1c: // minus
 			x, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			y, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, y-x)
 		case op == 0x06: // deref
 			a, err := pop()
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			v, err := m.read(a)
 			if err != nil {
-				return 0, err
+				return place{}, err
 			}
 			stack = append(stack, v)
 		case op == 0x9f: // stack_value
 			isValue = true
 			if b.off != len(expr) {
-				return 0, errors.New("DW_OP_stack_value with pieces")
+				return place{}, errors.New("DW_OP_stack_value with pieces")
 			}
 		default:
-			return 0, fmt.Errorf("unsupported location operation %#x", op)
+			return place{}, fmt.Errorf("unsupported location operation %#x", op)
 		}
 		if b.err != nil {
-			return 0, b.err
+			return place{}, b.err
 		}
 	}
 	v, err := pop()
-	if err != nil || isValue {
-		return v, err
+	switch {
+	case err != nil:
+		return place{}, err
+	case isValue:
+		return place{kind: computed, value: v}, nil
 	}
-	return m.read(v)
+	return place{kind: inMemory, addr: v}, nil
 }
 
 // evalAddress evaluates a DWARF expression that computes an address (a

@@ -9,24 +9,28 @@ import (
 	"hilang/internal/domains/mech"
 	"hilang/internal/domains/p4"
 	"hilang/internal/domains/splice"
+	"hilang/internal/hash"
 )
 
 func p4Decl(g p4.Program) string     { return g.Decl }
 func mechDecl(m *mech.Market) string { return m.Decl }
 
-// switchP4 compiles a verified pipeline to P4₁₆ and validates the source.
-func switchP4(g p4.Program) (string, error) {
-	if _, err := g.CheckSwitch(); err != nil {
-		return "", err
+// switchP4 compiles a verified pipeline to P4₁₆ and validates the source
+// (p4test when installed, recorded in the outcome).
+func switchP4(g p4.Program) (string, int, domains.External, error) {
+	n, err := g.CheckSwitch()
+	if err != nil {
+		return "", 0, domains.External{}, err
 	}
 	src, err := g.P4()
 	if err != nil {
-		return "", domains.Diagnostic(p4.DiagCode, g.Span, "%v", err)
+		return "", 0, domains.External{}, domains.Diagnostic(p4.DiagCode, g.Span, "%v", err)
 	}
-	if err := p4.ValidateP4(src); err != nil {
-		return "", domains.Diagnostic(p4.DiagCode, g.Span, "%s: the generated P4 is invalid: %v", g.Decl, err)
+	ext, err := p4.ValidateP4(src)
+	if err != nil {
+		return "", 0, domains.External{}, domains.Diagnostic(p4.DiagCode, g.Span, "%s: the generated P4 is invalid: %v", g.Decl, err)
 	}
-	return src, nil
+	return src, n, ext, nil
 }
 
 // The switch (§28.4 p4) and mechanism (§28.4 mech) passes read the std::p4
@@ -62,8 +66,8 @@ var p4Domain = domainTable{
 			return map[string]any{"register_states": uint64(n)}, err
 		})},
 		"whole-switch-verify": {class: Check, run: eachOf(p4.Extract, p4Decl, func(_ *domains.View, g p4.Program) (any, error) {
-			n, err := g.CheckSwitch()
-			return map[string]any{"cases": uint64(n)}, err
+			src, n, ext, err := switchP4(g)
+			return map[string]any{"cases": uint64(n), "p4_digest": hash.Bytes([]byte(src)).String(), "external": ext.Record()}, err
 		})},
 		"ic-refinement-check": {class: Check, run: eachOf(mech.Extract, mechDecl, func(_ *domains.View, m *mech.Market) (any, error) {
 			n, err := m.CheckIC()
@@ -90,7 +94,7 @@ var p4Domain = domainTable{
 			if err := single("p4", "std::p4 pipeline", len(gs)); err != nil {
 				return nil, err
 			}
-			src, err := switchP4(gs[0])
+			src, _, _, err := switchP4(gs[0])
 			return []byte(src), err
 		},
 	},

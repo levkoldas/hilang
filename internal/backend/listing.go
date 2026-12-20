@@ -245,13 +245,17 @@ func riscvABI(s string) string {
 }
 
 // riscv formats insts[k]; an auipc ra + jalr ra call pair becomes the
-// call pseudo-instruction (skip 1).
+// call pseudo-instruction, an auipc t1 + jalr zero tail-jump pair the
+// tail pseudo-instruction (skip 1).
 func (l *lister) riscv(insts []machineInst, k int) (string, int) {
 	mi := &insts[k]
 	if r, ok := l.relocs[mi.at]; ok {
 		rd := riscvABINames[mi.rv.Enc>>7&31]
 		switch r.Kind {
 		case RelocRVCallPLT:
+			if mi.rv.Enc>>7&31 == riscvT1 {
+				return "tail " + symbolPlus(r), 1
+			}
 			return "call " + symbolPlus(r), 1
 		case RelocRVPCRelHi20:
 			return fmt.Sprintf("auipc %s, %%pcrel_hi(%s)", rd, symbolPlus(r)), 0
@@ -261,6 +265,9 @@ func (l *lister) riscv(insts []machineInst, k int) (string, int) {
 	}
 	if mi.call && mi.rv.Op == riscv64asm.AUIPC {
 		return "call " + l.label(mi.target), 1
+	}
+	if mi.jump && mi.rv.Op == riscv64asm.AUIPC {
+		return "tail " + l.label(mi.target), 1
 	}
 	var word [4]byte
 	binary.LittleEndian.PutUint32(word[:], mi.rv.Enc)
@@ -278,6 +285,19 @@ func (l *lister) riscv(insts []machineInst, k int) (string, int) {
 	return text, 0
 }
 
+// bpfSizeNames are the C types of the eBPF access sizes.
+var bpfSizeNames = map[byte]string{0x00: "u32", 0x08: "u16", 0x10: "u8", 0x18: "u64"}
+
+// bpfHelperNames name the kernel helpers the encoder calls.
+var bpfHelperNames = map[int32]string{
+	bpfHelperMapLookup: "bpf_map_lookup_elem", bpfHelperMapUpdate: "bpf_map_update_elem",
+	bpfHelperMapDelete: "bpf_map_delete_elem", bpfHelperKtimeGetNs: "bpf_ktime_get_ns",
+	bpfHelperTracePrintk: "bpf_trace_printk", bpfHelperPrandomU32: "bpf_get_prandom_u32",
+	bpfHelperSmpProcessor: "bpf_get_smp_processor_id", bpfHelperPidTgid: "bpf_get_current_pid_tgid",
+	bpfHelperRedirect: "bpf_redirect", bpfHelperSkbLoadBytes: "bpf_skb_load_bytes",
+	bpfHelperRingbufOutput: "bpf_ringbuf_output",
+}
+
 func (l *lister) bpf(mi *machineInst) string {
 	b := l.text[mi.at : mi.at+mi.size]
 	op := b[0]
@@ -291,6 +311,8 @@ func (l *lister) bpf(mi *machineInst) string {
 		return fmt.Sprintf("%d", imm)
 	}
 	switch {
+	case op == bpfLDDW && src == bpfPseudoMapFD:
+		return fmt.Sprintf("r%d = map ll", dst) // R_BPF_64_64 names the map
 	case op == bpfLDDW:
 		v := uint64(uint32(imm)) | uint64(binary.LittleEndian.Uint32(b[12:]))<<32
 		return fmt.Sprintf("r%d = %#x ll", dst, v)
@@ -299,13 +321,22 @@ func (l *lister) bpf(mi *machineInst) string {
 	case op == bpfCALL && src == bpfPseudoCall:
 		return "call " + l.label(mi.target)
 	case op == bpfCALL:
+		if name, ok := bpfHelperNames[imm]; ok {
+			return "call " + name
+		}
 		return fmt.Sprintf("call %d", imm)
 	case op == bpfJA:
 		return "goto " + l.label(mi.target)
-	case op == bpfLDXDW:
-		return fmt.Sprintf("r%d = *(u64 *)(r%d %+d)", dst, src, off)
-	case op == bpfSTXDW:
-		return fmt.Sprintf("*(u64 *)(r%d %+d) = r%d", dst, off, src)
+	case op == bpfToBE:
+		return fmt.Sprintf("r%d = be%d r%d", dst, imm, dst)
+	case op == bpfAtomicAddDW:
+		return fmt.Sprintf("lock *(u64 *)(r%d %+d) += r%d", dst, off, src)
+	case op&7 == 0x01 && op&0xe0 == 0x60: // LDX
+		return fmt.Sprintf("r%d = *(%s *)(r%d %+d)", dst, bpfSizeNames[op&0x18], src, off)
+	case op&7 == 0x03 && op&0xe0 == 0x60: // STX
+		return fmt.Sprintf("*(%s *)(r%d %+d) = r%d", bpfSizeNames[op&0x18], dst, off, src)
+	case op&7 == 0x02 && op&0xe0 == 0x60: // ST
+		return fmt.Sprintf("*(%s *)(r%d %+d) = %d", bpfSizeNames[op&0x18], dst, off, imm)
 	case op&7 == 0x05:
 		cmp := map[byte]string{0x10: "==", 0x50: "!=", 0x60: "s>", 0x70: "s>=", 0xc0: "s<", 0xd0: "s<=", 0x20: ">", 0x30: ">=", 0xa0: "<", 0xb0: "<="}[op&0xf0]
 		return fmt.Sprintf("if r%d %s %s goto %s", dst, cmp, operand(), l.label(mi.target))
@@ -664,9 +695,12 @@ func watFunction(name string, typ uint64, body []byte, names map[uint64]string) 
 			}
 		case 0x0c, 0x0d:
 			line("%s %d", map[byte]string{0x0c: "br", 0x0d: "br_if"}[op], r.uleb())
-		case 0x10:
+		case 0x10, 0x12:
 			idx := r.uleb()
-			line("call $%s", names[idx])
+			line("%s $%s", map[byte]string{0x10: "call", 0x12: "return_call"}[op], names[idx])
+		case 0x11, 0x13:
+			typ, table := r.uleb(), r.uleb()
+			line("%s %d (type %d)", map[byte]string{0x11: "call_indirect", 0x13: "return_call_indirect"}[op], table, typ)
 		case 0x20, 0x21, 0x22:
 			line("%s %d", map[byte]string{0x20: "local.get", 0x21: "local.set", 0x22: "local.tee"}[op], r.uleb())
 		case 0x23, 0x24:

@@ -20,6 +20,7 @@ import (
 // load bias.
 type program struct {
 	machine elf.Machine
+	abi     *abi // its register numbering, nil for a machine not debugged natively
 	entry   uint64
 	funcs   []*function // by low address
 	rows    []lineRow   // by address
@@ -106,7 +107,7 @@ func loadProgram(data []byte) (*program, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &program{machine: f.Machine, entry: f.Entry}
+	p := &program{machine: f.Machine, abi: abiOf(f.Machine), entry: f.Entry}
 	d, err := f.DWARF()
 	if err != nil {
 		return nil, fmt.Errorf("no DWARF debug information: %w", err)

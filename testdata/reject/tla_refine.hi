@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-tla line=19 message="spec: step 2 from (C 1) to (C 3) is no action of the specification"
 module example::tla_refine where
   @[open] import std::list
 

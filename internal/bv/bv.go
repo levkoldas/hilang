@@ -36,6 +36,9 @@ const (
 	// opRef refers back to the n-th distinct node of an encoding, in
 	// first-visit prefix order; it never appears in an Expr.
 	opRef
+	// opCtz follows opRef so that the encodings of the earlier ops stay
+	// what they were.
+	opCtz
 	opCount
 )
 
@@ -84,6 +87,9 @@ var setOps = map[string]op{"eq": opSetEq, "ne": opSetNe, "lt": opSetLt, "le": op
 
 // Select is t when c is nonzero and f otherwise.
 func Select(c, t, f *Expr) *Expr { return &Expr{op: opSelectNZ, a: c, b: t, c: f} }
+
+// Ctz is the number of trailing zero bits of a (64 for zero).
+func Ctz(a *Expr) *Expr { return &Expr{op: opCtz, a: a} }
 
 // MulHi is the high word of the signed 128-bit product of a and b.
 func MulHi(a, b *Expr) *Expr { return &Expr{op: opMulHi, a: a, b: b} }
@@ -529,9 +535,9 @@ func (d *bdd) addBit(a, b, carry int) (int, int) {
 	return d.apply(opXor, x, carry), d.apply(opOr, d.apply(opAnd, a, b), d.apply(opAnd, x, carry))
 }
 
-// addBits permits out to alias an input; each bit is read before writing it.
-func (d *bdd) addBits(out, a, b *[64]int) bool {
-	carry := 0
+// addBits sets out to a + b + carry (0 or 1). It permits out to alias an
+// input; each bit is read before writing it.
+func (d *bdd) addBits(out, a, b *[64]int, carry int) bool {
 	for i := range out {
 		out[i], carry = d.addBit(a[i], b[i], carry)
 		if out[i] < 0 || carry < 0 {
@@ -628,7 +634,7 @@ func (d *bdd) buildNode(e *Expr, out *[64]int) bool {
 		if !ok {
 			return false
 		}
-		return d.addBits(out, a, b)
+		return d.addBits(out, a, b, 0)
 	case opSub:
 		a, ok := d.build(e.a)
 		if !ok {
@@ -638,12 +644,14 @@ func (d *bdd) buildNode(e *Expr, out *[64]int) bool {
 		if !ok {
 			return false
 		}
+		// a + ^b + 1
 		var nb [64]int
 		for i := range b {
-			nb[i] = d.complement(b[i])
+			if nb[i] = d.complement(b[i]); nb[i] < 0 {
+				return false
+			}
 		}
-		nb[0] = d.complement(nb[0])
-		return d.addBits(out, a, &nb)
+		return d.addBits(out, a, &nb, 1)
 	case opMul:
 		a, ok := d.build(e.a)
 		if !ok {
@@ -746,6 +754,32 @@ func (d *bdd) buildNode(e *Expr, out *[64]int) bool {
 			return false
 		}
 		return d.mulHiBits(out, a, b)
+	case opCtz:
+		a, ok := d.build(e.a)
+		if !ok {
+			return false
+		}
+		// From 64 (no bit set), each bit i from the top down selects i
+		// when set: the lowest set bit is the last to select. The
+		// result needs seven bits.
+		r := [7]int{6: 1}
+		for i := 63; i >= 0; i-- {
+			clear := d.complement(a[i])
+			if clear < 0 {
+				return false
+			}
+			for b := range r {
+				if i>>b&1 == 1 {
+					r[b] = d.apply(opOr, a[i], r[b])
+				} else {
+					r[b] = d.apply(opAnd, clear, r[b])
+				}
+				if r[b] < 0 {
+					return false
+				}
+			}
+		}
+		copy(out[:], r[:])
 	case opShl, opSar:
 		a, ok := d.build(e.a)
 		if !ok {
@@ -881,6 +915,8 @@ func Eval(e *Expr, inputs []uint64) uint64 {
 			return Eval(e.b, inputs)
 		}
 		return Eval(e.c, inputs)
+	case opCtz:
+		return uint64(bits.TrailingZeros64(Eval(e.a, inputs)))
 	case opMulHi:
 		x, y := Eval(e.a, inputs), Eval(e.b, inputs)
 		hi, _ := bits.Mul64(x, y)
@@ -964,7 +1000,7 @@ func arity(o op) int {
 	switch o {
 	case opConst, opVar, opRef:
 		return 0
-	case opShl, opSar, opNot:
+	case opShl, opSar, opNot, opCtz:
 		return 1
 	case opSelectNZ:
 		return 3
@@ -1121,8 +1157,9 @@ func (p *Prover) Equal(expr *Expr) bool {
 	return p.target == *candidate
 }
 
-// ProveEqual proves two expressions equivalent for all inputs: with its
-// products abstracted first (abstract.go), then as they are.
+// ProveEqual proves two expressions equivalent for all inputs: with the
+// operations both sides share abstracted first, then with its products
+// abstracted (abstract.go), then as they are.
 func ProveEqual(a, b *Expr, limit int) bool {
 	if a == nil || b == nil {
 		return false
@@ -1135,7 +1172,15 @@ func ProveEqual(a, b *Expr, limit int) bool {
 		releaseProofScratch(d)
 		return false
 	}
-	if maxID < 1<<30 { // the abstraction's variables are numbered after maxID
+	if maxID < 1<<30 { // the abstractions' variables are numbered after maxID
+		if sa, sb, n := abstractShared(a, b, maxID+1); n > 0 {
+			equal, _ := d.prove(sa, sb, maxID+n+1, limit)
+			releaseProofScratch(d)
+			if equal {
+				return true
+			}
+			d = proofScratch.Get().(*bdd)
+		}
 		if aa, ab, n := abstractOpaque(a, b, maxID+1); n > 0 {
 			equal, diff := d.prove(aa, ab, maxID+n+1, limit)
 			if equal {

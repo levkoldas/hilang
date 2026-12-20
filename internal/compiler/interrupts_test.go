@@ -256,7 +256,7 @@ func TestInterruptRejections(t *testing.T) {
 `, "two handlers"},
 		{"ambient sbi", "riscv64-unknown-none-elf", "rv64gc", `module example::bad where
   fn main : Int ! {sbi} = sbi_call 16 0 0 0 0
-`, "requires a cap<SBI> parameter"},
+`, "sbi_call needs a live cap<SBI> granting X (no ambient authority)"},
 		{"sbi elsewhere", "aarch64-unknown-none-elf", "armv8-a", `module example::bad where
   fn main (s : cap<SBI>) : Int ! {sbi} = sbi_call 16 0 0 0 0
 `, "SBI calls exist only"},

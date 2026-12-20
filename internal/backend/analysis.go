@@ -83,9 +83,15 @@ func verifyConstantTime(m *Module) (int, error) {
 					if isTainted(t, inst.A) || isTainted(t, inst.B) {
 						return 0, fmt.Errorf("backend: %s/%s: %s of a secret has data-dependent latency", fn.Name, b.Label, inst.Op)
 					}
-				case OpLoad, OpStore:
+				case OpLoad, OpStore, OpMMIORead, OpMMIOWrite:
 					if isTainted(t, inst.A) || isTainted(t, inst.B) {
 						return 0, fmt.Errorf("backend: %s/%s: memory address depends on a secret", fn.Name, b.Label)
+					}
+				case OpCallIndirect:
+					// The callee is unknown, so not constant time in
+					// anything; which one runs must not depend on a secret.
+					if isTainted(t, inst.A) || slices.ContainsFunc(inst.Args, func(v Value) bool { return isTainted(t, v) }) {
+						return 0, fmt.Errorf("backend: %s/%s: secret reaches an indirect call", fn.Name, b.Label)
 					}
 				case OpAlloc:
 					if isTainted(t, inst.A) {
@@ -160,6 +166,11 @@ func verifyNoAlloc(m *Module) (int, error) {
 							return err
 						}
 					}
+				case OpCallIndirect:
+					// The callee's declared row is all that is known.
+					if allocates, anything := indirectWrites(&inst); allocates || anything {
+						return fmt.Errorf("backend: %s is declared no_alloc but %s calls a closure that may allocate (%s)", root, fn.Name, inst.Target)
+					}
 				}
 			}
 		}
@@ -221,7 +232,7 @@ func gradeCosts(m *Module) map[string]costBound {
 			for _, inst := range fn.Blocks[bi].Insts {
 				here.insts++
 				here.cycles += opCost(inst.Op)
-				if inst.Op == OpCall || inst.Op == OpSpawn {
+				if isCall(inst.Op) || inst.Op == OpSpawn {
 					// A spawned thread's work bounds the join's wait.
 					here = here.plus(cost(inst.Target))
 				}

@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"errors"
+
 	"hilang/internal/backend"
 	"hilang/internal/core"
 	"hilang/internal/hash"
@@ -37,6 +39,9 @@ func Interpret(src []byte, opt Options, args []uint64, fuel int, onCall func(fn 
 	}
 	coreModule, err := core.ElaborateParsed(file, cfg.resolver(loc))
 	if err != nil {
+		if errors.As(err, new(*core.AdmissionError)) {
+			return failed("E.CHECK", err)
+		}
 		return failed("E.ELABORATE", err)
 	}
 	ctx := &pass.Context{}

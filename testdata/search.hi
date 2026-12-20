@@ -19,3 +19,14 @@ total fn find (xs : 1 Vect n Int) (key : ω Int)
         else match find ys key with
           | inl i => pure (inl (i + 1))
           | inr e => throw (e + 1)
+
+// The number of elements inspected, kept in the handler's parameter.
+handler counting (c : Nat) : Counter where
+  op get => resume k c
+  op inc u => resume k () with c + 1
+
+total fn main : Int ! {exn<Nat>}
+  = handle counting 0 with
+      match find (Cons 5 (Cons 8 (Cons 13 Nil))) 13 with
+        | inl i => i + 40
+        | inr e => e

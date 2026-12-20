@@ -3,6 +3,8 @@ package core
 import (
 	"fmt"
 	"slices"
+
+	"hilang/internal/core/track"
 )
 
 // Recertify proves the verification conditions of a rewritten module that
@@ -15,7 +17,8 @@ import (
 // where it arises and recorded as a new obligation; the kernel's
 // re-admission then replays every certificate as usual, so this adds no
 // trust. A condition the prover cannot certify is an error: the rewrite
-// is not admissible.
+// is not admissible. The rest of what admission asks of the new terms is
+// then recorded too (CertifyAdmission).
 func Recertify(md ModuleData) (ModuleData, error) {
 	out := md
 	out.Obligations = slices.Clone(md.Obligations)
@@ -24,10 +27,10 @@ func Recertify(md ModuleData) (ModuleData, error) {
 	for i := range out.Obligations {
 		proved[out.Obligations[i].Goal] = append(proved[out.Obligations[i].Goal], &out.Obligations[i])
 	}
-	functions := map[string]*Decl{}
+	functions := track.Wrap[*Decl](nil)
 	for i := range md.Decls {
-		if k := md.Decls[i].Kind; k == "fn" || k == "research" {
-			functions[md.Decls[i].Name] = &md.Decls[i]
+		if md.Decls[i].Kind == "fn" {
+			functions.Set(md.Decls[i].Name, &md.Decls[i])
 		}
 	}
 	vcs := newVCGen(moduleEnv(md), functions)
@@ -41,7 +44,7 @@ func Recertify(md ModuleData) (ModuleData, error) {
 			if vc.Err != nil {
 				return md, fmt.Errorf("core: %s: obligation %s cannot be stated: %w", d.Name, vc.Kind, vc.Err)
 			}
-			if checkVCs([]VC{vc}, proved) == nil {
+			if covered(track.Wrap(proved), vc.Goal, vc.Hyps, vc.Ints) {
 				continue
 			}
 			cert, used, err := certify(vc.Goal, vc.Hyps, relevantVCInts(vc), md.Source)
@@ -57,5 +60,5 @@ func Recertify(md ModuleData) (ModuleData, error) {
 			proved[o.Goal] = append(proved[o.Goal], o)
 		}
 	}
-	return out, nil
+	return CertifyAdmission(out)
 }

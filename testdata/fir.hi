@@ -2,7 +2,7 @@ module example::fir where
   @[open] import std::hw
 
   // One two-cycle multiplier and one adder.
-  total fn firUnits : Units = Units.mk (Unit.mk 1 1) (Unit.mk 1 1) (Unit.mk 1 2) (Unit.mk 1 1)
+  total fn firUnits : Units = Units.mk (Unit.mk 1 1) (Unit.mk 1 1) (Unit.mk 1 2) (Unit.mk 1 1) (Unit.mk 1 1) (Unit.mk 1 1)
 
   // A three-tap FIR filter, synthesized within 8 cycles on at most 4
   // functional units. The coefficients are secret and so is the output.

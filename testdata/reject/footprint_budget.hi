@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-linmem line=3 message="table: footprint is up to 136 bytes, over its budget of 64"
 module reject::footprint_budget where
   @[footprint(64)]
   fn table (n : Nat) : Int =

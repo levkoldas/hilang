@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-dist line=21 message="register: the client history is not linearizable from this response on: client 2's"
 module example::dist_history where
   @[open] import std::consensus
 

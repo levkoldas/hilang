@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=21 message="certified: the network overflows Int on its centre"
 module example::robust_overflow where
   @[open] import std::list
   @[open] import std::nn

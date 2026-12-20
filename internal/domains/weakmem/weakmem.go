@@ -80,17 +80,12 @@ func Extract(v *domains.View) ([]Program, error) {
 		if len(g.Threads) < 2 {
 			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: a litmus test spawns at least two threads", d.Name)
 		}
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) != "forbid" {
-				continue
-			}
-			var vals []int64
-			for _, x := range domains.AttributeArgs(a) {
-				n, e := strconv.ParseInt(x, 10, 64)
-				if e != nil {
-					return nil, domains.Diagnostic(DiagCode, d.Span, "%s: forbid takes integers", d.Name)
+		if args, ok := d.Attr("forbid"); ok {
+			vals := make([]int64, len(args))
+			for i, x := range args {
+				if vals[i], err = strconv.ParseInt(x, 10, 64); err != nil {
+					return nil, domains.Diagnostic(DiagCode, d.Span, "%s: forbid(%s): %v", d.Name, x, err)
 				}
-				vals = append(vals, n)
 			}
 			if g.Forbid, err = g.outcomeOf(vals); err != nil {
 				return nil, err

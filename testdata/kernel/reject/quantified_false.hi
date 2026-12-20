@@ -1,0 +1,11 @@
+// expect-error: E.ELABORATE kernel-code=core-refinement line=11 message="obligation requires of gather not discharged"
+module kernel::quantified_false where
+  total fn get (a : Array Int) (i : Int) : Int
+    requires 0 ≤ i ∧ i < len(a)
+    ensures result = array_get a i
+    = array_get a i
+
+  // Wrong: the elements of idx are only non-negative, not below len(xs).
+  total fn gather (xs : Array Int) (idx : Array Int) (k : Int) : Int
+    requires 0 ≤ k ∧ k < len(idx) ∧ ∀ j < len(idx), 0 ≤ array_get idx j
+    = get xs (get idx k)

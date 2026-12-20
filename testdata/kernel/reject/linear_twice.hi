@@ -1,0 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="linear variable x used more than once"
+module kernel::linear_twice where
+  // A linear parameter is used twice.
+  total fn dup (1 x : Int) : Int = x + x

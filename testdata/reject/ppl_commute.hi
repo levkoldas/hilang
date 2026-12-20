@@ -1,12 +1,15 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=8 message="besides Prob: its draws do not commute with it, so reordering them would change the program"
 module example::ppl_commute where
   @[open] import std::dist
 
-  /// Printing between draws makes their order observable.
-  fn noisy : Nat ! {Prob, Io}
+  /// Printing between draws makes their order observable. The model takes
+  /// its argument at run time, so no inference site evaluates it while
+  /// compiling: commutative-verify, not evaluation, rejects it.
+  fn noisy (n : Nat) : Nat ! {Prob, Io}
     = let x = sample (Bernoulli 300) in
       let u = println x in
       let y = sample (Bernoulli 600) in
-      x + y
+      x + y + n
 
-  fn main : Int
-    = int_of_float (handle enumerate with real noisy)
+  fn main (n : Nat) : Int
+    = int_of_float (handle enumerate with real (noisy n))

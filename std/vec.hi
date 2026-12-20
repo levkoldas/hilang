@@ -1,0 +1,155 @@
+/// Growable vectors `Vec a`: the elements in one `Array a` with spare
+/// capacity at its end. `push` is amortized O(1): a full buffer is
+/// replaced by one of twice the size. A vector is used linearly (its
+/// updating functions take it at multiplicity 1), so every update writes
+/// the buffer in place; reads borrow it.
+module std::vec where
+  @[open] import std::option
+  @[open] import std::list
+  @[open] import std::nat
+
+  /// The elements are the first `count` of the buffer; an empty vector
+  /// has no buffer until its first push.
+  data Vec (a : Type) where
+    VEmpty : Vec a
+    VBuf : (1 buf : Array a) -> Nat -> Vec a
+
+  /// The empty vector.
+  total fn empty : Vec a = VEmpty
+
+  /// The number of elements.
+  total fn size (v : Vec a) : Nat
+    = match v with
+      | VEmpty => 0
+      | VBuf buf n => n
+
+  /// The number of elements v holds without growing.
+  total fn capacity (v : Vec a) : Nat
+    = match v with
+      | VEmpty => 0
+      | VBuf buf n => array_len buf
+
+  /// Whether v has no elements.
+  total fn isEmpty (v : Vec a) : Bool = size v = 0
+
+  /// v with x added at the end.
+  total fn push (1 v : Vec a) (x : a) : Vec a ! {alloc}
+    = match v with
+      | VEmpty => VBuf (array_new 4 x) 1
+      | VBuf buf n => if n < array_len buf then VBuf (array_set buf n x) (n + 1)
+          else VBuf (array_set (array_resize buf (2 * n + 4) x) n x) (n + 1)
+
+  /// Element i, if 0 ≤ i < size v.
+  total fn get (v : Vec a) (i : Int) : Option a
+    = match v with
+      | VEmpty => None
+      | VBuf buf n => if i < 0 then None else if i < n then Some (array_get buf i) else None
+
+  /// Element i, or d when i is out of range.
+  total fn getOr (d : a) (v : Vec a) (i : Int) : a
+    = match v with
+      | VEmpty => d
+      | VBuf buf n => if i < 0 then d else if i < n then array_get buf i else d
+
+  /// v with element i replaced by x; traps (exit 70) unless
+  /// 0 ≤ i < size v.
+  total fn set (1 v : Vec a) (i : Int) (x : a) : Vec a ! {alloc}
+    = match v with
+      | VEmpty => VBuf (array_set (array_new 0 x) i x) 0
+      | VBuf buf n => if i < n then VBuf (array_set buf i x) n else VBuf (array_set buf (array_len buf) x) n
+
+  /// The last element, if any.
+  total fn last (v : Vec a) : Option a
+    = match v with
+      | VEmpty => None
+      | VBuf buf n => if n = 0 then None else Some (array_get buf (n - 1))
+
+  /// v without its last element (v itself when empty); the capacity is
+  /// kept.
+  total fn dropLast (1 v : Vec a) : Vec a
+    = match v with
+      | VEmpty => VEmpty
+      | VBuf buf n => if n = 0 then VBuf buf 0 else VBuf buf (n - 1)
+
+  /// v with no elements and its capacity kept.
+  total fn clear (1 v : Vec a) : Vec a
+    = match v with
+      | VEmpty => VEmpty
+      | VBuf buf n => VBuf buf 0
+
+  /// v with capacity for at least c elements, filling with x.
+  total fn reserve (1 v : Vec a) (c : Nat) (x : a) : Vec a ! {alloc}
+    = match v with
+      | VEmpty => if c = 0 then VEmpty else VBuf (array_new c x) 0
+      | VBuf buf n => if c ≤ array_len buf then VBuf buf n else VBuf (array_resize buf c x) n
+
+  /// v with the elements of xs added in order.
+  total fn pushAll (1 v : Vec a) (xs : List a) : Vec a ! {alloc}
+    = match xs with
+      | Nil => v
+      | Cons y ys => pushAll (push v y) ys
+
+  /// The vector of the elements of xs.
+  total fn fromList (xs : List a) : Vec a ! {alloc} = pushAll VEmpty xs
+
+  /// Elements i up to n of buf, onto acc, in order.
+  total fn listFrom (buf : Array a) (i : Nat) (acc : List a) : List a
+    decreases i
+    = if i = 0 then acc else listFrom buf (i - 1) (Cons (array_get buf (i - 1)) acc)
+
+  /// The elements in order.
+  total fn toList (v : Vec a) : List a
+    = match v with
+      | VEmpty => Nil
+      | VBuf buf n => listFrom buf (minNat n (array_len buf)) Nil
+
+  /// Left fold of the elements of buf from i up to n.
+  total fn foldFrom (f : b -> a -> b) (z : b) (buf : Array a) (i : Nat) (n : Nat) : b
+    decreases n - i
+    = if i ≥ n then z else foldFrom f (f z (array_get buf i)) buf (i + 1) n
+
+  /// Left fold: f (… (f z v[0]) …) v[n−1].
+  total fn foldl (f : b -> a -> b) (z : b) (v : Vec a) : b
+    = match v with
+      | VEmpty => z
+      | VBuf buf n => foldFrom f z buf 0 (minNat n (array_len buf))
+
+  /// Elements i up to n of buf pushed onto w after f.
+  total fn mapFrom (f : a -> b) (buf : Array a) (i : Nat) (n : Nat) (1 w : Vec b) : Vec b ! {alloc}
+    decreases n - i
+    = if i ≥ n then w else mapFrom f buf (i + 1) n (push w (f (array_get buf i)))
+
+  /// The vector of f applied to every element.
+  total fn map (f : a -> b) (v : Vec a) : Vec b ! {alloc}
+    = match v with
+      | VEmpty => VEmpty
+      | VBuf buf n => mapFrom f buf 0 (minNat n (array_len buf)) VEmpty
+
+  /// v followed by the elements of w.
+  total fn append (1 v : Vec a) (w : Vec a) : Vec a ! {alloc}
+    = match w with
+      | VEmpty => v
+      | VBuf buf n => appendFrom v buf 0 (minNat n (array_len buf))
+
+  total fn appendFrom (1 v : Vec a) (buf : Array a) (i : Nat) (n : Nat) : Vec a ! {alloc}
+    decreases n - i
+    = if i ≥ n then v else appendFrom (push v (array_get buf i)) buf (i + 1) n
+
+  // Laws, for every element type, proved from the read-over-write axioms
+  // of arrays. Every vector this library builds has size ≤ capacity (push,
+  // set, reserve, dropLast and clear keep it); the laws that need it
+  // assume it.
+  theorem size_empty : size VEmpty = 0 := by { simp }
+  theorem size_push (v : Vec a) (x : a) : size (push v x) = size v + 1 := by { cases v }
+  theorem get_push_last (v : Vec a) (x : a) : get (push v x) (size v) = Some x := by { cases v }
+  theorem getOr_push_last (d : a) (v : Vec a) (x : a) : getOr d (push v x) (size v) = x := by { cases v }
+  theorem last_push (v : Vec a) (x : a) : last (push v x) = Some x := by { cases v }
+  theorem get_push_below (v : Vec a) (x : a) (i : Int) : 0 ≤ i ∧ i < size v ∧ size v ≤ capacity v ⇒ get (push v x) i = get v i := by { cases v }
+  theorem push_fits (v : Vec a) (x : a) : size v ≤ capacity v ⇒ size (push v x) ≤ capacity (push v x) := by { cases v }
+  theorem size_set (v : Vec a) (i : Int) (x : a) : size (set v i x) = size v := by { cases v }
+  theorem get_set (v : Vec a) (i : Int) (x : a) : 0 ≤ i ∧ i < size v ∧ size v ≤ capacity v ⇒ get (set v i x) i = Some x := by { cases v }
+  theorem get_set_other (v : Vec a) (i : Int) (j : Int) (x : a) : 0 ≤ i ∧ i < size v ∧ size v ≤ capacity v ∧ j ≠ i ⇒ get (set v i x) j = get v j := by { cases v }
+  theorem size_dropLast_push (v : Vec a) (x : a) : size (dropLast (push v x)) = size v := by { cases v }
+  theorem size_clear (v : Vec a) : size (clear v) = 0 := by { cases v }
+  theorem size_reserve (v : Vec a) (c : Nat) (x : a) : size (reserve v c x) = size v := by { cases v }
+  theorem reserve_capacity (v : Vec a) (c : Nat) (x : a) : c ≤ capacity (reserve v c x) := by { cases v }

@@ -57,12 +57,12 @@ var agentDomain = domainTable{
 			return domainOutcome{artifact: map[string]any{"decisions": decisions, "guarded": uint64(guarded)}, module: &md}, nil
 		})},
 		"injection-benchmark-run": {class: Report, run: agentRun(func(a *agent.Program) (domainOutcome, error) {
-			suites := map[string]any{}
-			for _, s := range a.Suites {
-				upper := s.Wilson()
-				suites[s.Name] = map[string]any{"trials": s.Trials, "successes": s.Successes, "upper_ppm": upper, "within_threshold": upper <= s.PPM}
+			b := a.Attack()
+			suites, err := a.CheckSuites(b)
+			if err != nil {
+				return domainOutcome{}, err
 			}
-			fields := map[string]any{"static": a.Exposure(), "suites": suites}
+			fields := map[string]any{"static": a.Exposure(), "measured": b.Record(), "suites": suites}
 			return domainOutcome{artifact: fields, fields: fields}, nil
 		})},
 	},

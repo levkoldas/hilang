@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=13 message="Krum over 5 clients tolerates fewer than 2 Byzantine clients (it needs n > 2f + 2)"
 module example::fed_krum where
   @[open] import std::federated
 

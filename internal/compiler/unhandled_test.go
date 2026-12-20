@@ -8,8 +8,9 @@ import (
 
 // An entry performing a user effect no handler handles is rejected before
 // native code generation, naming the operation and its effect. agent.hi
-// has no main: its entry is its own first function of one parameter
-// (helper), never a function the prelude or an import brings in.
+// has no main: its entry is its own first function of one parameter the
+// entry ABI admits (refund: helper takes a String), never a function the
+// prelude or an import brings in.
 func TestNativeEntryRejectsUnhandledEffect(t *testing.T) {
 	t.Parallel()
 	src, err := os.ReadFile("../../testdata/agent.hi")
@@ -20,7 +21,7 @@ func TestNativeEntryRejectsUnhandledEffect(t *testing.T) {
 	if err == nil {
 		t.Fatal("agent.hi compiled to native code")
 	}
-	if !strings.HasPrefix(err.Error(), "E.UNHANDLED: ") || !strings.Contains(err.Error(), "entry helper performs call of effect Agent") {
+	if !strings.HasPrefix(err.Error(), "E.UNHANDLED: ") || !strings.Contains(err.Error(), "entry refund performs propose of effect Agent") {
 		t.Fatalf("error %v (%v)", err, rep.Diagnostics)
 	}
 }

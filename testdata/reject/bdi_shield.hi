@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-bdi line=8 message="courier: plan walk performs move while door_open holds"
 module example::bdi_shield where
   @[open] import std::bdi
 

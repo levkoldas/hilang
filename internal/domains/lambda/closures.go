@@ -62,7 +62,7 @@ func Defunctionalize(md *core.ModuleData) (Closures, error) {
 		for _, k := range d.Ctors {
 			ctors[k.Name] = true
 		}
-		if d.Kind == "fn" || d.Kind == "research" {
+		if d.Kind == "fn" {
 			fns[d.Name] = true
 		}
 	}
@@ -324,10 +324,11 @@ func Validate(md *core.ModuleData, v *domains.View) (Validation, bool, error) {
 	}
 	engine := query.NewEngine(store)
 	backend.RegisterQueries(engine)
-	mod, _, err := backend.Lower(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: backend.X86_64, Opt: 0}, engine)
+	mod, rep, err := backend.Lower(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: backend.X86_64, Opt: 0}, engine)
 	if err != nil {
 		return Validation{}, false, fmt.Errorf("lambda: lowering %s: %w", entry.Name, err)
 	}
+	v.NoteRefused(rep.ChangesRefused)
 	val := Validation{Entry: entry.Name}
 	inputs := [][]int64{{}}
 	for range entry.Params {

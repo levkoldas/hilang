@@ -2,8 +2,11 @@ package lsp
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"hilang/internal/core"
 	"hilang/internal/hash"
@@ -22,6 +25,9 @@ type symbol struct {
 	decl  *core.Decl
 	uses  []ir.Span // in the document
 	ghost bool      // multiplicity 0: erased, never at run time
+	// scope is the source a local binder is visible in (the empty span
+	// for a global, visible everywhere).
+	scope ir.Span
 }
 
 func (s *symbol) global() bool { return s.kind == "decl" || s.kind == "ctor" }
@@ -46,6 +52,7 @@ type occurrence struct {
 // module.
 type index struct {
 	doc         hash.Hash
+	uri         string // the document's URI, as the client names it
 	text        string
 	files       map[hash.Hash]sourceFile
 	terms       []*core.Term
@@ -80,8 +87,8 @@ func (sc *scope) push(sym *symbol) *scope {
 	return &scope{sym: sym, next: sc}
 }
 
-func buildIndex(md *core.ModuleData, files map[hash.Hash]sourceFile, doc hash.Hash, cst *syntax.File) *index {
-	x := &index{doc: doc, text: files[doc].text, files: files, byName: map[string]*symbol{}, cst: cst}
+func buildIndex(md *core.ModuleData, files map[hash.Hash]sourceFile, doc hash.Hash, uri string, cst *syntax.File) *index {
+	x := &index{doc: doc, uri: uri, text: files[doc].text, files: files, byName: map[string]*symbol{}, cst: cst}
 	for i := range md.Decls {
 		d := &md.Decls[i]
 		if d.Name == "" || d.Kind == "import" {
@@ -142,20 +149,29 @@ func (x *index) nameSite(span ir.Span, name string) ir.Span {
 	return span
 }
 
-func (x *index) local(b *core.Binding, kind string) *symbol {
+func (x *index) local(b *core.Binding, kind string, scope ir.Span) *symbol {
 	if b == nil || b.Name == "" || b.Name == "_" {
 		return nil
 	}
-	sym := &symbol{name: b.Name, kind: kind, def: x.nameSite(b.Span, b.Name), typ: b.Type, mult: b.Mult, ghost: b.Mult == ir.Erased}
+	sym := &symbol{name: b.Name, kind: kind, def: x.nameSite(b.Span, b.Name), typ: b.Type, mult: b.Mult,
+		ghost: b.Mult == ir.Erased, scope: scope}
 	x.syms = append(x.syms, sym)
 	return sym
+}
+
+// cover is the smallest span of a's file holding a and b.
+func cover(a, b ir.Span) ir.Span {
+	if a.File != b.File || b.Hi == 0 {
+		return a
+	}
+	return ir.Span{File: a.File, Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
 }
 
 func (x *index) decl(d *core.Decl) {
 	var sc *scope
 	for _, b := range d.Params {
 		x.walk(b.Type, sc)
-		sc = sc.push(x.local(b, "param"))
+		sc = sc.push(x.local(b, "param", d.Span))
 	}
 	x.walk(d.Result, sc)
 	for _, c := range d.Contracts {
@@ -165,8 +181,12 @@ func (x *index) decl(d *core.Decl) {
 	x.walk(d.Body, sc)
 	for _, c := range d.Clauses {
 		inner := sc
+		var body ir.Span
+		if c.Body != nil {
+			body = c.Body.Span
+		}
 		for _, p := range c.Patterns {
-			inner = x.patterns(p, inner)
+			inner = x.patterns(p, inner, body)
 		}
 		x.walk(c.Body, inner)
 	}
@@ -175,17 +195,18 @@ func (x *index) decl(d *core.Decl) {
 	}
 }
 
-func (x *index) patterns(p *core.Pattern, sc *scope) *scope {
+// patterns binds the variables of p, visible in p and body.
+func (x *index) patterns(p *core.Pattern, sc *scope, body ir.Span) *scope {
 	if p == nil {
 		return sc
 	}
 	if p.Kind == core.PatVar && p.Name != "" && p.Name != "_" {
-		sym := &symbol{name: p.Name, kind: "pattern", def: p.Span, mult: ir.Unrestricted}
+		sym := &symbol{name: p.Name, kind: "pattern", def: p.Span, mult: ir.Unrestricted, scope: cover(p.Span, body)}
 		x.syms = append(x.syms, sym)
 		sc = sc.push(sym)
 	}
 	for _, a := range p.Args {
-		sc = x.patterns(a, sc)
+		sc = x.patterns(a, sc, body)
 	}
 	return sc
 }
@@ -219,7 +240,12 @@ func (x *index) walk(t *core.Term, sc *scope) {
 		}
 		inner := sc
 		if len(t.Binds) > 0 {
-			sym := x.local(t.Binds[0], "let")
+			// The binder is visible in the body, after the bound value.
+			scope := t.Span
+			if len(t.Args) > 1 && t.Args[1] != nil && t.Args[1].Span.File == t.Span.File {
+				scope = t.Args[1].Span
+			}
+			sym := x.local(t.Binds[0], "let", scope)
 			if sym != nil && sym.def.File == x.doc && t.Binds[0].Type != nil {
 				x.hints = append(x.hints, inlayHint{Position: offsetPosition(x.text, int(sym.def.Hi)),
 					Label: ": " + multPrefix(sym.mult) + t.Binds[0].Type.String(), Kind: 1, PaddingLeft: false})
@@ -236,7 +262,7 @@ func (x *index) walk(t *core.Term, sc *scope) {
 			core.KBorrow: "borrow", core.KNewRegion: "region"}[t.Kind]
 		for _, b := range t.Binds {
 			x.walk(b.Type, inner)
-			inner = inner.push(x.local(b, kind))
+			inner = inner.push(x.local(b, kind, t.Span))
 		}
 		for _, a := range t.Args {
 			x.walk(a, inner)
@@ -247,7 +273,11 @@ func (x *index) walk(t *core.Term, sc *scope) {
 		x.walk(a, sc)
 	}
 	for _, c := range t.Cases {
-		x.walk(c.Body, x.patterns(c.Pattern, sc))
+		var body ir.Span
+		if c.Body != nil {
+			body = c.Body.Span
+		}
+		x.walk(c.Body, x.patterns(c.Pattern, sc, body))
 	}
 }
 
@@ -267,7 +297,7 @@ func (x *index) cstFacts(md *core.ModuleData) {
 				x.proofs = append(x.proofs, c.Span)
 			}
 		}
-		if d.Kind != syntax.DeclFn && d.Kind != syntax.DeclResearch {
+		if d.Kind != syntax.DeclFn {
 			continue
 		}
 		g := x.byName[d.Name]
@@ -319,7 +349,15 @@ func multName(m ir.Mult) string {
 // signature renders an elaborated declaration's head with its inferred
 // effect row and grade.
 func signature(d *core.Decl) string {
+	s, _ := signatureLabel(d)
+	return s
+}
+
+// signatureLabel is signature(d) with the [start, end) UTF-16 offsets of
+// its explicit parameters.
+func signatureLabel(d *core.Decl) (string, [][2]int) {
 	var b strings.Builder
+	var params [][2]int
 	b.WriteString(d.Kind + " " + d.Name)
 	for _, p := range d.Params {
 		open, close := "(", ")"
@@ -328,7 +366,12 @@ func signature(d *core.Decl) string {
 		} else if p.Instance {
 			open, close = "[", "]"
 		}
-		fmt.Fprintf(&b, " %s%s%s : %s%s", open, multPrefix(p.Mult), p.Name, p.Type, close)
+		b.WriteByte(' ')
+		lo := utf16Len(b.String())
+		fmt.Fprintf(&b, "%s%s%s : %s%s", open, multPrefix(p.Mult), p.Name, p.Type, close)
+		if !p.Implicit && !p.Instance {
+			params = append(params, [2]int{lo, utf16Len(b.String())})
+		}
 	}
 	if d.Result != nil {
 		b.WriteString(" : " + d.Result.String())
@@ -339,7 +382,7 @@ func signature(d *core.Decl) string {
 	if d.Grade.Op != ir.GZero {
 		b.WriteString(" [" + d.Grade.String() + "]")
 	}
-	return b.String()
+	return b.String(), params
 }
 
 func (x *index) globals() []*symbol {
@@ -372,7 +415,29 @@ func (x *index) locationOf(s ir.Span) (location, bool) {
 	if !ok {
 		return location{}, false
 	}
-	return location{URI: pathURI(src.path), Range: irSpanRange(src.text, s)}, true
+	return location{URI: src.uri, Range: irSpanRange(src.text, s)}, true
+}
+
+// occurrences are the distinct source spans of sym: its definition (when
+// withDef) and its uses in the document, in source order.
+func (x *index) occurrences(sym *symbol, withDef bool) []ir.Span {
+	var out []ir.Span
+	seen := map[ir.Span]bool{}
+	add := func(s ir.Span) {
+		if _, ok := x.files[s.File]; ok && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if withDef {
+		add(sym.def)
+	}
+	uses := slices.Clone(sym.uses)
+	slices.SortFunc(uses, func(a, b ir.Span) int { return int(a.Lo) - int(b.Lo) })
+	for _, u := range uses {
+		add(u)
+	}
+	return out
 }
 
 func hover(doc *document, an *analysis, p position) any {
@@ -508,7 +573,7 @@ func definition(doc *document, an *analysis, p position) any {
 	return loc
 }
 
-func references(doc *document, an *analysis, p position) []location {
+func references(doc *document, an *analysis, p position, withDef bool) []location {
 	out := []location{}
 	if doc == nil || an == nil || an.idx == nil {
 		return out
@@ -518,11 +583,8 @@ func references(doc *document, an *analysis, p position) []location {
 	if sym == nil {
 		return out
 	}
-	if loc, ok := x.locationOf(sym.def); ok {
-		out = append(out, loc)
-	}
-	for _, u := range sym.uses {
-		if loc, ok := x.locationOf(u); ok {
+	for _, s := range x.occurrences(sym, withDef) {
+		if loc, ok := x.locationOf(s); ok {
 			out = append(out, loc)
 		}
 	}
@@ -573,7 +635,7 @@ func lexicalType(k syntax.TokenKind) int {
 	switch k {
 	case syntax.TokIdent, syntax.TokQIdent:
 		return tokVariable
-	case syntax.TokKeyword, syntax.TokDirective:
+	case syntax.TokKeyword:
 		return tokKeyword
 	case syntax.TokInt, syntax.TokFloat:
 		return tokNumber
@@ -590,7 +652,7 @@ func lexicalType(k syntax.TokenKind) int {
 
 // semanticTokens classifies the lexical tokens, marking the binders of
 // multiplicity 0 and their uses as ghost and the text of proofs as proof.
-func semanticTokens(doc *document, an *analysis) map[string]any {
+func semanticTokens(doc *document, an *analysis, r *rangeObj) map[string]any {
 	data := []uint32{}
 	if doc == nil {
 		return map[string]any{"data": data}
@@ -619,10 +681,21 @@ func semanticTokens(doc *document, an *analysis) map[string]any {
 		}
 		return false
 	}
+	// The requested range, as byte offsets: tokens overlapping it.
+	from, to := 0, len(doc.Text)
+	if r != nil {
+		from, to = positionOffset(doc.Text, r.Start), positionOffset(doc.Text, r.End)
+	}
+	toks := doc.Tokens
+	byStart := func(a, b syntax.Token) int { return int(a.Span.Lo) - int(b.Span.Lo) }
+	if !slices.IsSortedFunc(toks, byStart) {
+		toks = slices.Clone(toks)
+		slices.SortStableFunc(toks, byStart)
+	}
 	// Each token becomes one entry per line it covers; lengths and
-	// columns are UTF-16 code units, as the protocol requires.
-	toks := append([]syntax.Token{}, doc.Tokens...)
-	sort.SliceStable(toks, func(i, j int) bool { return toks[i].Span.Lo < toks[j].Span.Lo })
+	// columns are UTF-16 code units, as the protocol requires. Positions
+	// advance with the tokens, so the encoding is linear in the text.
+	cur := textCursor{text: doc.Text}
 	prev := position{}
 	for _, t := range toks {
 		kind := lexicalType(t.Kind)
@@ -635,13 +708,19 @@ func semanticTokens(doc *document, an *analysis) map[string]any {
 			kind = tokProof
 		}
 		lo, hi := min(int(t.Span.Lo), len(doc.Text)), min(int(t.Span.Hi), len(doc.Text))
+		if lo >= to {
+			break // the tokens are in source order
+		}
+		if hi <= from {
+			continue
+		}
 		for lo < hi {
 			end := hi
 			if nl := strings.IndexByte(doc.Text[lo:hi], '\n'); nl >= 0 {
 				end = lo + nl
 			}
 			if length := utf16Len(doc.Text[lo:end]); length > 0 {
-				start := offsetPosition(doc.Text, lo)
+				start := cur.advance(lo)
 				dc := start.Character
 				if start.Line == prev.Line {
 					dc -= prev.Character
@@ -653,4 +732,26 @@ func semanticTokens(doc *document, an *analysis) map[string]any {
 		}
 	}
 	return map[string]any{"data": data}
+}
+
+// textCursor maps increasing byte offsets of text to positions,
+// scanning each byte once.
+type textCursor struct {
+	text string
+	off  int
+	pos  position
+}
+
+func (c *textCursor) advance(off int) position {
+	for c.off < off {
+		r, size := utf8.DecodeRuneInString(c.text[c.off:])
+		if r == '\n' {
+			c.pos.Line++
+			c.pos.Character = 0
+		} else {
+			c.pos.Character += utf16.RuneLen(r)
+		}
+		c.off += size
+	}
+	return c.pos
 }

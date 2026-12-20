@@ -25,7 +25,8 @@ A build is for one exact machine: the triple and the CPU's instruction-set exten
 `rva23u64`), or either followed by `,+feature` / `,-feature`. `native` reads `/proc/cpuinfo` and
 keeps the features every core has; it exists only when the target is the host (Linux, same
 architecture), so a cross or freestanding build names its CPU, and an omitted `--target` is the
-host's triple. Wasm and eBPF triples take no CPU. The resolved feature list (`backend.Features`)
+host's triple. Wasm and eBPF triples take no CPU: the triple fixes their features
+(`backend.FixedFeatures`; `wasm32-wasi-threads` has `threads`). The resolved feature list (`backend.Features`)
 is part of the configuration digest, the manifest (`target_cpu`) and `hibuild`'s action platform,
 so artifacts for different CPUs never share a cache entry. The backend selects instructions for
 exactly those features, with no run-time detection and no fallback path:
@@ -42,8 +43,10 @@ exactly those features, with no run-time detection and no fallback path:
 | RISC-V `zba` | `sh3add` for indexed addresses | `slli`+`add` |
 | RISC-V `zbb` | `cpop`, `clz`, `ctz`, `andn` | SWAR / smear sequences (expandBitCounts) |
 | RISC-V `zicond` | `czero.eqz`/`czero.nez` selects | mask arithmetic |
+| RISC-V `v` (RVV 1.0; in `rva23u64`) | vector-length-agnostic vector loops (`vsetvli` strip mining, LMUL 4, no scalar epilogue), `vfredosum` ordered sums | scalar loops |
 | x86-64 `ibt` | `endbr64` at every indirect-branch target (the stack-overflow signal handler, exported functions); property claims IBT | no landing pads, no claim |
 | x86-64 `shstk` | property claims shadow-stack compatibility (every return matches its call) | no claim |
+| Wasm `threads` (the `wasm32-wasi-threads` triple) | wasi-threads: imported shared memory, `thread-spawn`, `memory.atomic.wait64`/`notify` (Threads and atomics, below) | `spawn` runs the function to completion |
 
 `clz`, `bic` (and-not) are base AArch64; Wasm has `i64.popcnt/clz/ctz`; eBPF uses the
 expansions. On x86-64 the ELF also records the micro-architecture level the features need
@@ -59,7 +62,31 @@ value becomes a constructor of the generated data type `Fn%` (fields: captured l
 application whose head is not a known top-level function becomes `apply%k f a1 … ak`, a generated
 function matching on the constructor. Under-application builds a partial-application constructor;
 over-application applies the result to the remaining arguments. Closures are ordinary boxed data
-and every target keeps direct calls only; a lambda reaching `Build` is an error.
+and, within one object, every call is direct; a lambda reaching `Build` is an error.
+
+The closure ABI (`internal/core/closureabi.go`, `indirect.go`; choices.md C22) is the one place
+code addresses exist. A closure crossing to another object (separate compilation) or to C is two
+words: the address of `closure%entry%k` (`OpFuncAddr`, which makes it address-taken: `endbr64`
+under IBT) and the closure as its environment; `Build` splits each closure argument of an
+`extern` call that way (`closureABIArgs`) and compiles the entries it needs. A function exported
+with closure parameters is a wrapper taking the two words, building an imported-closure
+constructor and calling `name%ho`; `apply%k` on that constructor is `call%indirect code args…
+env`, lowered to `OpCallIndirect` whose Target is its signature (every word an int) and the
+closure type's declared row: the call's mod/ref summary (memssa, no_alloc, constant-time). An
+indirect callee may always allocate. The allocator keeps the code address out of the call's
+argument registers. Encodings: x86-64 `lea`/`call r/m64`, AArch64 `adrp`+`add` (relocations
+against the function's symbol)/`blr`, RISC-V `auipc`+`addi`/`jalr`, Wasm a funcref table slot
+(`OpFuncAddr` resolves to the constant, like a constant's address) and `call_indirect`, LLVM
+`ptrtoint`/an indirect `call`; eBPF rejects both (`CapIndirectCalls`). Each FuncMap records its
+indirect calls' signatures (`Indirect`) and function addresses (`Funcs`), which the lifters read
+back as `OpCallIndirect`/`OpFuncAddr`; cf-protect admits only recorded indirect calls.
+
+Device accesses (`OpMMIORead`, `OpMMIOWrite`, and `OpFence` with Target `io`; core `mmio.go`,
+choices.md C20) exist only on freestanding targets. Every analysis keeps them in program order
+with each other, fences and calls, never removes one, and treats each as possibly writing any
+memory. Each is one load, store or fence the FuncMap marks (`MMIO`): on x86-64 the same
+instruction as an ordinary access (`mov r, [r10]`, `mfence`), which the lifters read as the device
+operation where marked; a wrong mark only fails the proof.
 
 Known closures (`SpecializeKnownClosures`, run right after defunctionalization): `apply%k` applied
 to a closure constructor becomes that constructor's case body, its fields and arguments bound by
@@ -116,14 +143,14 @@ an arithmetic certificate the kernel's prover replays.
 | Pass | Rewrite |
 |---|---|
 | bce | `array_get`/`array_set` with a proved `0 ≤ i < len(a)` use the unchecked primitives |
-| inplace-update | `array_set` on a linear or freshly built array updates in place |
-| lifetime-place | a linear array's single read releases it (`array_get%last`) |
+| inplace-update | `array_set` on a unique array (fresh, or held by a linear binding no other reference reaches: `core/uniqueness.go`) updates in place; a match on a unique local whose arm returns a constructor of the scrutinee's type with no more fields marks both (`CellReuse`), and the backend builds that value in the matched cell; the kernel re-checks each one |
+| lifetime-place | a unique linear array's single read releases it (`array_get%last`) |
 | proof-rewrite | dominating reads are reused; identity casts erased |
 | smt-peephole | branches and comparisons decided by the facts are folded |
-| contract-specialize / pre-minversion | `f%spec` optimized under `requires`; proved call sites call it, the rest are guarded. The precondition is instantiated with the arguments it names: a closure argument it does not name is irrelevant, an array argument enters through its length (`len(array_set d i v) = len(d)`, `len(array_new n x) = n`), so a self-recursive loop's own call proves it and the loop stays in its clone |
+| contract-specialize / pre-minversion | `f$spec` optimized under `requires`; proved call sites call it, the rest are guarded. The precondition is instantiated with the arguments it names: a closure argument it does not name is irrelevant, an array argument enters through its length (`len(array_set d i v) = len(d)`, `len(array_new n x) = n`), so a self-recursive loop's own call proves it and the loop stays in its clone |
 | effect-fuse | `@[state]` effects: get after put is the put value, overwritten puts disappear |
-| atom-linearize | atomic sections over exclusively owned arrays are marked fence-free |
-| cap-strip | unread capability parameters and implicit type parameters are erased with their arguments |
+| atom-linearize | atomic sections over unique arrays are marked fence-free |
+| cap-strip | unread capability parameters and implicit type parameters are erased with their arguments; `revoke` and `revise` (which act on capabilities, which have no runtime value) become `()`, and `consume(x)` becomes `x` |
 
 ## Memory, data and I/O
 
@@ -131,31 +158,78 @@ an arithmetic certificate the kernel's prover replays.
   AArch64, s10/s11 on RISC-V, two globals on Wasm). Natively it is one anonymous mapping reserved
   at startup with `MAP_NORESERVE` (64 GiB, halved while the kernel refuses, down to 4 MiB): pages
   are committed on first touch, so the arena grows with no code on the allocation path. Wasm starts
-  with 4 MiB and `memory.grow`s by the missing pages or its current size, whichever is larger.
-  Allocation checks capacity without overflow (exit 71); out-of-bounds accesses exit 70. `region r where e` takes a
-  heap mark and resets it at exit unless the result may hold arena memory (region-arena); a linear
-  array released at the arena top is popped (lifetime-place). eBPF rejects allocating programs.
+  with 4 MiB and `memory.grow`s by the missing pages or its current size, whichever is larger; on
+  wasi-threads each thread's arena is a chunk of the shared memory that grows by at least 4 MiB and
+  moves to the new pages when another thread grew the memory since (a reset to a mark below the
+  chunk is refused).
+  Freestanding images have a fixed arena in `.bss` sized by the program (choices.md C6:
+  `--arena`, else the entry's proved allocation bound, else 64 MiB). Allocation checks capacity without overflow (exit 71); out-of-bounds accesses
+  exit 70. `region r where e` takes a
+  heap mark and resets it at exit (region-arena). A result that may hold arena memory is evacuated
+  instead (`evacuate.go`): the call `hi%region%K (v, mark)`, K the key of the result's layout, is the
+  region's exit. It allocates a zeroed forwarding bitmap (a bit per word of the region) and a result
+  slot at the arena top, copies what v reaches inside the region with the type-directed copiers
+  `hi%evac%K (v, slot, lo, bitmap, delta)` (a copied block's first word becomes its copy's final
+  address and its bit is set, so shared objects are copied once; a block's last field of its own
+  layout — a list's tail — is copied by the copier's loop, not a call), slides the copies down to
+  the mark and resets the arena past them. Each has a reference form generated from the layout
+  (`reference_runtime.go`); `verifyRegions` and the reclamation checks treat the call as the
+  region's exit and its result as memory outside the region; the inliner never inlines it. On
+  wasi-threads a region whose result holds arena memory takes no mark and keeps its memory: its
+  arena may have moved to another chunk, below which the slide to the mark could run. A
+  closure is copied as the constructor of the defunctionalized data type `Fn%` it is: each field is
+  typed by the value it captured (`core.Defunctionalize`), so the copier follows the captured
+  lists, strings and closures. A result that holds a channel endpoint or a `Shared` array (or a
+  closure that captured a value whose type is not known: another object's closure) keeps the
+  region's memory: those objects are shared with other threads — a spawned task or the peer
+  endpoint holds the same address and reads it concurrently — so moving them, or reclaiming the
+  block they occupied, would leave the other thread with a stale address. A unique
+  linear array released at the arena top is popped (lifetime-place), and a constructor marked for
+  cell reuse (core `CellReuse`, placed by inplace-update) is stored into the matched cell (`data.go`
+  `constructAt`). The arena has no per-size free lists: an allocation is one bump on every target,
+  which the evacuation's slide of contiguous copies and the regions' mark discipline rely on; data
+  cells are never released one by one (cell reuse recycles them in place, with no bookkeeping), and
+  arrays released below the top return with their region. eBPF rejects allocating programs,
+  and, before encoding, every call graph the Linux verifier rejects (`bpf_calls.go`): recursion,
+  chains of more than 8 frames, and chains whose frames (spill slots plus helper scratch words,
+  each frame rounded up to 32 bytes) exceed 512 bytes. eBPF programs are described in their own
+  section below.
 - Data values are words (`data.go`): enums are tags, single-field types their field, `@[repr(sentinel, n)]`
   options use n for the empty case, `@[repr(packed, b)]` packs tag and proved-range fields, all
-  else are arena blocks with a tag word only for multi-constructor types.
+  else are arena blocks with a tag word only for multi-constructor types. Pairs and binary sums
+  are built-in data of that kind: a pair is a block of its two components, `inl`/`inr` a block of
+  its tag (0, 1) and its payload, so both pass to and return from calls, nest (a triple is a pair
+  of a pair), and match like constructors (`(a, b)`, `inl p`, `inr p` patterns, nested). A pair
+  whose first component is an erased witness (`(0 n : Nat) ** Vect n Int`) is its second
+  component after monomorphization.
 - Strings are UTF-8 bytes: a length word, then the bytes packed eight to a word and NUL-terminated
   (`strings.go`); a string value points at its first byte. `string_len/byte/concat/slice/eq` and
   `print_string` work on bytes.
 - System calls are one op, `OpSys` (`sys.go`): `write`, `read`, `open` (openat with `AT_FDCWD`,
-  read-only) and `close` map to Linux numbers per target and to WASI preview1 `fd_write`,
-  `fd_read`, `path_open` (against the first preopened directory) and `fd_close`. WASI preview1
+  read-only), `create`, `append`, `opendir`, `close`, `unlink`, `rmdir`, `mkdir`, `rename`,
+  `statx`, `getdents`, `poll`, `clock_gettime`, `nanosleep`, `mbind` and the futex wait and wake
+  map to Linux numbers per target, and to their WASI preview1 counterparts (`fd_write`,
+  `fd_read`, `path_open` against the first preopened directory, `fd_close`,
+  `path_filestat_get`, `fd_readdir`, `clock_time_get`, `poll_oneoff`, `environ_get`, …). WASI preview1
   passes 32-bit pointers into the memory exported as `memory`: a wasm32 module's own memory (iovecs
   and result words at the arena pointer, or after the constants without an arena); on wasm64 a
   second, 32-bit memory (the WASI window, memory 1; the program's 64-bit memory is exported as
   `heap`). A wasm64 call copies its buffer or path into the window with `memory.copy` (and a read's
   bytes back on success), growing the window to fit (exit 71 if refused); one call moves at most
   1 GiB, a larger request being a short read or write. Wasm modules are WASI commands
-  exporting `_start`. `file_open`/`file_close` return −1 on any failure, `file_read` an empty
-  string.
-- The entry ABI and standard I/O follow `docs/spec/choices.md` C12 (`entry.go`, `io.go`). `OpArgv` is the
+  exporting `_start`. A failed call returns a negative value, which std::os turns into an
+  `IoError` (choices.md C18).
+- The entry ABI and standard I/O follow `docs/spec/choices.md` C18 (`entry.go`, `io.go`). `OpArgv` is the
   argument block: the initial stack pointer natively, and WASI `args_get` on Wasm. Int/Nat
   parameters are parsed in IR. std::io's native `Io` effect and `print_string`/`print_int` write
-  standard output through a static `.bss` buffer, flushed at program exits.
+  standard output through a static `.bss` buffer, flushed at program exits. Where threads run
+  (Linux, wasi-threads) one futex mutex, the word `hi%outlock` (0 free, 1 held, 2 held with
+  waiters; Drepper's mutex with compare-and-swap), guards the buffer and the formatting scratch:
+  `hi%out`, `hi%flush`, `hi%writeInt`, `hi%writeChar` and `hi%put` hold it for the whole operation,
+  so each write's bytes reach their descriptor together. Taking a free lock is one compare-and-swap,
+  releasing an uncontended one one decrement; a contended taker sleeps in `futex` wait
+  (`memory.atomic.wait64` on wasi-threads) and a release that finds waiters wakes one. Freestanding
+  programs have one thread and no lock.
 - `print_int` writes through that buffer; session endpoints from
   `channel_new`/`channel_peer` are FIFO buffers (send to a full buffer exits 72, receive from an
   empty one 73); atomic sections over shared arrays are fenced (mfence, dmb ish, fence rw,rw,
@@ -264,7 +338,10 @@ after the release, and no region value escapes through a store). LIR is the same
 `destroySSA` and `Allocate`, without effect rows, checked by `ValidateModule` (`validate.go`):
 operand shapes, call arity, reachability, definite assignment of registers across clobbers and
 register typing (`checkLIRTypes`, TAL-style block preconditions whose text is hashed into the
-validation hash). `interp.go` is the reference interpreter all validation runs on.
+validation hash). `interp.go` is the reference interpreter all validation runs on; it runs each
+function as code compiled for the run (`interp_code.go`: registers and slots numbered into a frame
+reused per call depth, phi arguments resolved per edge, callees and constants resolved, each
+instruction classified once), with exactly the semantics and diagnostics of the IR.
 
 ## Optimization pipeline (`api.go`)
 
@@ -272,8 +349,8 @@ validation hash). `interp.go` is the reference interpreter all validation runs o
 optimization or feature is left out, gated off by default or cut short because its gain is
 small or its cost in compile time is large: the default level is `--opt=4` (everything,
 including superoptimization and PBQP allocation), e-graphs and tensor e-graphs saturate to a
-fixpoint, memory forwarding walks whole definition chains, the inlining plan searches up to
-2^28 evaluations, superoptimization covers every block, and every pass of every function is
+fixpoint, memory forwarding walks whole definition chains, the inlining plan is solved to proven
+optimality, superoptimization covers every block, and every pass of every function is
 proved. The remaining limits are memory bounds on graph sizes, termination bounds on rewrite
 rounds, and cost models that weigh binary size and speed (unrolling, if-conversion, inlining
 growth) — none trades binary quality for compile time.
@@ -289,25 +366,36 @@ the CFG rewrites as the `CFGEquality` query. Per function, to a fixpoint:
 |---|---|---|
 | CFGEquality | spine.go, cfg_egraph.go | simplifyCFG, if-conversion and tail recursion to their own fixpoint, then block-level equality saturation (cfg-egraph): e-classes are continuations, e-nodes block shapes; congruence closure merges bisimilar blocks (empty-jump bypass, if with congruent successors → jump, cross-jumping of identical block-local tails within one loop), and return/exit blocks of ≤ 4 instructions are duplicated into jumping predecessors when the loop-weighted jump costs more than the copy |
 | simplifyCFG | simplifycfg.go | branch folding, block merging, empty-block bypass, return duplication, jump threading |
-| if-conversion (branch-shape) | ifconvert.go | diamonds/triangles/return pairs with ≤ 4 cost → `Select` (CMOV) |
+| if-conversion (branch-shape) | ifconvert.go | diamonds/triangles/return pairs with ≤ 4 cost → `Select` (CMOV), including two latches carrying different next values into their loop's header (collatz's `n & 1 ? 3n+1 : n >> 1`) |
 | tail recursion | tailrec.go | loops with parameter phis; accumulator recursion for add/mul/and/or/xor |
 | SCCP | sccp.go | Wegman–Zadeck |
 | ranges | ranges.go | interval analysis over SSA with widening/narrowing, refined by dominating branch conditions: checked ops proved in range become wrapping, decided branches and comparisons fold |
 | aegraph | aegraph.go, rules.go | hash-consed e-graph saturated by its rewrite rules (folding, identities, reassociation, strength reduction, signed magic division, user laws) with egg-style deferred rebuilding, to a fixpoint (bounded only by `egNodeBudget`, 2^20 nodes; proof unfolding to depth 16); every rule instance enters only when proved over both sides by `bv.Equivalent` (ring normal form, complete for commutative-ring identities, then a BDD) or, for constant division, when its magic triple satisfies the Granlund–Montgomery bound (`bv.MagicValid`) and the emitted quotient is the Granlund–Montgomery template (`bv.DivisionMatches`); user laws are recorded as `ring` claims; every union carries a proof-forest edge (rule claims, congruence or constant folding; `egraph_proof.go`, after Flatt et al., FMCAD 2022) and the Extract query certifies only what the extracted code relies on: the explanation of each original node against its extracted member, constant folds as `fold` claims; a function's e-graph is merged, proof forest included, into one global saturated e-graph per laws and target shared by every function, module and build (`egraph_merge.go`, kept in the query store, compacted beyond `egBaseBudget` (2^17) nodes to half the budget — the classes the last function used plus the newest rest — so compaction runs at most once per `egBaseBudget/2` new nodes; the decoded base is memoized in process by content hash (`egraph_cache.go`) and each function merges into a clone), and extraction is demand-driven from the function's own classes, so earlier rewrites are reused across functions, edits and compilations — output may therefore depend on the cache's history, and `hic --repro` compiles without a persistent cache; Knuth extraction on critical-path latency, Click GCM placement guarded by down-safety, with lazy-code-motion style phi merges at joins (GVN, LICM, PRE without speculating multi-cycle operations), compare/branch and compare/select fusion, pure-call CSE |
 | induction variables | indvars.go | chains of recurrences; closed-form exit values; dead loop deletion |
-| full unrolling (unroll-by-grade) | unroll.go | LCSSA + peeling of loops with constant trip count ≤ 8 |
+| full unrolling (unroll-by-grade), unroll-twice | unroll.go | LCSSA + peeling of loops with constant trip count ≤ 8; an innermost loop of pure arithmetic with ≤ 16 instructions otherwise gets a second copy of its body inside the loop (the exit test kept between the copies), so values rotating through its phis need no back-edge copies |
 | DCE | dce.go | mark-sweep over SSA, calls to pure callees that cannot exit deletable |
 | redundant calls | effects.go | dominator-scoped value numbering of deterministic calls (effects only exn/throw/raise/div, no memory reads, writes or allocation) |
-| vectorize / simd-synth | vector.go | canonical array loops (maps, and add/xor/or/and reductions) split into a SIMD body over the target CPU's lane count (4 with AVX2, else 2) and the scalar loop as epilogue, run every round so loops made by tail recursion qualify; lane programs: the scalar body's own chain of lane operations, unless an enumerated program (proved by ring normal form or BDD) is cheaper (SSE2/AVX2, NEON, SIMD128); the 64-bit lane multiply is `i64x2.mul` on SIMD128 and a `pmuludq` sequence on x86-64 (none on NEON) |
-| memory forwarding | memssa.go | Memory SSA over the whole function: loads walk their memory state's definition chain to a store of the same word (forwarding) or a dominating load (reuse), through phis whose inputs agree; alias-eliminate from origin sets (allocation sites, parameters, unknown) with escape analysis and byte ranges, modref-precise from module-wide mod/ref summaries (written parameters, indirect writes, captures) |
+| vectorize / simd-synth | vector.go, vector_fold.go, vector_avx2.go, vector_rvv.go | canonical array loops (fills, copies, maps, add/xor/or/and reductions and ordered binary64 folds) split into a SIMD body over the target CPU's lane count (4 with AVX2, else 2) and the scalar loop as epilogue, run every round so loops made by tail recursion qualify; on RISC-V with `v` one vector-length-agnostic RVV loop (`vsetvli` asks for the elements left) runs every element and the scalar loop none. Lanes are 64-bit words, integers or binary64 (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`: the scalar IEEE operation per lane in the scalar operand order, so a float map is bit-exact). Lane programs: the scalar body's own chain of lane operations, unless an enumerated integer program (proved by ring normal form or BDD; up to four operands) is cheaper; float programs are never synthesized. Loop invariants — registers or constants, any mix of integer and binary64 — are broadcast once before the loop: the first in C (lane operand `c`) when no second source takes it, the others in the instruction's Args (`c1`…), up to seven (XMM8–XMM15 on x86-64, v18–v25 staged as d18–d25 on AArch64, Wasm locals; three on RVV: v16, and v0 and v28 staged through ft0/ft1), so `x·3.0 + 1.0` is `fmul x c; fadd t0 c1`. A float accumulator is never reassociated (no law makes IEEE addition associative): `fold-fadd`/`fold-fsub`/`fold-fmul` compute the lanes a vector at a time and fold them into the accumulator one by one in element order from the loop's own initial value (`vfredosum` on RVV, which has no ordered product: RVV folds only sums). The 64-bit lane multiply is `i64x2.mul` on SIMD128, `vmul.vv` on RVV and a `pmuludq` sequence on x86-64 or 32-bit products on NEON. A reduction or fold reads its sources at any affine index `s·k + o` with `o` a loop-invariant register (a constant offset stays scalar: the provers do not yet relate it): the vector instruction reads from `base + 8·o`, computed before the loop, and an integer reduction on x86-64 with AVX2 also with a stride `s ≠ 1` (`reduce-add@1,64`: lane `j` of the second source is `C[64·j]`), its lanes gathered by `vpgatherqq` — matmul's column of B |
+| memory forwarding, scalar replacement | memssa.go, sroa.go | Memory SSA over the whole function: loads walk their memory state's definition chain to a store of the same word (forwarding) or a dominating load (reuse), through phis whose inputs agree; alias-eliminate from origin sets (allocation sites, parameters, unknown) with escape analysis and byte ranges, modref-precise from module-wide mod/ref summaries (written parameters, indirect writes, captures). Then scalar replacement of aggregates: constant-size blocks are grouped with the copies and phis (joins and loop headers) that carry their address, and a group escapes when an address is used other than as the base of a word access at a constant index inside every block of the group (call, store as a value, return, comparison, offset, phi with an outside operand). A group that does not escape and whose blocks are written only where they are allocated has its loads replaced by the stored fields (through a phi of pointers, a phi of fields; at a loop header, fields carried around the loop), so matches on known tags fold; one with no load left loses its stores and allocations |
 
-A `bdd` proof (`bv.ProveEqual`, which the certificate checker runs too) first abstracts the
-products whose BDDs grow exponentially with the word size — every outermost product of two
-non-constant words and every high product (`mulhi`, `umulhi`) — to fresh variables, structurally
-equal products to the same one. An identity proved for every value of those variables holds for
-the products' values. When the abstract proof fails, 32 of its counterexamples are evaluated on
-the original sides; a difference refutes the claim at once, and only when none differs is the
-claim decided by the BDD of the products themselves.
+A `bdd` proof (`bv.ProveEqual`, which the certificate checker runs too) first abstracts, on each
+side, every outermost operation that also occurs in the other side to a fresh variable
+(structurally equal subterms to the same one): rewrites mostly relate their sides through shared
+operands (`x − y = 0 ⇔ x = y`), whose own BDDs — magic-division quotients, products by dense
+constants — can exceed the node budget although the identity over them is tiny. An identity
+proved for every value of those variables is a substitution instance away from the claim. Failing
+that, it abstracts the products whose BDDs grow exponentially with the word size — every outermost
+product of two non-constant words and every high product (`mulhi`, `umulhi`) — to fresh
+variables, structurally equal products to the same one. When that abstract proof fails, 32 of its
+counterexamples are evaluated on the original sides; a difference refutes the claim at once, and
+only when none differs is the claim decided by the BDD of the products themselves. Every
+operator's BDD encoding is tested against `bv.Eval` exhaustively over small words and on random
+64-bit ones.
+
+An e-graph extraction is certified by explaining every original node of the classes the code
+reads against the chosen member — including the conditions it reads only through a fused
+comparison (a branch or select on a chosen comparison), whose original comparison may have been
+rewritten.
 
 Translation validation (`validation.go`, `symbolic.go`, `valuegraph.go`, `internal/vg`): every
 optimizer pass records its before/after hashes and rule claims. Functions in the pure, loop-free
@@ -351,12 +439,40 @@ associate. It folds `x − x`, `x ⊕ x`, `x < x`, `x = x` and the like. The gra
 A division, remainder or checked operation the builder made pure (it cannot trap or overflow)
 folds like any pure operation. A load is forwarded from a store to the same word: addresses
 compare as `base + 8·(index + k)`, with constant multiples of 8 moved out of the base. Indices
-that differ by d are distinct words only when 8·d ≠ 0 mod 2⁶⁴.
+that differ by d are distinct words only when 8·d ≠ 0 mod 2⁶⁴. Words of distinct blocks are
+distinct — two allocations, or an allocation and a parameter's block (memory safety: an access
+stays within the live block its address derives from) — and a load reads past an allocation of
+another block. A fresh block is sealed when its address (through value gammas, mus and etas of
+addresses) only ever serves as the base of word loads and stores; a load of a sealed block reads
+past every other effect (calls, system calls, atomics), which cannot reach it. A load through a value gamma of bases is the gamma of the loads, each reading the
+arm of a world gamma on the same condition, so a load through a phi of pointers is forwarded on
+each path; a load at a constant index through a mu of bases, in a world mu of the same depth, is
+the mu of the loads of the initial and the next world and base (every mu of depth d at a point
+reads the same iteration), so a block carried around a loop is forwarded on each edge.
+
+When the two roots are not proved equal, the allocations nothing observes are erased
+(`internal/vg/erase.go`) and the proof runs once more without them. A class is free when a
+member computes it without the pointer of an erased allocation, well-founded except through a
+mu's next operand (νX. μY.), with the world after an erased allocation or a store into its
+block free when the world before is. When both roots are free, the graph of the free nodes,
+each erased world after merged into the world before, replaces the graph: worlds then compare
+modulo the erased blocks, which no free node reads, and the nodes that could (unforwarded loads
+of the block, calls passed its address) are dropped rather than kept to derive equalities from
+the merged worlds. Only constant-size allocations are erased, and an allocation a root needs —
+returned, passed to a call, stored outside erased blocks, chosen by a needed gamma, read by an
+unforwarded load — is kept while the others are tried again. Allocation addresses being
+unspecified and arena exhaustion no obligation of an unobservable allocation
+(`docs/spec/choices.md` C2), the erased program's outcome is the original's.
 
 It applies gamma rules (`internal/vg/gamma.go`, `choice.go`):
 
 - A negated, conjoined or disjoined 0/1 condition is decomposed into nested gammas.
 - A gamma inside an arm on the arm's own condition is decided.
+- When the rules saturate without a proof, a last retry orders nested gammas by atom, as
+  decision diagrams do: `gamma(c, t, f)` whose arms hold a gamma on a lesser atom `d` becomes
+  `gamma(d, gamma(c, t|d, f|d), gamma(c, t|¬d, f|¬d))`, each arm taken where `d` decides it.
+  Choices two programs nest in different orders meet. The trees can grow exponentially, so the
+  first attempts run without it.
 - A choice between two applications of one operation becomes the operation of the choices. This
   covers calls and effects, whose world operands are chosen by a world gamma.
 - Choice pairs `R ∧ c ↦ a`, `R ∧ ¬c ↦ b` join into `R ↦ gamma(c, a, b)`, and split back
@@ -388,14 +504,29 @@ every call to a non-recursive function of the module expanded by a reference inl
 parameter loads reading the arguments, returns joining at the continuation, exits kept).
 Vectorization is proved by strip mining (`stripmine.go`): the vectorized function with each
 `OpVector` replaced by its reference loop (`expandVectors`: lanes `j <u D`, the lane program per
-element, a reduction folded from its identity) is compared with the original whose loop first runs
+element, a strided source read at `s·j`, a reduction folded from its identity) is compared with the original whose loop first runs
 a copy that also leaves when `k ≥u D` and then continues in the loop itself (`stripMine`; `while c:
 F` is `while c ∧ c′: F; while c: F` for any `c′`). The vector count is `n & −L` for `n ≥ 0` and 0
 otherwise (`vectorCount`), so the copy's exit test reduces to `k ≥u D` by the bounded-index rule.
 Layout is
 proved by a `block-order` claim: the after function is the before function's blocks, by label and
 text, permuted with the entry block first (MIR control flow names its targets, so only the
-entry's position carries meaning). Proofs are memoized process-wide by the pair of canonical
+entry's position carries meaning). Before the value-graph search, a change whose pass recorded a
+witness (`witness.go`, after Namjoshi and Zuck's witnessing transformations) is checked locally:
+the pass records the correspondence it made (`Function.witness`: substitutions, blocks it copied
+with their register maps — the unroller's peeled iterations — and, for inlining, the calls it
+expanded with the names it gave them, which a reference expansion `spliceCall` replays on the
+before side), and `buildSimWitness` turns it into synchronization points (every loop header of
+after, blocks paired with a loop header of before, joins many paths reach), a register relation
+at each, and candidate memory facts (a word a replaced load read holds its value), pruned to the
+inductive ones Houdini-style (`refineFacts`). `checkSimulation` runs every path of after from a
+point to the next point or an exit symbolically over symbols for the related registers and a
+world holding the point's facts, runs before alongside (branches decided by the path's facts,
+or by `vg.Prove` against an assumed condition, otherwise split on both outcomes, infeasible
+combinations dropped), and proves the relation, the facts, or the outcome at each end, one
+loop-free obligation at a time. A wrong witness only fails an obligation; the change then falls
+back to the search. The claim is `witness-simulation`, its payload the two texts (bound to the
+claim's digests), the expanded callees, the call summaries and the witness. Proofs are memoized process-wide by the pair of canonical
 text hashes (`proofMemo`, cleared past 256 MB of payloads): every prover is a deterministic
 function of the two texts, so another optimization level or module meeting the same change reuses
 the proof. A change no prover proves is also run in the interpreter on 16 argument vectors
@@ -431,7 +562,7 @@ always emitted, a phi at every join. It shares with the builder only what define
 (the data layout and patterns, the builtins' expansions, the program exit, the emission
 primitives) and the skeleton of `build` (monomorphization, defunctionalization, naming,
 reachability, runtime functions); the entry wrapper parses Int and Nat arguments by its own
-transcription of `docs/spec/choices.md` C12 (`refArgument`), and the runtime functions (`hi%out`,
+transcription of `docs/spec/choices.md` C18 (`refArgument`), and the runtime functions (`hi%out`,
 `hi%writeAll`, `hi%flush`, `hi%writeInt`, `hi%readAll`) have reference MIR forms
 (`reference_runtime.go`). Each built function proved equal to its reference lowering (the same
 text or by value graph; a checked operation or division whose operands the graph shows constant
@@ -444,60 +575,111 @@ proved equal to its reference lowering and an unproved lowering record
 their passes `unverified`, never certified; a changed record without a claim fails the
 compilation.
 
-Machine code is validated after encoding (`mcvalidate.go`, `mclift.go`, `mclift_aarch64.go`;
-`EncodeObject` locates functions and blocks). Every x86-64, AArch64, RISC-V and eBPF function is
-decoded by an independent decoder (`golang.org/x/arch` x86asm/arm64asm/riscv64asm, plus
-`decodeBMI` and `armUndecoded` for the VEX BMI, CSSC and LSE instructions it lacks, and
-VZEROUPPER's length, which it gets wrong; eBPF by the RFC 9669 instruction format,
-`mcvalidate_rv64.go`):
-every byte must decode, blocks start on instruction boundaries, jumps land on boundaries or
-function starts, calls on function starts — a failure is an encoder bug and aborts the build.
-The decoded code is then lifted by its architectural semantics into allocated MIR over machine
-registers (one block per machine basic block; flags as the last compare's operands; prologue
-and epilogue checked against the frame and skipped) and its value graph (`valueGraphAllocated`:
-registers start as `entry` values, calls clobber the ABI's caller-saved registers, division is
-one `idiv` effect) is proved equal to the allocated MIR's: a `machine-value-graph` claim. The x86-64 runtime sequences
-with internal control flow — arena reservation, argument parsing, allocation and the AVX2 fill
-and copy loops of `OpVector` (r10 counting 32-byte steps down to 0, a scalar broadcast to ymm2 or
-a source loaded into ymm0, then `vzeroupper`; afterwards r10 is 0 and r11, xmm0 and xmm2 are
-unknown) — are lifted as axioms (`mclift_runtime.go`, like a verified compiler's builtins):
-matched exactly, opcode, register and constant, as their MIR operation. Byte loads and stores (`lea r10, [base + index]`
-then `movzx r32, byte [r10]` or `mov byte [r10], r8`) lift to `loadb`/`storeb` of base and
-index. The AArch64 lifter (`mclift_aarch64.go`) covers
-immediate forms (movz/movn, logical and add/sub immediates, lsl/asr), checked arithmetic
-(adds/subs + b.vs, smulh/mul/cmp + b.ne to the overflow exit), byte loads and stores, constant
-addresses (adrp + add), the callee-saved pairs and the entry: its stack guard and arena mapping
-as axioms, `add xN, sp, #frame` as the argument block. The RISC-V lifter (`mclift_rv64.go`)
-covers the base, M, Zba and Zbb integer instructions, loadImm constants, set-on-compare
+Machine code is validated after encoding (`mcvalidate.go`, `mclift*.go`; `EncodeObject` locates
+functions and blocks). Every x86-64, AArch64, RISC-V and eBPF function is decoded by an
+independent decoder (`golang.org/x/arch` x86asm/arm64asm/riscv64asm, plus `decodeBMI` and
+`armUndecoded` for the VEX BMI, CSSC and LSE instructions it lacks, and VZEROUPPER's length, which
+it gets wrong; eBPF by the RFC 9669 instruction format, `mcvalidate_rv64.go`): every byte must
+decode, blocks start on instruction boundaries, jumps land on boundaries or function starts, calls
+on function starts — a failure is an encoder bug and aborts the build. The decoded code is then
+lifted by its architectural semantics into allocated MIR over machine registers (one block per
+machine basic block; flags as the last compare's operands; prologue and epilogue checked against
+the frame and skipped) and its value graph (`valueGraphAllocated`: registers start as `entry`
+values, calls clobber the ABI's caller-saved registers, division is one `idiv` effect; on x86-64 an
+atomic get is a load, the seq_cst load of the C++-to-x86-TSO mapping) is proved equal to the
+allocated MIR's: a `machine-value-graph` claim. Byte loads and stores (x86-64 `lea r10, [base +
+index]` then `movzx r32, byte [r10]` or `mov byte [r10], r8`) lift to `loadb`/`storeb` of base and
+index. The AArch64 lifter covers immediate forms (movz/movn, logical and add/sub immediates,
+lsl/lsr/asr), checked arithmetic (adds/subs + b.vs, smulh/mul/cmp + b.ne to the overflow exit),
+byte loads and stores, constant addresses (adrp + add), the callee-saved pairs and the entry: its
+stack guard and arena mapping as axioms, `add xN, sp, #frame` as the argument block. The RISC-V
+lifter covers the base, M, Zba and Zbb integer instructions, loadImm constants, set-on-compare
 (slt/seqz/snez/xori), element and byte addresses, both select forms (Zicond czero pairs and mask
 arithmetic), calls, spills, frames and the entry's runtime sequences. The eBPF lifter
 (`mclift_bpf.go`) covers ALU64, lddw, jumps, bpf-to-bpf calls and r10 spill slots. Exits the
 encoders make (overflow, arena exhaustion) call `hi%flush` first when the module buffers its
-output; the lifters treat that call as part of the exit. Code outside the lifted subset
-(vector programs other than x86-64 AVX2 fill and copy, floats, system calls other than exit, division traps) records a `decoded` claim,
-re-checked structurally (its payload lists the calls into other objects, whose fields the
-linker fills). `hic --json` reports the functions of each kind in the `I.BACKEND` facts
-`machine_proved` and `machine_decoded`. The structural check found the spawn sequence's
-failure branches overflowing rel8 (now rel32). The records (`Report.Validation`)
-become one `cert.ReflCert` per backend pass in the compiler, whose `bdd`, `ring`, `fold`,
-`magic-division`, `value-graph`, `machine-value-graph` and `tensor-rule` claims
-`ReflCert.Verify` re-checks, and its `equations`, `ranges`, `decoded`, `block-order` and
+output; the lifters treat that call as part of the exit. Floating point lifts on every target: SSE2 moves,
+arithmetic and `cmpsd` masks (their low bit the comparison), AArch64 `fmov`/`fadd`…/`fcmp` +
+`cset`/`scvtf`/`fcvtzs` and d-register spills and saves, the RISC-V D extension's moves,
+arithmetic, `feq`/`flt`/`fle` (`xori 1` after `feq` is `ne`), `fcvt.d.l` and `fld`/`fsd`. So do
+the atomics on the word at an element address: x86-64 `xchg`, `lock xadd`, `lock cmpxchg`;
+AArch64 `ldar`, `stlr`, FEAT_LSE `ldaddal` and `casal`; RISC-V the fenced `ld`/`sd`, `amoadd.d`;
+and `mfence`/`dmb ish`/`fence rw, rw`. System calls lift by inverting `linuxSyscall` (the kind
+whose number and constant arguments the registers hold). Runtime sequences with internal control
+flow are lifted as axioms (`mclift_runtime*.go`, like a verified compiler's builtins), matched
+exactly — opcode, register, constant and branch target — as their MIR operation: the arena
+reservation, stack guard and argument parsing of the entry, allocation, the x86-64 `bsr`/`bsf`
+forms of clz and ctz and saturating `cvttsd2si` sequence, the AArch64 `rbit` + `clz` and
+`cnt` + `addv` pairs, the RISC-V NaN-masked `fcvt.l.d`, the exclusive-pair (`ldaxr`/`stlxr`,
+`lr.d`/`sc.d`) loops of fetch-and-add and compare-and-swap, the x86-64 SSE2 and AVX2 fill and
+copy loops of `OpVector`, and every AArch64 NEON and RISC-V RVV vector loop: the encoder's loop
+for each of the function's vector programs over its staged operands (bases and count in fixed
+registers, invariants in d18–d25 or ft0–ft1, moved there by a parallel copy lifted like any
+other), compared word for word.
+Reads and writes of the arena pointer are the heap mark and reset. Wasm functions are lifted from
+the stack machine (`mclift_wasmisa.go`): the module's sections are decoded independently, the
+operand stack is evaluated symbolically over the encoder's local layout (parameters, a local per
+color, a local per spill slot), a comparison stays symbolic until a branch, `select` or
+`i64.extend_i32_u` consumes it, `i64.load`/`store` addresses must be base + (index << 3) (base +
+index for bytes), wrapped to 32 bits on wasm32, structured control becomes blocks, and the runtime
+sequences (allocation, the argument vector, WASI calls, vector loops, atomics, spawn, join and, on
+wasi-threads, heap resets) are axioms matched byte for byte against their canonical encoding, as
+are a wasi-threads module's `wasi_thread_start` (the child's half of spawn) and its entry's
+copy of the passive constant segment; constant addresses are the data
+layout's. A function whose lift or proof fails keeps a `decoded` claim (Wasm: its body decoded
+with balanced control), re-checked structurally (its payload lists the calls into other objects,
+whose fields the linker fills), and `Report.MachineDecoded` records it with the reason — the
+instruction outside the lifted subset or the step of the proof that failed. `hic --json` reports
+them in the `I.BACKEND` facts `machine_proved` and `machine_decoded`; the manifest's
+`machine_validation` is `proved`, `partial: …` with every function not proved and its reason, or
+`none` for `--emit=llvm`, and `--strict` (and `himanifest verify --strict`) rejects anything but
+`proved` or `none`. Under `--backend=llvm` llc's object is validated before it is linked
+(`mclift_llvm.go`, see LLVM below). Not lifted:
+spawn and join (`clone`, `futex`, the child's stack) on the native targets. The records
+(`Report.Validation`) become one `cert.ReflCert` per backend pass in the compiler, whose `bdd`,
+`ring`, `fold`, `magic-division`, `value-graph`, `machine-value-graph` and `tensor-equal` claims
+`ReflCert.Verify` re-checks, and its `equations`, `ranges`, `decoded`, `block-order`, `witness-simulation` and
 `reference-lowering` claims through the backend's `ClaimCheckers`.
 
 Between SCC visits, callees are inlined (`inline.go`) as planned for the whole call graph by
 `planInlining` (`inline_plan.go`), re-planned before each caller with the current (already
 optimized) callee sizes and the processed callers' calls pinned: per legal caller→callee edge,
 inline or keep, minimizing total live code size plus 6 × the loop- and profile-weighted call count
-of kept edges, under the caller cap and size budgets — exhaustively up to 20 free edges, beyond by
-branch-and-bound with an admissible bound from the better local-search incumbent, stopped after
-2^28 evaluations; `Report.InlinePlansExact` counts the plans proved optimal. Opt ≥ 3 (the default is 4) adds BDD-verified superoptimization of every block, hot or cold, over
-windows of two to four instructions
+of kept edges, under the caller cap and size budgets; ties go to fewer inlined edges, then the
+earliest inlined edge. Every function reachable from the entry or a root (export, spawned or
+address taken) has code somewhere, so only liveness is open; with q(f) the size of one copy of f
+plus the kept call costs inside it, the cost is Σ over live f of q(f), and the weakly connected
+components of the reachable call graph are solved independently. The search (`planSearch`)
+branches on the liveness of the functions not forced alive (roots and callees of pinned or
+illegal calls): once liveness is fixed, the cost is separable — a dead function's calls are all
+inlined, every call into a live one independently takes the cheaper of keeping and inlining — so
+a decided leaf is solved in one callees-first pass, and only a broken size cap or a live function
+left without a kept call branches further on single edges. The bound is that pass with undecided
+callees taking the cheaper option free (relaxing the fixed charge of keeping a function alive and
+the caps), plus penalties that each price an edge's loss over its cheaper option once per lower
+bound on its caller's copies: per undecided function, the smaller of its own copy and the losses
+of inlining all its kept calls; per live function whose calls all prefer inlining, the least loss
+of keeping one; per function over its cap, the fractional-knapsack least loss that makes room. No
+loss is counted twice, so the bound is admissible and pruning keeps the search exact. Every node
+also scores its relaxed assignment exactly; a better one becomes the incumbent and is polished by
+local search over liveness (repairing broken caps by keeping calls), so the incumbent, seeded
+with the previous plan, is near optimal after the first dive and the rest of the search is the
+proof. Branching takes the undecided function whose options differ most in the bound. On
+`kernels2.hi` each of the 33 plans (up to 81 free edges, 43 liveness choices) is proved optimal in
+under 100 nodes, a few milliseconds in all; on random call graphs of 260 functions with binding
+size budgets, in at most a few hundred thousand nodes. Past 2^20 nodes in one component the search
+stops with its incumbent, counted in `Report.InlineBudgetHits`; `Report.InlinePlansExact` counts
+the plans proved optimal and `Report.InlineSearchEvals` the nodes, and plans proved optimal are
+memoized by content for the module's next lowering. Opt ≥ 3 (the default is 4) adds BDD-verified
+superoptimization of every block, hot or cold, over windows of two to four instructions
 (`superopt.go`).
 
 After optimization (`analysis.go`): constant_time functions may not branch on, address with, divide
 by or pass to non-constant-time callees their secrets (ct-restrict; ct-branchless if-converts every
 convertible branch); flow contracts are re-verified on the IR after every round (flow-check-ir);
-no_alloc functions and their callees contain no allocation; per-function worst-case instruction
+no_alloc and `allocation ≤ 0` functions and their callees contain no allocation
+(no-alloc-verify, the machine-level counterpart of the kernel's measured allocation bound); a
+`tick e` lowers to e; per-function worst-case instruction
 and cycle bounds go into the report (grade-propagate, wcet-report): loops with a constant trip
 count from the induction-variable analysis cost trips × their longest iteration, collapsed
 innermost first so nests multiply; on Linux targets the entry wrapper's loops that walk a
@@ -513,12 +695,58 @@ of its optimized body just before its removal;
 CHILD_CLEARTID on a task block's tid word); the child maps its own arena, runs `apply%1(f, x)`,
 stores the result and `exit`s, after which the kernel clears the tid and wakes `join`, which waits
 with FUTEX_WAIT. Programs leave with `exit_group`. Threads share values and `Shared` words, which
-only `atomic_get/set/add/cas` access, so programs are data-race free and seq_cst atomics give
-sequential consistency. Atomics follow the C11 seq_cst mappings: x86 mov/xchg/lock xadd/lock
+only `atomic_get/set/add/cas` access, so HILANG code is data-race free and seq_cst atomics give
+sequential consistency; C code a spawned function calls (its row may name `ffi`) answers for its
+own shared memory (choices.md C21). Atomics follow the C11 seq_cst mappings: x86 mov/xchg/lock xadd/lock
 cmpxchg (checked against the x86-TSO model of `domains/weakmem` over all two-thread litmus
 programs), AArch64 ldar/stlr with ldaddal/casal on LSE CPUs and ldaxr/stlxr loops otherwise,
 RISC-V fences, amoadd.d.aqrl and lr/sc, Wasm
 i64 atomics. Wasm has no threads under WASI preview1: `spawn` runs the function to completion.
+`wasm32-wasi-threads` (feature `threads`) follows the wasi-threads proposal: every thread is an
+instance of the module over one shared memory imported as `env.memory` (at most 4 GiB), so the
+arena globals and the engine stack (every local and spill slot) are per thread, and the constant
+pool is a passive segment `_start` copies to address 0 and drops. `spawn` stores 1 + the index of
+the spawned function among the module's spawn targets to the task's tid word and calls wasi's
+`thread-spawn(task)` (exit 71 when refused); the host runs the export
+`wasi_thread_start(tid, task)` in a new instance, which takes a fresh 4 MiB arena chunk, calls
+the function the word names, stores the result, atomically stores 0 to the word and notifies it;
+`join` waits with `memory.atomic.wait64` while the word is non-zero. Node has no `thread-spawn`,
+so the execution matrix runs these modules under a worker_threads shim (`verify.Runner`).
+
+## C functions (`cabi.go`, `cffi.go`, `cabi_*.go`, `internal/codegen/crt.go`; choices.md C21)
+
+`cabi.go` places a foreign call's arguments and results by the platform C ABI (System V x86-64,
+AAPCS64, RISC-V LP64D): integers and pointers in integer registers, doubles in vector or FP
+registers (RISC-V falls back to integer registers when they run out), structs by value by their
+classification (registers, or a copy whose address is passed), a struct result in registers or
+through the hidden pointer (rdi, x8, a0), the RISC-V sign extension of `uint32_t`, and AL as the
+vector-register count of an x86-64 variadic call. The placement is a `CConv` on the call's
+`Signature` (printed and parsed in the textual IR), so the allocator and encoders follow it.
+`Build` lowers a call of a foreign function to an external call whose relocation names the C
+symbol; narrow results are extended, and a `Nat` result is checked non-negative (exit 80).
+`c_function f` is the address of the wrapper `f$c` and `@[export("c", sym)]` defines `sym`: each
+takes C arguments, runs the worker and returns by the C ABI. Callback parameters pass the closure
+entry of their arity and the closure as the environment.
+
+The arena registers are HILANG's own convention, so they cross the boundary through the thread's
+arena record (arena pointer, limit, profile base): a C call stores them before it calls and
+reloads the pointer afterwards, a function C calls loads them on entry and stores the pointer
+back on return (and never tail-calls). The record sits at a fixed offset from the thread pointer
+(fs:[0] + 0x40 on x86-64, tpidr_el0 − 32 and tp − 32 on AArch64 and RISC-V), inside the TLS area
+the linker reserves (`internal/link` `tlsAreaSize`). Lifting refuses a call by the C ABI, so such
+functions keep the level-1 check.
+
+When C objects or archives are linked (`hic --link`, hibuild's `link`), codegen adds the startup
+object `crt.go` and makes it the entry: it copies the TLS image into the main thread's block and
+sets the thread pointer, seeds the stack-protector canary from AT_RANDOM (fs:0x28 and
+`__stack_chk_guard`), runs `.preinit_array`/`.init_array`, and jumps to `_start`;
+`__stack_chk_fail` exits 81. The backend option `CRuntime` then makes `spawn` carve each child a
+TLS area of the same layout from the top of its stack mapping, copy the image, and clone with
+CLONE_SETTLS, so every thread has its own thread pointer, `__thread` variables and arena record.
+The lifters match this spawn as they match the plain one (`mclift_runtime.go` `matchSpawn`,
+`mclift_threads.go`), each address of a `__hi_tls_*` symbol checked against its relocation.
+Freestanding builds refuse foreign calls and functions C calls (`CapForeign`): there is no C
+runtime.
 
 ## Domain artifacts (`internal/compiler/domains.go`)
 
@@ -575,8 +803,8 @@ the data. `matrix_new`, `matrix_get`, `matrix_set`, `matrix_rows` and `matrix_co
 arrays (shape and bounds checks exit 70). Each maximal tree of `matrix_add/sub/mul/transpose/scale`
 is optimized during `Build` by a tensor e-graph saturated with the matrix-ring identities over
 Z/2^64 (transposition of sums, scalings and products, associativity, both distributive laws,
-scalar movement, commutativity of sums; to a fixpoint within 2^16 nodes), each applied rule a
-`tensor-rule` claim. Classes carry symbolic shapes; extraction minimizes multiply-adds (r·k·c per
+scalar movement, commutativity of sums; to a fixpoint within 2^16 nodes). A tree whose extraction
+differs from the written one is a `tensor-equal` claim (both expressions), which `cert` decides by normalizing each in the free algebra with transposition over Z/2^64 (no rule name is trusted). Classes carry symbolic shapes; extraction minimizes multiply-adds (r·k·c per
 product, r·c per sum, fused transposes and scalings free, plus the root's materialization),
 numerically when the shapes are compile-time constants and by polynomial degree otherwise. Only
 products and the root are materialized; everything else is fused into the element loops. A root
@@ -617,15 +845,111 @@ tensor expression or `matrix_get` is fused into it.
   of its frame, so they sit just above the return address (x86-64) or the callee's frame
   (AArch64, RISC-V). Wasm functions take native parameters (one type per arity); eBPF calls take
   at most 5 arguments (r1–r5).
+- Proper tail calls (`tailcalls.go`, choices.md C23): the tail-calls stage (`exposeTailCalls`,
+  every level, after the optimizer) gives each call in tail position its own return, the LIR check
+  rejects one without it (`hiddenTailCall`), and each encoder makes it a jump: native targets tear
+  the frame down and jump (callee-pops stack arguments), Wasm emits `return_call(_indirect)`, the
+  LLVM path `musttail` under `tailcc` — on RISC-V, whose LLVM has no `tailcc`, under the C
+  convention with one uniform prototype (`codegen.llvmUniform`). eBPF (`bpf_tailcalls.go`) copies
+  into a function the bodies of the members of its call-graph component its tail calls reach,
+  each behind a header of parameter phis, and makes those tail calls jumps; its remaining calls
+  are acyclic and at most 8 frames deep. The lifters accept a call in tail position only from a
+  tail jump (`checkTailJumps`; eBPF's bounded calls excepted).
 - x86-64 encoder (`encode.go`): immediate and LEA forms, fused CMP+Jcc, SETcc, CMOVcc, LEA
   shift-add fusion (registers tied by `tieShiftAdds` before allocation), sibling tail calls, red-zone leaf frames, saved callee-saved registers only,
   branch relaxation (rel8/rel32), 16-byte aligned loop heads with multi-byte NOPs.
-- Self-contained code is linked by `internal/codegen/static.go` into a single-segment static PIE
+- Self-contained code is linked by `internal/link` (`codegen.go`) into a static PIE
   without interpreter; manifest notes stay unmapped. x86-64 images carry a GNU property
   note with the ISA level the CPU features need and the IBT/SHSTK claims the `ibt`/`shstk`
   features enable (Target CPU above).
   Other images are fixed-address `ET_EXEC` files with every address resolved at link time; no
   output needs a dynamic loader, GOT, PLT or load-time relocation.
+
+## eBPF programs (`bpf_program.go`, `encode_bpf_helpers.go`, `internal/codegen/bpf.go`)
+
+A `bpfel-unknown-none` program is what libbpf loads (choices.md C19; the language side is
+`std/bpf.hi`).
+
+- **Program type.** The entry's one parameter is a std::bpf context (`XdpMd`, `SkBuff`, `PtRegs`,
+  `TraceCtx`, single-field types, so the word the kernel passes in r1); its type is the program
+  type (`EntryShape.Context`), `@[section("kprobe/fn")]` names the attach point (required for
+  kprobes and tracepoints; `xdp` and `socket` by default) and `@[license("…")]` the license
+  (`Dual MIT/GPL` by default). An entry without a context keeps the old shape (Int arguments
+  read as 0) and its code stays in `.text`.
+- **Maps.** A parameterless function with `@[bpf_map(kind, n)]` of type `Map k v` (hash,
+  lru_hash, percpu_hash), `ArrayMap v` (array, percpu_array: 4-byte keys) or `RingBuf` is a map;
+  `BPFProgram.Maps` holds their kinds, key and value types (Int/Nat words) and sizes. The
+  declaration's function is `hi_bpf_map$name`, an `lddw rX, map` (src_reg 1) with an
+  `R_BPF_64_64` relocation; its body and constant facts are ignored.
+- **Helpers.** `perform Bpf.op(…)` lowers (`lowerBpf`, both builders) to a call of a runtime target
+  `hi_bpf_*` whose static parameters (map, context offset and size, packet read size, printk
+  format in hex) are in its name, so they stay constants whatever the optimizer does; the calls
+  are impure externals (`bpfRuntimeExternals`) clobbering the caller-saved registers. The
+  encoder expands them: stack operands (keys, values, the format) are staged in scratch words
+  below the spill slots (`bpfSpillBytes` counts them); operands needed after the helper call are
+  reloaded from the stack; a lookup's result is dereferenced only after its null check; `mapAdd`
+  is lookup + atomic add, else `BPF_NOEXIST` insert, retried once on `EEXIST`; a packet read
+  bounds a register offset to 0..65535 (MAX_PACKET_OFF), compares `data + off + size` with
+  `data_end` and reads through the compared pointer at a negative offset, then byte-swaps to
+  big-endian (socket filters use `bpf_skb_load_bytes`). Context reads are checked against the
+  program type's fields. Parallel moves break cycles through a free register, never xor:
+  the verifier rejects arithmetic on context and map pointers.
+- **Object.** The entry is in the program's section, every other function in `.text` (calls
+  from the entry carry `R_BPF_64_32` against the callee, imm −1); `.maps` holds one definition
+  per map (a global `STT_OBJECT`); `license`; `.BTF` describes the maps as libbpf's BTF-defined
+  maps (`int (*type)[T]`, `int (*max_entries)[N]`, `K *key`, `V *value` in a `.maps` DATASEC)
+  and every function (FUNC + FUNC_PROTO, the entry global); `.BTF.ext` has func_info per code
+  section and, with debug positions, line_info (a row at every function start, strictly
+  increasing). Relocations are `SHT_REL` (`link.Section.Rel`).
+- **Model** (`internal/verify`): `btf.go` parses and checks BTF and BTF.ext as the kernel does;
+  `bpfload.go` loads an object like libbpf (program section, called `.text` functions appended,
+  calls and map loads relocated, maps from BTF, func_info/line_info against the subprograms);
+  `bpfvm.go` checks the verifier's structural rules (helpers per program type and license,
+  reachability, jumps within subprograms, call-graph limits) and runs the program with typed
+  registers (scalar, ctx, fp, pkt, pkt_end, map_ptr, map_value, map_value_or_null): pointer
+  arithmetic, packet accesses below a range proven by a `data_end` comparison, null checks,
+  initialized stack, pointer spills and helper argument types are enforced on the executed path;
+  maps, ring buffers, per-CPU values, trace_printk, redirect and skb loads are modeled. As root,
+  `TestBPFKernelLoadsFixtures` loads the fixtures through bpf(2) and runs the XDP one with
+  `BPF_PROG_TEST_RUN` against the model; it is skipped otherwise.
+- **Stack frames** (`bpf_stack.go`, stage `bpf-stack`, relation `bpf-stack`). After optimization
+  every allocation of at most 64 words whose address does not escape (only word loads, stores,
+  releases and prefetches through copies, constant offsets and same-offset phis, and passing it
+  to a parameter of a module function that accepts a block) and that, in a loop, lives within
+  one iteration (members and uses inside its innermost loop, no member phi at that loop's
+  header) moves to the frame: blocks are laid out from r10 down (spill slots and helper scratch
+  below them), zeroed at the allocation with constant-offset stores, and accessed by
+  `frameload`/`framestore`. A constant index is an r10-relative access; a variable one is
+  `if idx > w−1 goto trap; idx <<= 3; idx += r10` then the access, the bound the verifier needs
+  (the trap exits 70; MIR accesses stay in their blocks, so it never fires). The analysis is
+  module-wide, callees first: a parameter accepts a block when its web does not escape (a
+  function may return its parameter's address at one offset: it returns 0, as the verifier
+  rejects a returned stack pointer, and its callers use the address they passed); callers
+  first, a function's calls are grouped by the block shape (word d of a w-word block) they pass
+  to its used parameters: the function serves the first group and each other group calls a
+  clone, `f$w<w>` (`f$w<w>d<d>` when d ≠ 0; `_`-separated per parameter, `n` for no block),
+  placed as a function of its own. A passed block is `frameaddr` (`mov r, r10; r += −off`); in
+  the callee a constant index is a load or store at the parameter plus 8·k (the verifier knows
+  the address per call site), a variable one `blockload`/`blockstore` of the w-word block 8·d
+  below the parameter, bounded like a frame access. The claim's payload is the module's before
+  texts; its checker replays the whole placement, clones included (a clone's claim starts from
+  its original's before text). Anything else on the heap is a `LimitError` (`heap`, or
+  `large-frames` beyond 512 bytes; `checkBPFCalls` sums frames per chain).
+- **Ending the program** (`bpf_calls.go`). eBPF's `exit` returns from a subprogram, so a
+  subprogram that may end the program (an exit, a bounds trap, a call of one: it raises) takes
+  the address of a trap flag in the entry's frame after its arguments (at most 4 then) and keeps
+  it in a trap word below its scratch words; the entry zeroes the flag first. Ending the
+  program sets the flag and exits with the status in r0; after each call of a raising function
+  the caller loads the flag and, when set, exits at once with r0 unchanged, so the entry
+  returns the status. The lifter reads the prologue store as a prologue, a raise as the exit,
+  a flag argument + call + check as the call; it reads r10-relative words of the frame area as
+  one-word frame blocks, collapses bounded sequences into frame or block accesses (their trap
+  ending the program in any function), `mov r, r10; r += −k` into `frameaddr` and other
+  doubleword accesses into loads and stores. The VM tracks the verifier's scalar bounds
+  (`bpfbounds.go`): variable-offset stack accesses, also through a caller's frame address,
+  must be bounded, aligned and over initialized bytes only.
+- **Not supported.** Floats, threads, escaping or variable-length arrays and boxed data, strings
+  other than a trace_printk format literal: the verifier admits no allocator.
 
 ## Testing
 
@@ -704,5 +1028,20 @@ per function, the constant pool and the relocations the encoders leave to the li
   the custom backend's semantics: checked arithmetic and divisions trap with the C2 codes, the
   arena is reserved with `mmap`, system calls are inline assembly and `_start` reads argc/argv.
   `--backend=llvm` compiles it with `llc` and links it with `ld.lld`; without them the build
-  fails with an error naming the missing tool. Threads, vector programs and profiling use the
-  custom backend.
+  fails with an error naming the missing tool. It builds Linux programs only, and profiling uses
+  the custom backend. The runtime (`_start`, the arena setup and the checked-arithmetic,
+  division, allocation and exit helpers) is module assembly (`llvm_runtime.go`), checked
+  instruction by instruction in llc's object; every function's x86-64 code there is lifted
+  (`mclift_llvm_x86.go`) into MIR over the machine's locations, with the stack as words at
+  offsets from the entry stack pointer, callee-saved registers and the stack pointer required to
+  hold their entry values at returns, and a call to a helper read as the MIR operation it
+  implements, and its value graph is proved equal to the MIR's (before register allocation) by
+  vg. llc runs without tail duplication and loop strength reduction, whose rewritten loops the
+  prover does not relate back. The object is then linked as it is, the manifest note added as an
+  object of its own. AArch64 code is lifted and proved the same way (`mclift_llvm_aarch64.go`),
+  and so is RISC-V code (`mclift_llvm_rv64.go`): compressed instructions are lifted as the
+  instructions they expand to, auipc pairs as the addresses they form, `amoswap.d.aqrl` and
+  `amoadd.d.aqrl` as atomic set and add, a load between `fence rw,rw` and `fence r,rw` as an
+  atomic get, and an `lr.d`/`sc.d` compare-and-swap loop as one compare-and-swap; its runtime,
+  spawn and join included, is uncompressed module assembly checked like the others'. Relaxation
+  relocations are refused: a linker relaxing the code would rewrite what was proved.

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-causal line=7 message="smokingSeen: had smoke been 0, the result would be 1 with probability 5/17 ≈ 0.2941,"
 module example::causal_counterfactual where
   @[open] import std::option
   @[open] import std::dist

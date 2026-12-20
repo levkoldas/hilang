@@ -1,0 +1,4 @@
+// expect-error: E.CHECK kernel-code=core-type line=4 message="termination of spin not proved: n: the call spin n does not decrease n: n < n fails:"
+module kernel::termination_self where
+  // A total function must terminate: spin calls itself on the same n.
+  total fn spin (n : Nat) : Nat = spin n

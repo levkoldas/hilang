@@ -7,9 +7,11 @@ import (
 
 // The deterministic-reclamation checks of §30.3 over the final MIR (the
 // optimized SSA every code generator starts from). Memory is reclaimed in
-// exactly three ways: OpFreeTop releases a linear array at its last use,
-// OpRegionExit resets a region's arena, and process exit. Each check is a
-// validation stage of its own; a failure rejects the compilation.
+// exactly four ways: OpFreeTop releases a linear array at its last use,
+// OpRegionExit resets a region's arena, an evacuation (hi%region%K,
+// evacuate.go) resets it past the copy of the region's result, and
+// process exit. Each check is a validation stage of its own; a failure
+// rejects the compilation.
 //
 //	reclaim-drop      every array is released at most once on every path
 //	                  (no double drop); with the regions stage's rule 3 (no
@@ -17,7 +19,10 @@ import (
 //	reclaim-region    every region is entered and reset exactly once on
 //	                  every path that returns, with no reset of a region
 //	                  that is not open; every allocation made while a region
-//	                  is open is covered by that region's reset
+//	                  is open is covered by that region's reset. Paths with
+//	                  different open regions join only where what follows
+//	                  touches no region or allocation and ends the process
+//	                  (a function's shared overflow exit)
 //	reclaim-align     drops and resets agree: no array allocated inside a
 //	                  region is released after the region was reset (it
 //	                  would be reclaimed twice)
@@ -40,6 +45,16 @@ var reclaimStages = []string{stageReclaimDrop, stageReclaimRegion, stageReclaimA
 type reclaimState struct {
 	open  []int        // open region tokens, innermost last
 	freed map[int]bool // allocation origins released on some path
+	// mixed is set when paths with different open regions join: only code
+	// that touches no region or allocation and ends the process (a shared
+	// trap exit) may follow.
+	mixed *regionConflict
+}
+
+// regionConflict is the first join of paths with different open regions.
+type regionConflict struct {
+	at   int
+	a, b []int
 }
 
 func (s reclaimState) clone() reclaimState {
@@ -47,7 +62,7 @@ func (s reclaimState) clone() reclaimState {
 	for k := range s.freed {
 		f[k] = true
 	}
-	return reclaimState{open: slices.Clone(s.open), freed: f}
+	return reclaimState{open: slices.Clone(s.open), freed: f, mixed: s.mixed}
 }
 
 // ReclaimCounts are what the reclamation checks verified.
@@ -126,29 +141,41 @@ func verifyFunctionReclaim(fn *Function, defined map[string]bool, external map[s
 		}
 		s := in[b].clone()
 		blk := &fn.Blocks[b]
+		mixed := func() error {
+			m := s.mixed
+			return fail(stageReclaimRegion, m.at, "paths reach it with different open regions %v and %v: a region is not reset exactly once on every path", tokens(m.a), tokens(m.b))
+		}
 		for ii := range blk.Insts {
 			inst := &blk.Insts[ii]
+			token, exit := regionExitToken(inst)
+			if s.mixed != nil && (exit || inst.Op == OpRegionEnter || inst.Op == OpAlloc || inst.Op == OpFreeTop) {
+				return counts, mixed()
+			}
+			if exit {
+				// A reset, or an evacuation, which resets the region past
+				// the copy of its result.
+				at := slices.Index(s.open, token.ID)
+				if at < 0 {
+					return counts, fail(stageReclaimRegion, b, "reset of region v%d, which is not open (reset twice or never entered)", token.ID)
+				}
+				if at != len(s.open)-1 {
+					return counts, fail(stageReclaimRegion, b, "region v%d is reset while the inner region v%d is open", token.ID, s.open[len(s.open)-1])
+				}
+				s.open = s.open[:at]
+				// Arrays allocated in it are reclaimed by the reset.
+				for k, r := range allocRegion {
+					if r == token.ID {
+						s.freed[k] = true
+					}
+				}
+				continue
+			}
 			switch inst.Op {
 			case OpRegionEnter:
 				if slices.Contains(s.open, inst.Dst.ID) {
 					return counts, fail(stageReclaimRegion, b, "region v%d is entered again before its reset", inst.Dst.ID)
 				}
 				s.open = append(s.open, inst.Dst.ID)
-			case OpRegionExit:
-				at := slices.Index(s.open, inst.A.ID)
-				if at < 0 {
-					return counts, fail(stageReclaimRegion, b, "reset of region v%d, which is not open (reset twice or never entered)", inst.A.ID)
-				}
-				if at != len(s.open)-1 {
-					return counts, fail(stageReclaimRegion, b, "region v%d is reset while the inner region v%d is open", inst.A.ID, s.open[len(s.open)-1])
-				}
-				s.open = s.open[:at]
-				// Arrays allocated in it are reclaimed by the reset.
-				for k, r := range allocRegion {
-					if r == inst.A.ID {
-						s.freed[k] = true
-					}
-				}
 			case OpAlloc:
 				if k, ok := o.allocs[inst.Dst.ID]; ok {
 					delete(s.freed, k) // a new object
@@ -177,6 +204,9 @@ func verifyFunctionReclaim(fn *Function, defined map[string]bool, external map[s
 		}
 		switch blk.Term.Kind {
 		case TermReturn:
+			if s.mixed != nil {
+				return counts, mixed()
+			}
 			if len(s.open) > 0 {
 				return counts, fail(stageReclaimRegion, b, "returns with region v%d not reset", s.open[len(s.open)-1])
 			}
@@ -189,10 +219,17 @@ func verifyFunctionReclaim(fn *Function, defined map[string]bool, external map[s
 				in[succ] = &ns
 			} else {
 				prev := in[succ]
-				if !slices.Equal(prev.open, s.open) {
-					return counts, fail(stageReclaimRegion, succ, "paths reach it with different open regions %v and %v: a region is not reset exactly once on every path", tokens(prev.open), tokens(s.open))
-				}
 				grew := false
+				switch {
+				case prev.mixed != nil:
+				case s.mixed != nil:
+					prev.mixed, grew = s.mixed, true
+				case !slices.Equal(prev.open, s.open):
+					// Legal only where every path from here ends the
+					// process without touching a region (checked as
+					// the mixed state propagates).
+					prev.mixed, grew = &regionConflict{at: succ, a: slices.Clone(prev.open), b: slices.Clone(s.open)}, true
+				}
 				for k := range s.freed {
 					if !prev.freed[k] {
 						prev.freed[k] = true

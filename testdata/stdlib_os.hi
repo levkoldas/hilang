@@ -1,0 +1,57 @@
+module example::stdlib_os where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::result
+  @[open] import std::os
+  import std::string as S
+
+  // std::os over a scratch directory of its own, removed at the end:
+  // files, appending, sizes, kinds, listing, renaming, removal, the
+  // errors of a missing file and a non-empty directory, the clocks, a
+  // sleep and the environment.
+
+  fn code (r : Result IoError ()) : Int
+    = match r with
+      | Err e => errorCode e
+      | Ok u => 0
+
+  fn sizeOr (r : Result IoError Int) : Int
+    = match r with
+      | Err e => 0 - errorCode e
+      | Ok n => n
+
+  fn textOr (r : Result IoError String) : String
+    = match r with
+      | Err e => "error"
+      | Ok s => s
+
+  fn namesOr (r : Result IoError (List String)) : List String
+    = match r with
+      | Err e => Nil
+      | Ok ns => sort ns
+
+  fn main : Int
+    = let d = "stdlib_os.dir" in
+      let made = code (createDir d) in
+      let again = code (createDir d) in
+      let w = code (writeFile "stdlib_os.dir/a.txt" "first line\n") in
+      let x = code (appendFile "stdlib_os.dir/a.txt" "second line\n") in
+      let y = code (writeFile "stdlib_os.dir/b.txt" "héllo") in
+      let a = println (Cons made (Cons again (Cons w (Cons x (Cons y Nil))))) in
+      let b = print (textOr (readFile "stdlib_os.dir/a.txt")) in
+      let c = println (Cons (sizeOr (fileSize "stdlib_os.dir/a.txt")) (Cons (sizeOr (fileSize "stdlib_os.dir/b.txt")) (Cons (sizeOr (fileSize "stdlib_os.dir/none")) Nil))) in
+      let e = println (Cons (isDirectory d) (Cons (isFile "stdlib_os.dir/a.txt") (Cons (exists "stdlib_os.dir/none") Nil))) in
+      let f = println (namesOr (listDir d)) in
+      let g = code (renamePath "stdlib_os.dir/b.txt" "stdlib_os.dir/c.txt") in
+      let h = println (Cons g (Cons (code (removeDir d)) Nil)) in
+      let i = println (namesOr (listDir d)) in
+      let j = println (S::lines (textOr (readFile "stdlib_os.dir/a.txt"))) in
+      let k = println (Cons (code (removeFile "stdlib_os.dir/a.txt")) (Cons (code (removeFile "stdlib_os.dir/c.txt")) (Cons (code (removeFile "stdlib_os.dir/c.txt")) (Cons (code (removeDir d)) Nil)))) in
+      let l = println (exists d) in
+      let t0 = monotonic in
+      let s = sleepMillis 2 in
+      let t1 = monotonic in
+      let m = println (Cons (t1 - t0 ≥ 2000000) (Cons (now > 1600000000000000000) Nil)) in
+      let n = println (isNone (lookupEnv "HILANG_STDLIB_OS_UNSET_VARIABLE")) in
+      0

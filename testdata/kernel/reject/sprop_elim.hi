@@ -1,0 +1,7 @@
+// expect-error: E.CHECK kernel-code=core-type line=6 message="a proof of Sq (in SProp) cannot be eliminated into Int"
+module kernel::sprop_elim where
+  // Strict propositions eliminate only into propositions (unless empty).
+  data Sq : SProp where
+    SqI : Sq
+  total fn one (s : Sq) : Int = match s with
+    | SqI => 1

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-fair line=12 message="pipeline: its stages add parity gaps of up to 80‰, above 60‰"
 module example::fair_pipeline where
   @[open] import std::list
   @[open] import std::dist

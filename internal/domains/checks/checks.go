@@ -23,15 +23,6 @@ import (
 // DiagCode is the diagnostic code of the checks passes.
 const DiagCode = "domain-checks"
 
-func hasAttr(d *core.Decl, name string) bool {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return true
-		}
-	}
-	return false
-}
-
 // local is the module's own declarations with attribute name.
 func local(v *domains.View, name string) []*core.Decl {
 	var out []*core.Decl
@@ -193,7 +184,7 @@ func ExtractSpeculation(v *domains.View) (*Speculation, bool, error) {
 	if len(fs) == 0 {
 		return nil, false, nil
 	}
-	m, _, err := native.Lower(v.Data, 4)
+	m, err := native.Lower(v, v.Data, 4)
 	if err != nil {
 		return nil, true, domains.Diagnostic(DiagCode, fs[0].Span, "spec-ct-check compiles the module: %v", err)
 	}
@@ -381,13 +372,14 @@ const fuel = 1 << 22
 // validated level by measurement. The measured cost is the number of MIR
 // blocks the reference interpreter executes for the entry; the regret is
 // the chosen level's cost above the cheapest.
-func (m CostModel) ValidateModel(md *core.ModuleData) (Choice, error) {
+func (m CostModel) ValidateModel(v *domains.View) (Choice, error) {
+	md := v.Data
 	c := Choice{Model: m.Decl.Name, Predicted: map[string]int64{}, Measured: map[string]int64{}, Suggested: -1}
 	valid := map[int]bool{}
 	var best int64 = -1
 	bestLevel := -1
 	for _, l := range levels {
-		mod, _, err := native.Lower(md, l)
+		mod, err := native.Lower(v, md, l)
 		if err != nil {
 			return c, domains.Diagnostic(DiagCode, m.Decl.Span, "ml-cost-model compiles the module at -O%d: %v", l, err)
 		}
@@ -417,7 +409,7 @@ func (m CostModel) ValidateModel(md *core.ModuleData) (Choice, error) {
 			return c, domains.Diagnostic(DiagCode, m.Decl.Span, "ml-cost-model measures the entry at -O%d: %v", l, err)
 		}
 		c.Measured[key] = int64(run.Steps)
-		if _, _, err := native.Emit(md, l); err == nil {
+		if _, err := native.Emit(v, md, l); err == nil {
 			valid[l] = true
 			if best < 0 || int64(run.Steps) < best {
 				best, bestLevel = int64(run.Steps), l
@@ -450,7 +442,7 @@ type Contract struct {
 // is discharged with a certificate; the refinements of the entry's
 // parameters are the program's boundary — the command line supplies them
 // — and are monitored there by the entry's argument check (exit 64,
-// choices.md C12) instead.
+// choices.md C18) instead.
 func Gradual(v *domains.View) ([]Contract, bool) {
 	entry := backend.EntryOf(*v.Data)
 	var out []Contract

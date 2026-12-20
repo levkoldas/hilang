@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-attest line=13 message="survey: the releases spend ε = 1200‰, over the budget of 1000‰"
 /// Rejected by dp-sensitivity-check: two releases spend ε = 1.2, over the
 /// budget of 1.
 module example::dp_budget where

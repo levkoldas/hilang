@@ -1,0 +1,62 @@
+module example::stdlib_persistent where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::persistent
+
+  // Patricia maps, the measured family and the radix vector: every old
+  // version stays valid after the updates that follow it.
+
+  /// m with k ↦ 10·k for every k of ks.
+  total fn tens (ks : List Int) (m : PMap Int) : PMap Int
+    = match ks with
+      | Nil => m
+      | Cons k rest => tens rest (insert k (10 * k) m)
+
+  total fn keyList (n : Nat) (acc : List Int) : List Int
+    decreases n
+    = if n = 0 then acc else keyList (n - 1) (Cons ((n * 7919) % 1000 - 500) acc)
+
+  total fn sumValues (m : PMap Int) : Int = foldBindings (fn (k : Int) (x : Int) (acc : Int) => acc + x) 0 m
+
+  total fn measured (ks : List Int) (t : Persistent MapDS Total) : Persistent MapDS Total
+    = match ks with
+      | Nil => t
+      | Cons k rest => measured rest (pinsert k k t)
+
+  total fn pushRange (i : Nat) (n : Nat) (v : PVec Int) : PVec Int ! {alloc}
+    decreases n - i
+    = if i ≥ n then v else pushRange (i + 1) n (vpush v (i * i))
+
+  total fn popN (k : Nat) (v : PVec Int) : PVec Int ! {alloc}
+    decreases k
+    = if k = 0 then v else popN (k - 1) (vpop v)
+
+  /// Whether v[i] = i² for every i < n.
+  total fn squares (v : PVec Int) (i : Nat) (n : Nat) : Bool
+    decreases n - i
+    = if i ≥ n then true else if vgetOr (-1) v i = i * i then squares v (i + 1) n else false
+
+  fn main : Int
+    = let m0 = tens (Cons 5 (Cons (-3) (Cons 1000000 (Cons 0 (Cons 42 Nil))))) empty in
+      let m0 = insert (-9223372036854775807 - 1) 1 m0 in
+      let m1 = insert 5 7 (delete 42 m0) in
+      let a = println (entryKeys m0) in
+      let b = println (entryValues m1) in
+      let c = println (lookupOr 0 1000000 m1 + lookupOr 0 5 m0 + lookupOr 0 5 m1) in
+      let d = println (bindings m0 * 10 + bindings m1) in
+      let big = tens (keyList 2000 Nil) empty in
+      let e = println (bindings big) in
+      let f = println (sumValues big) in
+      let t = measured (keyList 300 Nil) pempty in
+      let g = println ((pmeasure t).sum) in
+      let h = println ((pmeasureBelow 0 t).sum) in
+      let v1 = pushRange 0 1500 vempty in
+      let v2 = vset v1 700 (-1) in
+      let v3 = popN 1000 v1 in
+      let i = println (vsize v1) in
+      let j = println (vgetOr 0 v2 700 + vgetOr 0 v1 700) in
+      let k = println (vsize v3) in
+      let l = println (vfoldl (fn (acc : Int) (x : Int) => acc + x) 0 v3) in
+      let ok = squares v1 0 1500 && squares v3 0 500 in
+      if ok then 0 else 1

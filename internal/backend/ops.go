@@ -102,10 +102,16 @@ func hasSideEffect(inst *Inst, pure map[string]bool) bool {
 	switch inst.Op {
 	case OpCall:
 		return !pure[inst.Target]
-	case OpStore, OpHeapReset, OpStoreByte, OpSys, OpFence, OpAtomic, OpSpawn, OpJoin, OpRegionExit, OpFreeTop, OpPrefetch:
+	case OpStore, OpHeapReset, OpStoreByte, OpSys, OpFence, OpAtomic, OpSpawn, OpJoin, OpRegionExit, OpFreeTop, OpPrefetch,
+		OpMMIORead, OpMMIOWrite, OpCallIndirect, OpFrameStore, OpBlockStore:
+		// A device read changes the device (a FIFO pops, a status
+		// clears): it runs even when its value is unused.
 		return true
+	case OpFrameLoad, OpBlockLoad:
+		// A variable index, or a constant outside the block, traps.
+		return inst.A.Kind != Immediate || inst.A.Imm >= inst.C.Imm
 	case OpVector:
-		return inst.A.Kind != NoValue // a reduction only reads
+		return vectorStores(inst) // a reduction or fold only reads
 	case OpDiv, OpMod:
 		return !safeDivisor(inst.B)
 	case OpAddChecked, OpSubChecked, OpMulChecked:
@@ -132,12 +138,95 @@ func isSetOp(op Opcode) bool { return op >= OpSetEq && op <= OpSetGe }
 
 // evalOp evaluates a pure binary opcode. It reports false when the operation
 // traps (signed overflow of a checked operation, division by zero or
-// MinInt / -1).
+// MinInt / -1). It dispatches on the opcode: bv.EvalOp, which defines the
+// same operations by name, is reached only for the binary64 ones.
 func evalOp(op Opcode, a, b uint64) (uint64, bool) {
-	if !isPureOp(op) || op == OpSelect {
-		return 0, false
+	switch op {
+	case OpMov:
+		return a, true
+	case OpAdd:
+		return a + b, true
+	case OpSub:
+		return a - b, true
+	case OpMul:
+		return a * b, true
+	case OpMulHi:
+		return mulHiSigned(a, b), true
+	case OpUMulHi:
+		hi, _ := bits.Mul64(a, b)
+		return hi, true
+	case OpAnd:
+		return a & b, true
+	case OpOr:
+		return a | b, true
+	case OpXor:
+		return a ^ b, true
+	case OpShl:
+		return a << (b & 63), true
+	case OpSar:
+		return uint64(int64(a) >> (b & 63)), true
+	case OpPopcnt:
+		return uint64(bits.OnesCount64(a)), true
+	case OpClz:
+		return uint64(bits.LeadingZeros64(a)), true
+	case OpCtz:
+		return uint64(bits.TrailingZeros64(a)), true
+	case OpAndNot:
+		return a &^ b, true
+	case OpAddChecked:
+		r := a + b
+		return r, (a^r)&(b^r)>>63 == 0
+	case OpSubChecked:
+		r := a - b
+		return r, (a^b)&(a^r)>>63 == 0
+	case OpMulChecked:
+		r := a * b
+		return r, mulHiSigned(a, b) == uint64(int64(r)>>63)
+	case OpDiv, OpMod:
+		if b == 0 || (a == 1<<63 && b == ^uint64(0)) {
+			return 0, false
+		}
+		if op == OpDiv {
+			return uint64(int64(a) / int64(b)), true
+		}
+		return uint64(int64(a) % int64(b)), true
+	case OpSetEq:
+		return boolWord(a == b), true
+	case OpSetNe:
+		return boolWord(a != b), true
+	case OpSetLt:
+		return boolWord(int64(a) < int64(b)), true
+	case OpSetLe:
+		return boolWord(int64(a) <= int64(b)), true
+	case OpSetGt:
+		return boolWord(int64(a) > int64(b)), true
+	case OpSetGe:
+		return boolWord(int64(a) >= int64(b)), true
 	}
-	return bv.EvalOp(op.String(), a, b)
+	if isFloatOp(op) {
+		return bv.EvalOp(op.String(), a, b)
+	}
+	return 0, false
+}
+
+// mulHiSigned is the high word of the signed 128-bit product (Hacker's
+// Delight 8-3).
+func mulHiSigned(a, b uint64) uint64 {
+	hi, _ := bits.Mul64(a, b)
+	if int64(a) < 0 {
+		hi -= b
+	}
+	if int64(b) < 0 {
+		hi -= a
+	}
+	return hi
+}
+
+func boolWord(c bool) uint64 {
+	if c {
+		return 1
+	}
+	return 0
 }
 
 // targetHasMulHi reports whether the target encodes OpMulHi and OpUMulHi

@@ -35,19 +35,20 @@ type Problem struct {
 	Cons []Constraint
 }
 
-// ErrOverflow reports a coefficient outside int64; callers must treat the
-// problem as possibly satisfiable.
+// ErrOverflow reports a coefficient outside int64: the answer is unknown.
 var ErrOverflow = errors.New("presburger: coefficient overflow")
 
-// maxSplinters bounds the splinter cases explored at one elimination; past
-// it the answer is unknown (ErrTooHard).
+// maxSplinters bounds the splinter cases one decision explores in all;
+// past it the answer is unknown (ErrTooHard).
 const maxSplinters = 4096
 
 // ErrTooHard reports a problem whose splintering exceeds maxSplinters.
 var ErrTooHard = errors.New("presburger: too many splinters")
 
 // Satisfiable reports whether some integer point satisfies every
-// constraint.
+// constraint. The answer is exact; when the procedure cannot finish
+// (ErrOverflow, ErrTooHard) it returns false with the error, never a
+// guess: callers treat an error as unknown.
 func (p Problem) Satisfiable() (bool, error) {
 	s := &solver{}
 	cons := make([]row, 0, len(p.Cons))
@@ -60,7 +61,10 @@ func (p Problem) Satisfiable() (bool, error) {
 		cons = append(cons, r)
 	}
 	ok := s.solve(cons)
-	return ok, s.err
+	if s.err != nil {
+		return false, s.err
+	}
+	return ok, nil
 }
 
 type row struct {
@@ -69,7 +73,10 @@ type row struct {
 	eq   bool
 }
 
-type solver struct{ err error }
+type solver struct {
+	err       error
+	splinters int // splinter cases explored so far, against maxSplinters
+}
 
 func (s *solver) fail(err error) {
 	if s.err == nil {
@@ -336,25 +343,56 @@ func (s *solver) eliminate(cons []row) bool {
 	if !s.solve(shadow(false)) {
 		return false
 	}
-	// Splinters: an integer solution outside the dark shadow lies close to
-	// a lower bound a·x ≥ −α: a·x + α = i for 0 ≤ i ≤ ⌊(a·B − a − B)/B⌋,
-	// B the largest upper-bound coefficient.
+	// Splinters (Pugh's grey shadow): an integer solution outside the dark
+	// shadow lies close to a lower bound a·x ≥ −α: a·x + α = i for
+	// 0 ≤ i ≤ ⌊(a·B − a − B)/B⌋, B the largest upper-bound coefficient —
+	// or, symmetrically, close to an upper bound. The side with fewer
+	// splinters is enumerated (the other by negating x).
+	count := func(near, far []row) int64 {
+		m := int64(0)
+		for _, u := range far {
+			m = max(m, abs(u.coef[v]))
+		}
+		n := int64(0)
+		for _, l := range near {
+			a := abs(l.coef[v])
+			n = s.add(n, floorDiv(s.add(s.mul(a, m), -s.add(a, m)), m)+1)
+		}
+		return n
+	}
+	if count(uppers, lowers) < count(lowers, uppers) {
+		cons = clone(cons)
+		for i := range cons {
+			cons[i].coef[v] = -cons[i].coef[v]
+		}
+		lowers, uppers = nil, nil
+		for _, r := range cons {
+			switch {
+			case r.coef[v] > 0:
+				lowers = append(lowers, r)
+			case r.coef[v] < 0:
+				uppers = append(uppers, r)
+			}
+		}
+	}
 	maxUpper := int64(0)
 	for _, u := range uppers {
 		maxUpper = max(maxUpper, -u.coef[v])
 	}
-	tried := 0
 	for _, l := range lowers {
 		a := l.coef[v]
 		limit := floorDiv(s.add(s.mul(a, maxUpper), -s.add(a, maxUpper)), maxUpper)
 		for i := int64(0); i <= limit; i++ {
-			if tried++; tried > maxSplinters {
+			if s.splinters++; s.splinters > maxSplinters {
 				s.fail(ErrTooHard)
-				return true
+				return false
 			}
 			eq := row{coef: append([]int64(nil), l.coef...), c: s.add(l.c, -i), eq: true}
 			if s.solve(append(clone(cons), eq)) {
 				return true
+			}
+			if s.err != nil {
+				return false
 			}
 		}
 	}

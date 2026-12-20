@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-persist line=9 message="cells: t2 mutates counter owned by t1"
 /// A shared cell owned by t1 is mutated by t2, which holds no ghost token
 /// for it: ghost-ownership-check rejects the mutation.
 module example::persist_ghost where

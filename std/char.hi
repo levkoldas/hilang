@@ -1,0 +1,76 @@
+/// Unicode scalar values (`Char`, a builtin type): code points 0–0x10FFFF
+/// outside the surrogates 0xD800–0xDFFF, one word each. Characters
+/// compare by code point (`=`, `<`, … and the `Eq`/`Ord` instances of
+/// std::eq and std::ord) and have no arithmetic; `code` and `fromCode`
+/// convert to and from Int.
+module std::char where
+  @[open] import std::option
+
+  /// The code point.
+  total fn code (c : Char) : Int = char_code c
+
+  /// Whether n is a Unicode scalar value.
+  total fn isScalar (n : Int) : Bool
+    = if n < 0 then false else if n > 1114111 then false else if n < 55296 then true else n > 57343
+
+  /// The character with code point n, if n is a scalar value.
+  total fn fromCode (n : Int) : Option Char = if isScalar n then Some (char_of_code n) else None
+
+  /// U+FFFD, which stands for undecodable input.
+  total fn replacement : Char = char_of_code 65533
+
+  /// Whether c is ASCII (below U+0080).
+  total fn isAscii (c : Char) : Bool = char_code c < 128
+
+  /// Whether c is an ASCII decimal digit.
+  total fn isDigit (c : Char) : Bool = if c < '0' then false else c ≤ '9'
+
+  /// Whether c is an ASCII upper-case letter.
+  total fn isAsciiUpper (c : Char) : Bool = if c < 'A' then false else c ≤ 'Z'
+
+  /// Whether c is an ASCII lower-case letter.
+  total fn isAsciiLower (c : Char) : Bool = if c < 'a' then false else c ≤ 'z'
+
+  /// Whether c is an ASCII letter.
+  total fn isAsciiAlpha (c : Char) : Bool = if isAsciiUpper c then true else isAsciiLower c
+
+  /// Whether c is an ASCII letter or digit.
+  total fn isAsciiAlphanumeric (c : Char) : Bool = if isAsciiAlpha c then true else isDigit c
+
+  /// Whether c has the Unicode White_Space property.
+  total fn isWhitespace (c : Char) : Bool
+    = let n = char_code c in
+      if n < 128 then (if n = 32 then true else if n < 9 then false else n ≤ 13)
+      else if n = 133 then true
+      else if n = 160 then true
+      else if n = 5760 then true
+      else if n < 8192 then false
+      else if n ≤ 8202 then true
+      else if n = 8232 then true
+      else if n = 8233 then true
+      else if n = 8239 then true
+      else if n = 8287 then true
+      else n = 12288
+
+  /// The value of a decimal digit.
+  total fn digitValue (c : Char) : Option Int = if isDigit c then Some (char_code c - 48) else None
+
+  /// The upper-case form of an ASCII lower-case letter; c otherwise.
+  total fn toAsciiUpper (c : Char) : Char = if isAsciiLower c then char_of_code (char_code c - 32) else c
+
+  /// The lower-case form of an ASCII upper-case letter; c otherwise.
+  total fn toAsciiLower (c : Char) : Char = if isAsciiUpper c then char_of_code (char_code c + 32) else c
+
+  /// The number of bytes of c's UTF-8 encoding (1–4).
+  total fn utf8Width (c : Char) : Int
+    = let n = char_code c in if n < 128 then 1 else if n < 2048 then 2 else if n < 65536 then 3 else 4
+
+  /// The UTF-8 encoding of c.
+  total fn toString (c : Char) : String ! {alloc}
+    = let n = char_code c in
+      if n < 128 then string_of_bytes (array_new 1 n) 0 1
+      else if n < 2048 then string_of_bytes (array_set (array_new 2 (192 + (n >> 6))) 1 (128 + (n & 63))) 0 2
+      else if n < 65536 then string_of_bytes (array_set (array_set (array_new 3 (224 + (n >> 12))) 1 (128 + ((n >> 6) & 63))) 2 (128 + (n & 63))) 0 3
+      else string_of_bytes (array_set (array_set (array_set (array_new 4 (240 + (n >> 18))) 1 (128 + ((n >> 12) & 63))) 2 (128 + ((n >> 6) & 63))) 3 (128 + (n & 63))) 0 4
+
+  theorem from_code_scalar (n : Int) : isScalar n = isSome (fromCode n) := by { simp }

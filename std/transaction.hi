@@ -35,20 +35,20 @@ module std::transaction where
     Txn : List TxOp -> Transaction Isolation Policy
 
   /// The store after one operation.
-  total fn applyOp (x : TxOp) (m : PMap) : PMap
+  total fn applyOp (x : TxOp) (m : PMap Int) : PMap Int
     = match x with
       | Write k v => insert k v m
       | Read k => m
 
   /// The store after the operations (newest first: the oldest applies
   /// first).
-  total fn applyOps (ops : List TxOp) (m : PMap) : PMap
+  total fn applyOps (ops : List TxOp) (m : PMap Int) : PMap Int
     = match ops with
       | Nil => m
       | Cons x older => applyOp x (applyOps older m)
 
   /// The store version a committed transaction produces from m.
-  total fn commit (t : Transaction i p) (m : PMap) : PMap
+  total fn commit (t : Transaction i p) (m : PMap Int) : PMap Int
     = match t with
       | Txn ops => applyOps ops m
 
@@ -61,7 +61,7 @@ module std::transaction where
   // Laws: the empty transaction changes nothing; running t then u is
   // committing t then u (serial composition); a transaction reads its own
   // last write.
-  theorem commit_empty (m : PMap) : commit (Txn Nil) m = m := by { simp }
-  theorem apply_append (later : List TxOp) (ops : List TxOp) (m : PMap) : applyOps (append later ops) m = applyOps later (applyOps ops m) := by { induction later }
-  theorem commit_andThen (t : Transaction Serializable Abort) (u : Transaction Serializable Abort) (m : PMap) : commit (andThen t u) m = commit u (commit t m) := by { induction t; induction u; simp apply_append }
-  theorem read_own_write (k : Int) (v : Int) (m : PMap) : lookup k (commit (Txn (Cons (Write k v) Nil)) m) = Some v := by { simp lookup_insert }
+  theorem commit_empty (m : PMap Int) : commit (Txn Nil) m = m := by { simp }
+  theorem apply_append (later : List TxOp) (ops : List TxOp) (m : PMap Int) : applyOps (append later ops) m = applyOps later (applyOps ops m) := by { induction later }
+  theorem commit_andThen (t : Transaction Serializable Abort) (u : Transaction Serializable Abort) (m : PMap Int) : commit (andThen t u) m = commit u (commit t m) := by { induction t; induction u; simp apply_append }
+  theorem read_own_write (k : Int) (v : Int) (m : PMap Int) : lookup k (commit (Txn (Cons (Write k v) Nil)) m) = Some v := by { simp lookup_insert }

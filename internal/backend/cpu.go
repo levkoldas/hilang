@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// A build targets one exact machine (IMPLEMENTATION.md A14): the
+// A build targets one exact machine (implementation.md A14): the
 // architecture plus the instruction-set extensions of its CPU. The backend
 // selects instructions for exactly those extensions at compile time; it
 // never emits a run-time feature check or a fallback for a machine that
@@ -38,6 +38,13 @@ const (
 	FeatureSHSTK
 	// RISC-V cache-block prefetch hints: prefetch.r (array_prefetch).
 	FeatureZicbop
+	// RISC-V vector extension 1.0 (RVV): vector-length-agnostic loops.
+	FeatureV
+	// Wasm threads (wasm32-wasi-threads, fixed by the triple): shared
+	// memory imported from the host, the atomic wait and notify
+	// instructions, spawn through wasi-threads' thread-spawn
+	// (concurrency.go).
+	FeatureThreads
 	numFeatures
 )
 
@@ -76,6 +83,9 @@ var featureInfo = [numFeatures]struct {
 	FeatureIBT:    {"ibt", X86_64, "ibt"},
 	FeatureSHSTK:  {"shstk", X86_64, "user_shstk"},
 	FeatureZicbop: {"zicbop", RISCV64, "zicbop"},
+	FeatureV:      {"v", RISCV64, "v"},
+	// No CPU announces it: the triple does (FixedFeatures).
+	FeatureThreads: {"threads", WASM32, ""},
 }
 
 // cetFeatures are the x86-64 control-flow enforcement features: they
@@ -98,12 +108,22 @@ var cpuLevels = []struct {
 	{"armv8.9-a", AArch64, featureSet(FeatureLSE, FeatureCSSC)},
 	{"rv64gc", RISCV64, 0},
 	{"rva22u64", RISCV64, featureSet(FeatureZba, FeatureZbb, FeatureZicbop)},
-	{"rva23u64", RISCV64, featureSet(FeatureZba, FeatureZbb, FeatureZicond, FeatureZicbop)},
+	// RVA23U64 makes V mandatory (RVA23 Profiles §3.1.1.2); RVA22U64 does not.
+	{"rva23u64", RISCV64, featureSet(FeatureZba, FeatureZbb, FeatureZicond, FeatureZicbop, FeatureV)},
 }
 
 // HasCPU reports whether targets of t take a CPU: Wasm and eBPF fix their
-// instruction set in the triple.
+// instruction set in the triple (FixedFeatures).
 func HasCPU(t Target) bool { return t == X86_64 || t == AArch64 || t == RISCV64 }
+
+// FixedFeatures is the instruction set the triple of a target without a
+// CPU choice fixes: wasm32-wasi-threads has the threads proposal.
+func FixedFeatures(triple string) Features {
+	if triple == "wasm32-wasi-threads" {
+		return featureSet(FeatureThreads)
+	}
+	return 0
+}
 
 // archFeatures is every feature of t.
 func archFeatures(t Target) Features {
@@ -236,9 +256,14 @@ func CPUInfoFeatures(t Target, cpuinfo string) (Features, error) {
 
 		var cpu Features
 		if t == RISCV64 {
-			// The base and its single-letter extensions precede the
-			// first underscore. Only multi-letter extensions matter.
-			_, extensions, _ := strings.Cut(strings.ToLower(strings.TrimSpace(value)), "_")
+			// The base and its single-letter extensions (v among them)
+			// precede the first underscore; multi-letter ones follow.
+			base, extensions, _ := strings.Cut(strings.ToLower(strings.TrimSpace(value)), "_")
+			if letters, ok := strings.CutPrefix(base, "rv64"); ok {
+				for _, c := range letters {
+					cpu |= cpuInfoMasks[string(c)]
+				}
+			}
 			for word := range strings.SplitSeq(extensions, "_") {
 				cpu |= cpuInfoMasks[word]
 			}
@@ -264,7 +289,9 @@ func CPUInfoFeatures(t Target, cpuinfo string) (Features, error) {
 var cpuInfoMasks = func() map[string]Features {
 	m := make(map[string]Features, numFeatures)
 	for x, info := range featureInfo {
-		m[info.cpuinfo] |= 1 << x
+		if info.cpuinfo != "" {
+			m[info.cpuinfo] |= 1 << x
+		}
 	}
 	return m
 }()

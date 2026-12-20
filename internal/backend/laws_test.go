@@ -30,7 +30,7 @@ func TestSourceLawsRewriteInTheEgraph(t *testing.T) {
 	// homomorphism), not for checked operations, whose traps differ.
 	const fn = "  total fn main (n : Int) : Int\n    = (n *% 7) -% (n *% 5)\n"
 	without := emitSource(t, "module t::l where\n"+fn)
-	with := emitSource(t, "module t::l where\n  law shrink (x : Int) : (x * 7) - (x * 5) = x + x := by { smt }\n"+fn)
+	with := emitSource(t, "module t::l where\n  @[law] theorem shrink (x : Int) : (x * 7) - (x * 5) = x + x := by { omega }\n"+fn)
 	if with.InstructionsOut >= without.InstructionsOut {
 		t.Fatalf("law did not shorten the code: %d vs %d instructions", with.InstructionsOut, without.InstructionsOut)
 	}

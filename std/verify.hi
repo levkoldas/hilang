@@ -3,15 +3,15 @@
 /// A program that imports this module gives its laws to the optimizer.
 module std::verify where
   // E-graph laws: unconditional equations whose left side is an operation.
-  law add_zero (x : Int) : x + 0 = x := by { omega }
-  law zero_add (x : Int) : 0 + x = x := by { omega }
-  law mul_one (x : Int) : x * 1 = x := by { omega }
-  law one_mul (x : Int) : 1 * x = x := by { omega }
-  law mul_zero (x : Int) : x * 0 = 0 := by { omega }
-  law sub_zero (x : Int) : x - 0 = x := by { omega }
-  law sub_self (x : Int) : x - x = 0 := by { omega }
-  law mul_two (x : Int) : x * 2 = x + x := by { omega }
-  law add_sub_cancel (x : Int) (y : Int) : (x + y) - y = x := by { omega }
+  @[law] theorem add_zero (x : Int) : x + 0 = x := by { omega }
+  @[law] theorem zero_add (x : Int) : 0 + x = x := by { omega }
+  @[law] theorem mul_one (x : Int) : x * 1 = x := by { omega }
+  @[law] theorem one_mul (x : Int) : 1 * x = x := by { omega }
+  @[law] theorem mul_zero (x : Int) : x * 0 = 0 := by { omega }
+  @[law] theorem sub_zero (x : Int) : x - 0 = x := by { omega }
+  @[law] theorem sub_self (x : Int) : x - x = 0 := by { omega }
+  @[law] theorem mul_two (x : Int) : x * 2 = x + x := by { omega }
+  @[law] theorem add_sub_cancel (x : Int) (y : Int) : (x + y) - y = x := by { omega }
 
   // Lemmas for proofs: monotonicity and cancellation over the integers.
   lemma add_le_add (a : Int) (b : Int) (c : Int) (h : {p : Prop | a ≤ b}) : a + c ≤ b + c := by { omega }
@@ -19,4 +19,4 @@ module std::verify where
   lemma lt_succ (a : Int) : a < a + 1 := by { omega }
   lemma le_antisymm (a : Int) (b : Int) (h1 : {p : Prop | a ≤ b}) (h2 : {p : Prop | b ≤ a}) : a = b := by { omega }
   lemma double_nonneg (a : Nat) : a + a ≥ 0 := by { omega }
-  lemma square_nonneg (a : Int) : a * a ≥ 0 := by { omega }
+  lemma square_nonneg (a : Int) : a * a ≥ 0 := by { cegis }

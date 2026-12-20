@@ -85,7 +85,7 @@ func (b *builder) foldLoop(n, init Value, step func(k, acc Value) Value) Value {
 	return acc
 }
 
-// lowerString lowers the string and file builtins; ok is false for other
+// lowerString lowers the string and character builtins; ok is false for other
 // names.
 func (b *builder) lowerString(name string, args []Value) (Value, bool) {
 	switch name {
@@ -135,45 +135,41 @@ func (b *builder) lowerString(name string, args []Value) (Value, bool) {
 		b.emit(OpSetEq, zero, diff, immValue(0))
 		b.emit(OpAnd, eq, zero, same)
 		return eq, true
+	case "string_of_bytes":
+		// Elements lo up to hi of an Array Int, each stored as its low
+		// byte.
+		a, lo, hi := args[0], args[1], args[2]
+		b.trapUnless(CondGe, lo, immValue(0), "bytes_lo")
+		b.trapUnless(CondLe, lo, hi, "bytes_order")
+		size := b.newVReg()
+		b.emit(OpLoad, size, a, immValue(^uint64(0)))
+		b.trapUnless(CondLe, hi, size, "bytes_hi")
+		n := b.newVReg()
+		b.emit(OpSub, n, hi, lo)
+		d := b.newString(n)
+		b.countedLoop(n, func(k Value) {
+			at, w := b.newVReg(), b.newVReg()
+			b.emit(OpAdd, at, lo, k)
+			b.emit(OpLoad, w, a, at)
+			b.emit(OpStoreByte, Value{}, d, k).C = w
+		})
+		return d, true
+	case "char_code":
+		return args[0], true // a Char is its code point
+	case "char_of_code":
+		// A Unicode scalar value: 0 ≤ n ≤ 0x10FFFF and not a surrogate,
+		// the one block 0xD800–0xDFFF whose bits above 11 are 0b11011.
+		n := args[0]
+		b.trapUnless(CondGe, n, immValue(0), "char_lo")
+		b.trapUnless(CondLe, n, immValue(0x10FFFF), "char_hi")
+		block := b.newVReg()
+		b.emit(OpSar, block, n, immValue(11))
+		b.trapUnless(CondNe, block, immValue(0xD800>>11), "char_surrogate")
+		return n, true
 	case "print_string":
 		n := b.stringLen(args[0])
 		b.emitCall(b.newVReg(), rtOut, []Value{immValue(1), args[0], n})
 		return n, true
-	case "file_open":
-		// open(path) → fd, or −1 on any failure (failure codes differ
-		// between platforms).
-		fd := b.newVReg()
-		b.blockSys(fd, sysOpen, args[0], b.stringLen(args[0]))
-		return b.clampFailure(fd), true
-	case "file_close":
-		r := b.newVReg()
-		b.blockSys(r, sysClose, args[0])
-		return b.clampFailure(r), true
-	case "file_read":
-		// Up to n bytes into a fresh string, whose unused tail goes back
-		// to the arena at once; a failed read reads nothing.
-		fd, limit := args[0], args[1]
-		b.trapUnless(CondGe, limit, immValue(0), "read_length")
-		d := b.newString(limit)
-		got, count := b.newVReg(), b.newVReg()
-		b.blockSys(got, sysRead, fd, d, limit)
-		b.current().Insts = append(b.current().Insts, Inst{Op: OpSelect, Cmp: CondLt, Dst: count, A: got, B: immValue(0), C: immValue(0), D: got})
-		b.emit(OpStore, Value{}, d, immValue(^uint64(0))).C = count
-		b.emit(OpStoreByte, Value{}, d, count).C = immValue(0)
-		words := b.stringWords(count)
-		end := b.newVReg()
-		b.emit(OpShl, end, words, immValue(3))
-		top := b.newVReg()
-		b.emit(OpAdd, top, d, end)
-		b.emit(OpHeapReset, Value{}, top, Value{})
-		return d, true
 	}
 	return Value{}, false
-}
-
-// clampFailure maps every negative system call result to −1.
-func (b *builder) clampFailure(r Value) Value {
-	out := b.newVReg()
-	b.current().Insts = append(b.current().Insts, Inst{Op: OpSelect, Cmp: CondLt, Dst: out, A: r, B: immValue(0), C: immValue(^uint64(0)), D: r})
-	return out
 }

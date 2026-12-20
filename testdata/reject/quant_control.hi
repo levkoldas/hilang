@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quant line=17 message="loop: with the gain quantized at 4 bits to -96, state -1000 steps to -1004, outside ±1000"
 module example::quant_control where
   @[open] import std::list
   @[open] import std::nn

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ledger line=11 message="pay: transfer overdraws Alice to -30"
 module example::ledger_overdraw where
   data Account where
     Alice : Account

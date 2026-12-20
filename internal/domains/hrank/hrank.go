@@ -22,6 +22,7 @@ package hrank
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,6 +321,10 @@ func (s *state) instL(c ctx, a string, b *Type) (ctx, error) {
 			return nil, err
 		}
 		return s.instL(th, a2, th.apply(b.B))
+	case "con":
+		if len(b.Args) > 0 {
+			return s.articulate(c, a, b)
+		}
 	case "forall":
 		v := b.Name + "'" + strconv.Itoa(s.fresh)
 		s.fresh++
@@ -353,6 +358,10 @@ func (s *state) instR(c ctx, b *Type, a string) (ctx, error) {
 			return nil, err
 		}
 		return s.instR(th, th.apply(b.B), a2)
+	case "con":
+		if len(b.Args) > 0 {
+			return s.articulate(c, a, b)
+		}
 	case "forall":
 		e := s.ex()
 		d, err := s.instR(append(c, entry{k: "marker", name: e}, entry{k: "ex", name: e}), subst(b.A, b.Name, &Type{K: "ex", Name: e}), a)
@@ -362,6 +371,32 @@ func (s *state) instR(c ctx, b *Type, a string) (ctx, error) {
 		return d.dropFrom(d.find("marker", e)), nil
 	}
 	return nil, fmt.Errorf("hrank: cannot instantiate ^%s to %s", a, b)
+}
+
+// articulate solves ^a to the constructor application b whose arguments
+// mention existentials declared after ^a — the constructor analogue of
+// DK's InstLArr: ^a becomes C ^a₁ … ^aₙ with fresh existentials declared
+// in its place, and each ^aᵢ is equated (constructors are invariant)
+// with b's argument.
+func (s *state) articulate(c ctx, a string, b *Type) (ctx, error) {
+	args := make([]*Type, len(b.Args))
+	fresh := make([]entry, len(b.Args))
+	for i := range b.Args {
+		e := s.ex()
+		args[i] = &Type{K: "ex", Name: e}
+		fresh[len(b.Args)-1-i] = entry{k: "ex", name: e}
+	}
+	th := c.replace(a, append(fresh, entry{k: "solved", name: a, ty: &Type{K: "con", Name: b.Name, Args: args}})...)
+	for i, arg := range b.Args {
+		var err error
+		if th, err = s.subtype(th, th.apply(args[i]), th.apply(arg)); err != nil {
+			return nil, err
+		}
+		if th, err = s.subtype(th, th.apply(arg), th.apply(args[i])); err != nil {
+			return nil, err
+		}
+	}
+	return th, nil
 }
 
 func (s *state) check(c ctx, e *Term, t *Type) (ctx, error) {
@@ -583,9 +618,13 @@ func Extract(v *domains.View) (*Program, bool) {
 			}
 		}
 	}
+	known := make(map[string]bool, len(g.globals))
+	for _, en := range g.globals {
+		known[en.name] = true
+	}
 	for i := range g.Functions {
 		f := &g.Functions[i]
-		body, ok := lambdas(f.Decl)
+		body, ok := lambdas(f.Decl, known)
 		if !ok {
 			g.Untranslated = append(g.Untranslated, f.Decl.Name)
 			continue
@@ -656,6 +695,12 @@ func toType(t *core.Term, tvars map[string]bool) (*Type, bool) {
 		return &Type{K: "con", Name: t.Name}, true
 	case core.KCon:
 		if len(t.Args) == 0 {
+			if t.Name == "Nat" {
+				// Nat is the refinement {v : Int | v ≥ 0}: a refinement
+				// is its base type to the algorithm, and the kernel
+				// proves the predicate.
+				return intType, true
+			}
 			return &Type{K: "con", Name: t.Name}, true
 		}
 		out := &Type{K: "con", Name: t.Name}
@@ -740,8 +785,9 @@ func with(set map[string]bool, name string) map[string]bool {
 }
 
 // lambdas is the body of d as a λ-term over its value parameters.
-func lambdas(d *core.Decl) (*Term, bool) {
+func lambdas(d *core.Decl, globals map[string]bool) (*Term, bool) {
 	tvars := map[string]bool{}
+	vars := maps.Clone(globals)
 	var params []string
 	for _, p := range d.Params {
 		if p.Type != nil && p.Type.Kind == core.KType {
@@ -749,8 +795,9 @@ func lambdas(d *core.Decl) (*Term, bool) {
 			continue
 		}
 		params = append(params, p.Name)
+		vars[p.Name] = true
 	}
-	body, ok := toTerm(d.Body, tvars)
+	body, ok := toTerm(d.Body, tvars, vars)
 	if !ok {
 		return nil, false
 	}
@@ -763,13 +810,23 @@ func lambdas(d *core.Decl) (*Term, bool) {
 // toTerm translates a CORE term: variables, integer literals, λ,
 // application (type arguments erased) and let; anything else is a hole of
 // the type the kernel recorded for it.
-func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
+func toTerm(t *core.Term, tvars, vars map[string]bool) (*Term, bool) {
 	if t == nil {
 		return nil, false
 	}
 	switch t.Kind {
 	case core.KVar:
-		return &Term{K: "var", Name: t.Name}, true
+		if vars[t.Name] {
+			return &Term{K: "var", Name: t.Name}, true
+		}
+		// A name outside System F's context (a builtin, or a global
+		// whose type is not a System F type) is a constant of the type
+		// the kernel gave it.
+		ty, ok := toType(t.Type, tvars)
+		if !ok {
+			return nil, false
+		}
+		return &Term{K: "hole", Ty: ty}, true
 	case core.KLit:
 		if t.Name == "int" {
 			n, err := strconv.ParseInt(t.Text, 0, 64)
@@ -781,7 +838,13 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 		if len(t.Args) != 1 {
 			return nil, false
 		}
-		body, ok := toTerm(t.Args[0], tvars)
+		inner := maps.Clone(vars)
+		for _, b := range t.Binds {
+			if b != nil {
+				inner[b.Name] = true
+			}
+		}
+		body, ok := toTerm(t.Args[0], tvars, inner)
 		if !ok {
 			return nil, false
 		}
@@ -797,15 +860,15 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 		if len(t.Args) == 0 {
 			return nil, false
 		}
-		f, ok := toTerm(t.Args[0], tvars)
+		f, ok := toTerm(t.Args[0], tvars, vars)
 		if !ok {
 			return nil, false
 		}
 		for _, a := range t.Args[1:] {
-			if a.IsType() {
+			if isTypeArg(a, tvars) {
 				continue // an erased type argument: the algorithm re-infers it
 			}
-			x, ok := toTerm(a, tvars)
+			x, ok := toTerm(a, tvars, vars)
 			if !ok {
 				return nil, false
 			}
@@ -816,7 +879,7 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 		if len(t.Args) != 2 || len(t.Binds) != 1 || t.Binds[0] == nil {
 			return nil, false
 		}
-		v, ok := toTerm(t.Args[0], tvars)
+		v, ok := toTerm(t.Args[0], tvars, vars)
 		if !ok {
 			return nil, false
 		}
@@ -825,7 +888,9 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 				v = &Term{K: "ann", A: v, Ty: ty}
 			}
 		}
-		body, ok := toTerm(t.Args[1], tvars)
+		inner := maps.Clone(vars)
+		inner[t.Binds[0].Name] = true
+		body, ok := toTerm(t.Args[1], tvars, inner)
 		if !ok {
 			return nil, false
 		}
@@ -860,7 +925,7 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 	}
 	head := &Term{K: "hole", Ty: f}
 	for _, o := range ops {
-		a, ok := toTerm(o, tvars)
+		a, ok := toTerm(o, tvars, vars)
 		if !ok {
 			return &Term{K: "hole", Ty: ty}, true
 		}
@@ -870,6 +935,13 @@ func toTerm(t *core.Term, tvars map[string]bool) (*Term, bool) {
 		head = &Term{K: "app", A: head, B: a}
 	}
 	return head, true
+}
+
+// isTypeArg reports whether an application argument is a type, erased in
+// System F: a type former, a type variable in scope, or any term the
+// kernel typed at a universe (an applied type constructor `List a`).
+func isTypeArg(a *core.Term, tvars map[string]bool) bool {
+	return a.IsType() || a.Kind == core.KVar && tvars[a.Name] || a.Type != nil && a.Type.Kind == core.KType
 }
 
 // Check elaborates every polymorphic function of the module against its

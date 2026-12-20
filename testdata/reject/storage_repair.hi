@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-storage line=11 message="blobs: shards [1 2] cannot rebuild shard 0"
 /// A repair plan with too few helpers: two surviving shards cannot rebuild
 /// a shard of a code with six data shards, so repair-plan-verify rejects
 /// the plan.

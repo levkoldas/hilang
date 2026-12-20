@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-fair line=13 message="applicants has fairness contracts but returns Nat, not a std::fair Decision"
 module example::fair_contract where
   @[open] import std::list
   @[open] import std::dist

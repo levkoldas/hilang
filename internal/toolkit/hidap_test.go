@@ -122,8 +122,8 @@ func (c *dapClient) event(name string) dapMessage {
 }
 
 func TestHydapDAPDebugsTheNativeProgram(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("native debugging runs on x86-64 Linux hosts")
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("native debugging runs on x86-64 and AArch64 Linux hosts")
 	}
 	dir := t.TempDir()
 	program := filepath.Join(dir, "sq.hi")

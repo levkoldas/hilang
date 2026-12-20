@@ -27,6 +27,7 @@ modular arithmetic (hashes, checksums, cryptography) say so with `+%`.
 
 | Code | Trap |
 |---|---|
+| 64 | a command-line argument the entry's Int/Nat parameter does not admit (C18) |
 | 70 | array, string or matrix index out of bounds |
 | 71 | arena exhausted |
 | 72 | send on a full channel |
@@ -34,10 +35,21 @@ modular arithmetic (hashes, checksums, cryptography) say so with `+%`.
 | 74 | integer overflow |
 | 75 | stack overflow (guard page; signal handler on an alternate stack exits) |
 | 76 | division by zero |
-| 64 | a command-line argument the entry's Int/Nat parameter does not admit (C12) |
-| 77 | a failed write or read of a standard stream (C12) |
-| 79 | a read through a stale generational reference (std::genref `genGet`: the slot was freed since the reference was taken) |
+| 77 | a failed write or read of a standard stream (C18) |
 | 78 | a freestanding exception or interrupt through a vector without a handler (C15) |
+| 79 | a read through a stale generational reference (std::genref `genGet`: the slot was freed since the reference was taken) |
+| 80 | a foreign function declared to return a Nat returned a negative value (C21) |
+| 81 | linked C code's stack protector found its canary overwritten (`__stack_chk_fail`, C21; "*** stack smashing detected ***" on standard error) |
+
+Arena exhaustion (71) is not an obligation of an allocation the program
+cannot observe. Allocation addresses are unspecified (any fresh block), so
+an allocation whose block no value, call, store or result reaches — a pair
+built and taken apart in one function, a constructor matched on its known
+tag — may be elided with its stores, its fields kept in registers (scalar
+replacement); a program that would have exhausted the arena only through
+such allocations then runs on. An allocation the program can reach stays,
+and with it its trap. The `allocation ≤ g` grade counts every constructor,
+so it remains an upper bound on what the compiled program allocates.
 
 ## C3. Surface syntax reconciliation (§1.2/§1.4 vs §12.1)
 
@@ -115,44 +127,68 @@ the EBNF is amended to match:
 Bump allocation in an arena reserved once with `mmap` (lazy pages), halving
 the reservation until it succeeds; exhaustion traps with 71.
 
+A freestanding image has no operating system to reserve from: its arena is
+a fixed region of `.bss` the program sizes. `hic --arena=<bytes>[K|M|G]`
+gives the size; without it, the entry's proved constant allocation bound
+(`allocation ≤ g` with g independent of the parameters, or `no_alloc`,
+checked by the resource analysis) rounded up to 4 KiB (one page at
+least); without one, 64 MiB, which with the image and its 1 MiB stack fits
+the 128 MiB of RAM a QEMU machine has by default. The program's object
+carries the size (the absolute symbol `__hi_arena_bytes`) to the startup
+object, so separately linked programs keep it. Exhaustion traps with 71,
+as natively.
+
 ## C7. Canonical encodings
 
 Canonical CBOR (RFC 8949 §4.2.1 deterministic encoding) for every hashed
 artifact; BLAKE2b-256 content addresses.
 
-**BLAKE2b-256 on the REAPI wire.** REAPI v2 enumerates its digest
-functions (SHA-256, SHA-1, MD5, VSO, SHA-384, SHA-512, MURMUR3,
-SHA256TREE, BLAKE3) and has no BLAKE2b. Proto3 enums are open, so HILANG
-carries BLAKE2b-256 as the private `DigestFunction` value `0x4859`
-("HY") in every `digest_function` field. Its servers advertise exactly
-that value in `CacheCapabilities.digest_functions` and
-`ExecutionCapabilities.digest_functions`. In ByteStream resource names it
-is `hilangblake2b256`, in the `.../blobs/{digest_function}/{hash}/{size}`
-form REAPI v2.3 uses for every non-SHA-256 function. Digests are 64 hex
-digits with the blob size. `hibuild` checks a remote's Capabilities
-before use. A server that does not know the value rejects the requests
-rather than misreading the digests. The bazel-remote HTTP protocol
-(`/ac/`, `/cas/`) has no digest-function field; its paths carry the
-BLAKE2b hex digests.
-
-No SHA-256 mode for third-party servers (bazel-remote, Buildbarn): it
-would give every artifact a second, wire-only address that the action
-keys, manifests and lockfiles (all BLAKE2b) cannot name. Every blob
-would then need a translation table, and cache hits would depend on it.
-The private enum value is the only extension point REAPI offers.
-Endpoints are `hibuild serve` instances or servers configured for it.
+**SHA-256 on the REAPI wire.** HILANG's identities — action keys, the
+local CAS, package tree digests, manifests and lockfiles — are BLAKE2b-256.
+REAPI v2 enumerates its digest functions (SHA-256, SHA-1, MD5, VSO,
+SHA-384, SHA-512, MURMUR3, SHA256TREE, BLAKE3) and has no BLAKE2b, so the
+remote layer speaks SHA-256, the default every REAPI server and the
+bazel-remote HTTP protocol accept: `digest_function` is `SHA256`, servers
+must list it in `CacheCapabilities.digest_functions`, ByteStream resource
+names take REAPI's SHA-256 form without a digest-function component
+(`{instance}/blobs/{hash}/{size}`, `{instance}/uploads/{uuid}/blobs/{hash}/{size}`),
+and the HTTP protocol's `/cas/` paths carry SHA-256 hex. No translation
+table exists: a cached action is the REAPI `Action` whose input root
+holds only the action's canonical key material, so its digest is a
+function of the BLAKE2b key alone; its result carries, besides the
+outputs, an auxiliary record of each output's BLAKE2b digest (and the
+solvers used), so a hit names its outputs in local terms before anything
+is downloaded. Every blob received is checked against its SHA-256 address
+and, for outputs, against the recorded BLAKE2b digest, so a remote can
+neither substitute bytes nor mislabel them. `hibuild serve` stores blobs
+by SHA-256. Endpoints are any REAPI v2 server.
 
 ## C8. Quantifiers in the refinement logic
 
-A quantifier is decided by instantiation over a finite set of naturals:
-`∀ i < N, φ` / `∀ i ≤ N, φ` / `∀ i : Fin N, φ` (and `∃`) with `N` a
-literal, at most 64 instances per quantified formula, become the
-conjunction (disjunction) of the instances. A symbolic or missing upper
-bound, a lower bound only, membership (`∈`) or any other domain is
-rejected at the quantifier as outside the decidable fragment. Rationale:
-the instances stay in the linear-arithmetic fragment the in-process
-procedures decide and certify (C4); a symbolic bound would need
-quantifier instantiation heuristics whose failures are not decisions.
+A quantifier binds an integer over a range whose ends are any terms:
+`∀ i < n, φ` / `∀ i ≤ n, φ` range over the naturals below or up to `n`,
+`∀ i > n, φ` / `∀ i ≥ n, φ` over the naturals above it (the binder
+predicate guards the body), `∀ x : Fin n, φ` over `[0, n − 1]`,
+`∀ x : Nat, φ` over the naturals, `∀ x : Int, φ` and `∀ x, φ` over the
+64-bit integers; `∃` alike. Membership (`∈`) and other domains are
+rejected at the quantifier. A quantifier stays one formula of the logic
+(`(∀ %0 ∈ [0, -1 + n], φ)` canonically, its variable named by depth); a
+proof eliminates it in the refutation of `H ∧ ¬goal`, by steps its
+certificate records and the kernel replays: an existential (an `∃`
+hypothesis, a `∀` goal) holds at a fresh witness constant, or expands to
+the disjunction of its instances over a literal range of at most 64
+values; a universal is replaced by its instances at the terms the
+certificate lists. The prover finds the terms by E-matching (the body's
+applications that mention the variable, matched against the problem's
+ground applications, three rounds), takes every value of a literal range
+of at most 64, and adds functional-congruence instances
+(`s ≠ t ∨ f(s) = f(t)`); the `cegis` tactic adds counterexample-guided
+instances (the terms a model of the instances so far violates) and
+reports the model that survives. Rationale: instantiation at any term is
+sound, so search heuristics never enter the trusted kernel, which only
+re-derives each instance; a symbolic bound such as `len(a)` is the common
+case for array contracts, and literal expansion at elaboration would
+neither scale nor cover it.
 
 ## C9. Instance resolution and dictionaries
 
@@ -169,19 +205,6 @@ instance survives only where a class-typed value is used at run time.
 Rationale: a direct call can be inlined and specialized further, a
 dictionary load cannot.
 
-## C8. Effect handlers
-
-| Choice | Decision |
-|---|---|
-| Lowering | Generalized evidence passing (Xie and Leijen, ICFP 2021) as a CORE→CORE translation (`core.LowerEffects`) after defunctionalization. No stack copying, no runtime handler search: the same code shape on every target, Wasm included. |
-| Handler resolution | Static. Every function is specialized to the handler of each operation it performs and to the closures its parameters may hold; a perform names its clause at compile time. An operation the entry performs that no handler handles is an error (`E.UNHANDLED`). |
-| Tail-resumptive clauses | A clause whose every path ends in `resume k e` and that performs no handled operation runs in place, inlined at the perform: no continuation, no check. |
-| Handler state | Parameterised handlers: `handler h (s : S) : E where …`, `handle h e₀ with …`, and `resume k v with e₁, …, eₙ` to re-install the handler with new parameters (Plotkin and Pretnar's parameterised handlers). The parameters live in one arena cell per activation; omitted, they are the clause's. |
-| Other clauses | Yield bubbling through a yield cell, selectively (only where a yielding clause is in the evidence); continuations are defunctionalized join functions composed at bind points, so multishot resumption needs no copying. A continuation capturing a linear value is rejected under a multishot handler. |
-| Operation names | An operation is identified by its effect: rows, performs and clauses carry labels `E.op`, and `E<T…>.op` for an instance of a parameterised effect (row equality is ACUI on these labels, so two instances are distinct). `perform E.op(…)` names it; a bare `op` is the operation of the one effect declaring it, and two candidates are an ambiguity error listing both. |
-| Parameterised effects | `effect E (A : Type) … { op : … A … }`: operation types may mention the parameters. A perform's instance is inferred from its arguments and its expected type and recorded on the term (its binders) and in its label; a handler declares the instance it handles (`handler h : E T`, recorded in its fields). `throw e` is always the built-in exception. |
-| Admission | `Check` re-checks every handler clause from the payload: operation and instance, argument patterns, body typing with `k : Π(B, P₁…Pₙ) → A` (operation result, handler parameters, answer), and at most one resume per path unless the handler is multishot. The answer type A is that of the clauses not ending in resume; `handle`'s body must agree with it. During elaboration the first such clause fixes A for the clauses after it, so a later clause may pass `resume k v` to a function over A (`mix w t (resume k true) (resume k false)`). |
-
 ## C10. The standard library and the prelude
 
 The library is HILANG source embedded in the compiler (`std/`); `std::…`
@@ -196,8 +219,8 @@ re-certified in the importing module's manifest.
 
 ## C11. Register files and the handler-environment register
 
-No register is reserved for a handler environment (§5.2 formerly reserved
-R10/X16/t6/r6): handlers are resolved at compile time, so the register
+No register is reserved for a handler environment (specification §5.2):
+handlers are resolved at compile time, so the register
 would carry nothing and cost one allocatable register in every function.
 The registers the encoders need between instructions are their scratch set
 (x86-64 R10/R11; AArch64 X8, X16, X17 — X16/X17 are the ABI's IP0/IP1;
@@ -231,17 +254,6 @@ whose parameters are not all Int) are applied by the CORE mid-end
 (`proof-rewrite`) rather than the backend's integer e-graph; their sides
 are CORE terms the kernel ties to the proved statement, calling only total
 pure functions, so a rewrite never changes effects or termination.
-
-## C12. Program entry and standard I/O
-
-| Choice | Decision |
-|---|---|
-| Entry | `main` (any parameters) is the entry. It takes nothing, Int/Nat parameters, or one `Array String` or `List String`. `Array String` is the documented form: one arena block of argc−1 words (no constructor tags, O(1) indexing), the cheapest code. Other parameter types are rejected (`E.ENTRY`): a refinement or another type would be assumed, never checked. |
-| Int/Nat arguments | Parameter i is argument i+1 in decimal: an optional `-`, then at least one digit. A missing argument reads 0. Other text, or a negative Nat, exits 64 (EX_USAGE). A value outside Int exits 74. The parse is inline IR over the argument block (`OpArgv`, the initial stack pointer natively), with no allocation. This is the cheapest correct form for numbers, so `main (n : Int)` stays. |
-| `Array String` / `List String` | The arguments after the program name. Each is copied once from the initial stack into the arena. Zero-copy views are impossible: strings carry their length in the word before their first byte, and the kernel packs argv strings back to back. |
-| Result | `Unit` exits 0. `Result e a` exits with Ok's value when a is Int/Nat, otherwise 0. Err writes a String error and a newline to stderr and exits 1, exits with an Int/Nat error's value, or exits 1 for other error types. Any other result's word is the exit status. |
-| Io | `std::io`'s `@[native] effect Io { write; writeInt; read; readAll; poll }`. An operation no handler handles is performed by the default handler at the entry: direct system calls (Linux write/read; WASI fd_write/fd_read, wasm64 through its window). A user handler of Io replaces it. `print println eprint eprintln readStdin readAllStdin` are the library functions; the four writers take any value of the class `Display a` (instances String, Int, Nat, Bool and `List a` of a Display type) and are specialised to its instance during monomorphization (C9), so `println 42` calls the Int instance directly: no dictionary, no indirect call. The prelude opens std::io (unused declarations are dropped, so this costs nothing). A module's own effect named `Io` shadows it. |
-| Buffering | stdout uses one static 64 KiB `.bss` buffer (after the constants on Wasm), written with one system call when full and at every program exit (entry exit, uncaught throw, Err result), before any stderr message. A write that cannot fit next to the pending bytes, and is at least the buffer's size, goes out directly. Reading fd 0 writes the pending output first, so prompts appear. A trap's cold exit writes it too, at no cost on the paths that do not trap; the stack-overflow signal handler (75) does not. Program exits never abort or unwind. stderr and other descriptors are unbuffered. Separately compiled objects share no buffer and write fd 1 directly. `print_string`/`print_int` use the same path. A failed write or read exits 77 (EX_IOERR). `readAll` grows one arena string in place by 64 KiB steps. |
 
 ## C13. Element-typed arrays
 
@@ -300,3 +312,84 @@ mulh/mulhu, and to four 32-bit products on Wasm and eBPF.
 | Elaboration | Dunfield–Krishnaswami bidirectional rules in the core elaborator: checking against `∀ a. T` makes `a` a rigid variable and abstracts the term over it (∀I), a polymorphic name checked against a less polymorphic type is instantiated with metavariables (∀L), and synthesis keeps a local's polymorphic type. A monomorphic argument for a rank-2 parameter is rejected (`Int` is not the rigid `a`). |
 | Run time | None. A parameter of polymorphic function type is a specialization parameter, like an instance argument (C9): the function is copied per polymorphic argument (`apply ident` calls `apply%ident`, a lambda gets a digest name) and the type applications inside the copy reduce to direct calls of the argument's own instances (`ident%Int`). There is no uniform boxed representation and no polymorphic closure, so every call stays direct and specializable. |
 | Restriction | A polymorphic argument must not capture a run-time local (`E.ELABORATE`: pass the value as an argument instead): it is substituted into the callee at compile time. Type variables and the caller's own rank-n parameters may occur. |
+
+## C17. Effect handlers
+
+| Choice | Decision |
+|---|---|
+| Lowering | Generalized evidence passing (Xie and Leijen, ICFP 2021) as a CORE→CORE translation (`core.LowerEffects`) after defunctionalization. No stack copying, no runtime handler search: the same code shape on every target, Wasm included. |
+| Handler resolution | Static. Every function is specialized to the handler of each operation it performs and to the closures its parameters may hold; a perform names its clause at compile time. An operation the entry performs that no handler handles is an error (`E.UNHANDLED`). |
+| Tail-resumptive clauses | A clause whose every path ends in `resume k e` and that performs no handled operation runs in place, inlined at the perform: no continuation, no check. |
+| Handler state | Parameterised handlers: `handler h (s : S) : E where …`, `handle h e₀ with …`, and `resume k v with e₁, …, eₙ` to re-install the handler with new parameters (Plotkin and Pretnar's parameterised handlers). The parameters live in one arena cell per activation; omitted, they are the clause's. |
+| Other clauses | Yield bubbling through a yield cell, selectively (only where a yielding clause is in the evidence); continuations are defunctionalized join functions composed at bind points, so multishot resumption needs no copying. A continuation capturing a linear value is rejected under a multishot handler. |
+| Operation names | An operation is identified by its effect: rows, performs and clauses carry labels `E.op`, and `E<T…>.op` for an instance of a parameterised effect (row equality is ACUI on these labels, so two instances are distinct). `perform E.op(…)` names it; a bare `op` is the operation of the one effect declaring it, and two candidates are an ambiguity error listing both. |
+| Parameterised effects | `effect E (A : Type) … { op : … A … }`: operation types may mention the parameters. A perform's instance is inferred from its arguments and its expected type and recorded on the term (its binders) and in its label; a handler declares the instance it handles (`handler h : E T`, recorded in its fields). `throw e` is always the built-in exception. |
+| Admission | `Check` re-checks every handler clause from the payload: operation and instance, argument patterns, body typing with `k : Π(B, P₁…Pₙ) → A` (operation result, handler parameters, answer), and at most one resume per path unless the handler is multishot. The answer type A is that of the clauses not ending in resume; `handle`'s body must agree with it. During elaboration the first such clause fixes A for the clauses after it, so a later clause may pass `resume k v` to a function over A (`mix w t (resume k true) (resume k false)`). |
+
+## C18. Program entry and standard I/O
+
+| Choice | Decision |
+|---|---|
+| Entry | `main` (any parameters) is the entry; without one, the first function of one parameter the entry ABI admits, else the first admitted one of none. It takes nothing, Int/Nat parameters (refined or not), or one `Array String` or `List String`. `Array String` is the documented form: one arena block of argc−1 words (no constructor tags, O(1) indexing), the cheapest code. Other parameter types are rejected (`E.ENTRY`): they would be assumed, never checked. |
+| Int/Nat arguments | Parameter i is argument i+1 in decimal: an optional `-`, then at least one digit. A missing argument reads 0. Other text, a negative Nat, or a value a parameter's refinement does not admit exits 64 (EX_USAGE). A value outside Int exits 74. The parse is inline IR over the argument block (`OpArgv`, the initial stack pointer natively), with no allocation. Refinements are checked after every argument is parsed (so one may name any Int/Nat parameter): each comparison Σ cᵢ·xᵢ + k ⋈ 0 is evaluated exactly in 128-bit two's complement (one multiply and multiply-high per term). A refinement must be quantifier-free, linear over the entry's Int/Nat parameters, and satisfy Σ\|cᵢ\|·2⁶³ + \|k\| < 2¹²⁷; any other is rejected (`E.ENTRY`). This is the cheapest correct form for numbers, so `main (n : Int)` stays. |
+| `Array String` / `List String` | The arguments after the program name. Each is copied once from the initial stack into the arena. Zero-copy views are impossible: strings carry their length in the word before their first byte, and the kernel packs argv strings back to back. |
+| Result | `Unit` exits 0. `Result e a` exits with Ok's value when a is Int/Nat, otherwise 0. Err writes a String error and a newline to stderr and exits 1, exits with an Int/Nat error's value, or exits 1 for other error types. A result whose word holds no address (Int, Nat, Bool, Char, Float's bits, an enumeration's tag, a packed word, an unboxed or sentinel constructor of such a field) is the exit status. Every other result (strings, arrays, boxed data, closures) exits 0: its word is an address, which differs between targets and runs. |
+| Io | `std::io`'s `@[native] effect Io { write; writeInt; writeChar; read; readAll; poll; open; close; put; stat; unlink; rename; mkdir; readDir; args; environ; clock; sleep; exit }`. An operation no handler handles is performed by the default handler at the entry: direct system calls (Linux write/read/openat/statx/getdents64/clock_gettime/nanosleep…; WASI fd_write/fd_read/path_open/path_filestat_get/fd_readdir/clock_time_get/poll_oneoff…, paths relative to the first preopened directory, wasm64 through its window). A user handler of Io replaces it. `print println eprint eprintln readStdin readAllStdin` are the library functions; the four writers take any value of the class `Display a` (instances String, Int, Nat, Bool, Char and `List a` of a Display type) and are specialised to its instance during monomorphization (C9), so `println 42` calls the Int instance directly: no dictionary, no indirect call. The prelude opens std::io (unused declarations are dropped, so this costs nothing). A module's own effect named `Io` shadows it. |
+| Files and the system | `std::os` wraps the operations beyond the standard streams: each returns `Result IoError a`, the failure a negated Linux errno on every target (a WASI errno is mapped through one 77-byte table, EIO past its end). The operations that need a loop or a scratch record are runtime functions (`hi%open hi%put hi%stat hi%unlink hi%readDir hi%args hi%environ hi%clock hi%sleep`, beside `hi%out hi%writeAll hi%flush hi%writeInt hi%writeChar hi%readAll`): each has a reference form per system (Linux, WASI) and buffering (`reference_runtime.go`), and the build stage proves the generated function equal to it, so the runtime is validated like user code. `writeInt` and `writeChar` format in static scratch (`hi%digits`, `hi%char`) and allocate nothing; `stat` and `clock` use an arena block released before they return; `readDir` grows one string in place as `readAll` does. Freestanding and eBPF programs have no operating system: operations other than `write writeInt writeChar exit` are rejected there. |
+| wasm64 | WASI preview1 takes 32-bit pointers into the exported `memory`, so a wasm64 module keeps a 32-bit window (memory 1, exported as `memory`; the program's 64-bit memory is `heap`): a call's buffers are laid out in the window from offset 16, the window grows to fit, the bytes a call reads are copied in before it and the bytes it writes are copied back to the heap after it succeeds, before the call's result is stored (the result may share its local with a buffer operand that dies at the call). |
+| Buffering | stdout uses one static 64 KiB `.bss` buffer (after the constants on Wasm), guarded by a lock where threads run (each write, print and flush is atomic with respect to the other threads'), written with one system call when full and at every program exit (entry exit, uncaught throw, Err result), before any stderr message. A write that cannot fit next to the pending bytes, and is at least the buffer's size, goes out directly. Reading fd 0 writes the pending output first, so prompts appear. A trap's cold exit writes it too, at no cost on the paths that do not trap; the stack-overflow signal handler (75) does not. Program exits never abort or unwind. stderr and other descriptors are unbuffered. Separately compiled objects share no buffer and write fd 1 directly. `print_string`/`print_int` use the same path. A failed write or read exits 77 (EX_IOERR). `readAll` grows one arena string in place by 64 KiB steps. |
+
+## C19. eBPF programs
+
+| Choice | Decision |
+|---|---|
+| Program type | The entry's one parameter is a std::bpf context (`XdpMd`, `SkBuff`, `PtRegs` (x86-64 `pt_regs`), `TraceCtx`); its type is the program type. `@[section("…")]` names the attach point (required for kprobes and tracepoints), `@[license("…")]` the license (default `Dual MIT/GPL`, GPL-compatible). |
+| Maps | `@[bpf_map(kind, n)] fn m : Map k v = declared` (hash, lru_hash, percpu_hash), `ArrayMap v` (array, percpu_array), `RingBuf` (ringbuf). Keys and values are Int or Nat words; the object describes each map in BTF (`.maps`). |
+| Helpers | The native effect `Bpf` (std::bpf): a function calling the kernel says `! {Bpf}`, and only eBPF programs have it. Context fields are read at constant offsets checked against the program type; packet reads are bounded by a `data_end` comparison the code makes, returning −1 past the end. trace_printk's format is a string literal checked at compile time. |
+| Memory | Arrays and boxed values of constant size whose address stays in their function (and, in a loop, within one iteration) live in the function's 512-byte stack frame, zero-initialized; a variable index is bounded before the access (out of bounds exits 70). |
+| Not supported | Floats, threads and the heap (no allocator in the kernel): an escaping or variable-length array, or frames beyond 512 bytes along a call chain, is a `LimitError`; strings other than a trace_printk format. |
+
+## C20. Memory-mapped I/O
+
+| Choice | Decision |
+|---|---|
+| Builtins | `mmio_read8/16/32/64 c a` (the 1, 2, 4 or 8 bytes at address a, zero-extended), `mmio_write8/16/32/64 c a v` (the low bytes of v) and `mmio_barrier c`, all `! {mmio}`. |
+| Authority | `c` is a capability variable live at the access, of type `cap<MMIO(base, len), Rights, Role>`: R for a read, W for a write, either for the barrier. Only the platform grants one (a parameter of the entry or of an interrupt handler); code passes it on or attenuates it. A unique capability authorizes one access, an unrestricted one any number. |
+| Range | `base ≤ a`, `a + w ≤ base + len` and `a mod w = 0` are refinement obligations the kernel proves; an access it cannot prove in range and aligned is rejected (`E.ELABORATE`, `core-refinement`). |
+| Code | Each access is one volatile load or store of its width (x86-64 `movzx`/`mov` through r10; AArch64 `ldrb/ldrh/ldr`/`strb/strh/str`; RISC-V `lbu/lhu/lwu/ld`/`sb/sh/sw/sd`) that no pass removes, merges, duplicates or reorders with another access, a fence or a call; the barrier is `mfence`, `dmb sy` or `fence iorw, iorw`. Every access may change memory (device DMA). |
+| Targets | Freestanding targets only (`-unknown-none-elf`); a hosted, Wasm or eBPF program with a device access is rejected. |
+
+## C21. Foreign functions (C)
+
+| Choice | Decision |
+|---|---|
+| Declaration | A bodiless `@[extern("c")]` or `@[extern("c", "sym")]` function is a C function of the platform C ABI (System V x86-64, AAPCS64, RISC-V LP64D), linked statically from objects and archives (`hic --link`, hibuild's `link` attribute); several declarations may name one symbol (prototypes of a variadic function). `variadic(n)` makes the parameters after the first n the variadic ones (scalars and pointers only; x86-64 passes the vector-register count in AL). Its row must contain `ffi`, so every caller up to the entry declares it; it has no `ensures`: nothing about C code is assumed beyond its C types. |
+| Types | `Int` int64_t (or an address), `{v : Int \| lo ≤ v ∧ v < hi}` with exactly an int8_t … uint32_t range the narrow C integer (results are sign- or zero-extended from the C width), `Nat` int64_t, `Bool` _Bool, `Float` double, `String` `const char *` (its NUL-terminated bytes), `Array T` of Int, Nat or Float a pointer to its 64-bit elements, a structure of scalar fields the C struct by value (in registers or memory as the ABI places it; a struct result through the hidden pointer when the ABI says so), `A -> B` a callback with an environment (a C function pointer taking the arguments and a `void *`, and that pointer), `Unit` void. Anything else is rejected at the declaration. |
+| Checks | A `Nat` result is checked non-negative at the call (exit 80). A function C calls is monomorphic and takes and returns C scalars only. Freestanding programs have no C runtime: a foreign call, an export or `c_function` there is rejected (`CapForeign`). |
+| HILANG called from C | `c_function f` is the address of a C-callable function running the top-level function `f` (never a local); `@[export("c", "sym")]` defines the global symbol `sym`. Such a function takes the arena over from the calling thread's arena record and hands it back on return; it never tail-calls. |
+| Startup | When C code is linked, the startup object runs first: it installs the main thread's thread-local storage and thread pointer, seeds the stack-protector canary from AT_RANDOM (low byte zero), runs `.preinit_array` and `.init_array`, then jumps to `_start`. `__stack_chk_fail` exits 81. Destructors (`.fini_array`) do not run; a program ends with the exit system call, as `_exit` does. |
+| Threads | Every thread has its own thread pointer, a copy of the program's thread-local storage and its own arena record (its arena pointer, limit and profile base while it runs C code), so C code on spawned threads sees its own `__thread` variables and a callback on any thread allocates from that thread's arena. A spawned function may call C and perform I/O: spawn's function row names only `alloc`, `ffi`, `io`, `par`, `shared` and std::io's native `Io` (specification §2.3 SUBSUME), and spawn performs that row. The C code's own thread safety — its global state, locks and the reentrancy of what it calls — is the C side's obligation: HILANG's data-race freedom covers HILANG values and `Shared` words, not memory C code shares between threads. |
+| Memory | HILANG never dereferences a C pointer (`std::ffi.Ptr` is an opaque address passed back to C). Memory C writes is a buffer HILANG owns and lends, `std::ffi.byteBuffer n`; reads go through `byteAt`, whose bound `i < 8·len` the kernel proves, and `cString` copies the NUL-terminated text C wrote. Memory safety therefore rests on the C code staying inside what it was given, which no HILANG proof covers. |
+
+## C22. Indirect calls and the closure ABI
+
+| Choice | Decision |
+|---|---|
+| Within an object | Closures are defunctionalized: every call is direct. |
+| Across objects | A closure passed to another object's function (separate compilation) or to C is two words: the code address of `closure%entry%k` (its k arguments, then the environment) and the closure itself as the environment. Every argument and the result travel as int words. A function exported with closure parameters is a wrapper taking each as its two words; applying such a closure is an indirect call. |
+| Exportable | A function crosses objects when its result holds no function, each closure parameter takes and returns first-order values and performs only natively handled effects (closed row, no caller-handled effect), and it is not generic. Others are instantiated by each importer. |
+| Effects | An indirect call's summary is the closure type's declared row (A10): it may allocate (building data allocates under no label), updates only the arrays passed to it unless the row has an effect other than alloc and abnormal endings, and may write anything otherwise. A `no_alloc` function cannot call a closure indirectly. |
+| Code | x86-64 `lea`/`call r/m64` (`endbr64` on every address-taken function under IBT); AArch64 `adrp`+`add`/`blr`; RISC-V `auipc`+`addi`/`jalr`; Wasm: the address is the function's slot in the module's funcref table and the call `call_indirect` of the arity's type, which traps on a mismatch. eBPF has no indirect calls (limit `indirect-calls`). |
+| Validation | The lifters read an indirect call with the signature and row the encoder records, a function address with its symbol; both are proved equal to the allocated MIR like any call. |
+
+## C23. Proper tail calls
+
+| Choice | Decision |
+|---|---|
+| Guarantee | A call in tail position (its result is the function's result, nothing of the caller runs after it) replaces the caller's activation on every target at every optimization level, so a chain of tail calls of any length, self or mutual, runs in bounded stack. It is a semantic guarantee, not an optimization. |
+| Native | The frame is torn down and the callee jumped to; stack arguments are callee-pops, so a tail call may pass more stack words than its caller received. |
+| Wasm | `return_call` and `return_call_indirect` (the tail-call proposal). |
+| LLVM path | `musttail` calls under `tailcc` (x86-64, AArch64). RISC-V's LLVM has no `tailcc`: every function but the entry takes one uniform prototype (as many i64 words as the most parameters any function or indirect call has, binary64 values as their bits, unused words poison), so `musttail` holds under the C convention; words beyond the argument registers travel in the caller's outgoing stack area, which a tail call reuses, so no parameter count is a build error. |
+| eBPF | eBPF has no tail jump between functions and its verifier rejects call cycles. A function's tail calls into its own strongly connected component become jumps within it: the body of each member they reach is copied in behind a header of parameter phis (self tail recursion becomes a loop, mutual tail recursion one function of loops). Other calls form an acyclic graph of at most 8 frames, so a tail call to them stays a bounded call. A non-tail call within a cycle is recursion: the `recursion` limit. |
+| Effects | A tail-resumptive clause runs in place at the perform (C17), so a call in tail position after a perform stays a tail call. |
+| Validation | The machine lifters prove a call in tail position only from a tail jump (`checkTailJumps`); eBPF's lifter accepts bounded calls. |

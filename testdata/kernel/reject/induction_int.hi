@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="core: induction on x needs a Nat or data type, not Int"
+module kernel::induction_int where
+  // Structural induction needs a Nat or a datatype; Int has no induction
+  // principle.
+  theorem bogus (x : Int) : x + 1 = x := by { induction x }

@@ -1,0 +1,12 @@
+module kernel::quantified_bounds where
+  // A precondition quantified over a symbolic bound: every element of idx
+  // indexes xs, so reading xs at idx[k] is in bounds (the universal is
+  // instantiated at k by E-matching on array_get idx).
+  total fn get (a : Array Int) (i : Int) : Int
+    requires 0 ≤ i ∧ i < len(a)
+    ensures result = array_get a i
+    = array_get a i
+
+  total fn gather (xs : Array Int) (idx : Array Int) (k : Int) : Int
+    requires 0 ≤ k ∧ k < len(idx) ∧ ∀ j < len(idx), 0 ≤ array_get idx j ∧ array_get idx j < len(xs)
+    = get xs (get idx k)

@@ -23,12 +23,17 @@ var (
 	rtlState  = regexp.MustCompile(`^(\d+): begin$`)
 	rtlUpdate = regexp.MustCompile(`^r\[(\d+)\] <= (.+);$`)
 	rtlAssign = regexp.MustCompile(`^assign out_(\w+) = (.+);$`)
+	rtlMux    = regexp.MustCompile(`^(\S+) \? (\S+) : (\S+)$`)
+	rtlSigned = regexp.MustCompile(`^\$signed\((\S+)\) (<|<=|>|>=) \$signed\((\S+)\)$`)
+	rtlEqual  = regexp.MustCompile(`^(\S+) (==|!=) (\S+)$`)
+	rtlOps    = map[string]string{"<": "lt", "<=": "le", ">": "gt", ">=": "ge", "==": "eq", "!=": "ne",
+		" + ": "add", " - ": "sub", " * ": "mul", " & ": "and", " | ": "or", " ^ ": "xor"}
 )
 
 type rtlExpr struct {
-	start, end int // span in the module's operand table
-	op         byte
-	err        error // reported only if the simulator executes this expression
+	start, end int    // span in the module's operand table
+	op         string // ops.go; "" for a plain operand
+	err        error  // reported only if the simulator executes this expression
 }
 
 type rtlWrite struct {
@@ -143,26 +148,32 @@ func parseRTL(src string) (*rtlModule, error) {
 			m.args = append(m.args, slot)
 			return true
 		}
-		// Keep the subset's operator search order and left-to-right fold.
-		for _, op := range []string{" + ", " - ", " * ", " & ", " | ", " ^ "} {
-			head, tail, ok := strings.Cut(src, op)
-			if !ok {
-				continue
-			}
-			e.op = op[1]
-			if push(head) {
-				for part := range strings.SplitSeq(tail, op) {
-					if !push(part) {
-						break
-					}
+		operands := func(op string, parts ...string) rtlExpr {
+			e.op = op
+			for _, p := range parts {
+				if !push(p) {
+					break
 				}
 			}
 			e.end = len(m.args)
 			return e
 		}
-		push(src)
-		e.end = len(m.args)
-		return e
+		if x := rtlMux.FindStringSubmatch(src); x != nil {
+			return operands("mux", x[1], x[2], x[3])
+		}
+		if x := rtlSigned.FindStringSubmatch(src); x != nil {
+			return operands(rtlOps[x[2]], x[1], x[3])
+		}
+		if x := rtlEqual.FindStringSubmatch(src); x != nil {
+			return operands(rtlOps[x[2]], x[1], x[3])
+		}
+		// The arithmetic and logic operations fold left to right.
+		for _, op := range []string{" + ", " - ", " * ", " & ", " | ", " ^ "} {
+			if strings.Contains(src, op) {
+				return operands(rtlOps[op], strings.Split(src, op)...)
+			}
+		}
+		return operands("", src)
 	}
 
 	// Empty states have no effect on the register file. Preserve source
@@ -191,25 +202,14 @@ func (e rtlExpr) eval(args []int, values []uint64) (uint64, error) {
 		return 0, e.err
 	}
 	operands := args[e.start:e.end]
-	acc := values[operands[0]]
-	for _, slot := range operands[1:] {
-		v := values[slot]
-		switch e.op {
-		case '+':
-			acc += v
-		case '-':
-			acc -= v
-		case '*':
-			acc *= v
-		case '&':
-			acc &= v
-		case '|':
-			acc |= v
-		case '^':
-			acc ^= v
-		}
+	if e.op == "" {
+		return values[operands[0]], nil
 	}
-	return acc, nil
+	vals := make([]uint64, len(operands))
+	for i, slot := range operands {
+		vals[i] = values[slot]
+	}
+	return evalOp(e.op, vals), nil
 }
 
 // run clocks the module through just the states that write registers.
@@ -246,25 +246,11 @@ func (d Design) runDataflow(val map[string]uint64) {
 		val[name] = v
 	}
 	for _, n := range d.Nodes {
-		acc := val[n.Args[0]]
-		for _, a := range n.Args[1:] {
-			v := val[a]
-			switch n.Class {
-			case "sub":
-				acc -= v
-			case "mul":
-				acc *= v
-			case "and":
-				acc &= v
-			case "or":
-				acc |= v
-			case "xor":
-				acc ^= v
-			default: // add, alu
-				acc += v
-			}
+		args := make([]uint64, len(n.Args))
+		for i, a := range n.Args {
+			args[i] = val[a]
 		}
-		val[n.Name] = acc
+		val[n.Name] = evalOp(n.Op, args)
 	}
 }
 

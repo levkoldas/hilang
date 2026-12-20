@@ -1,0 +1,49 @@
+module example::xdp_mix where
+  /// An XDP filter whose helper stays a call, so arrays cross the call on
+  /// the stack and a failed check inside it ends the program. main copies
+  /// the first 16 bytes of each frame into a buffer on its stack (a byte
+  /// past the end of a short frame reads as 255) and mixes the buffer six
+  /// times through mix, each round seeded by the last. mix receives the
+  /// buffer's address, counts the low nibbles of its bytes in a histogram
+  /// on its own stack, indexed by the bytes, and indexes the buffer by
+  /// the bytes' high nibbles; a byte of 240 or more indexes past the
+  /// buffer, whose bounds check ends the program with status 70 from
+  /// within mix (so the empty frame of the golden run does). Other frames
+  /// pass when the mix is odd and drop otherwise.
+  @[open] import std::bpf
+
+  /// a with words i..15 set to the frame's bytes i..15.
+  total fn fill (c : XdpMd) (1 a : Array Int) (i : Nat) : Array Int ! {Bpf, alloc}
+    decreases 16 - i
+    = if 16 ≤ i then a else fill c (array_set a i (xdpU8 c i & 255)) (i + 1)
+
+  /// hist with the low nibbles of words i..15 of a counted.
+  total fn nibbles (a : Array Int) (1 hist : Array Int) (i : Nat) : Array Int ! {alloc}
+    decreases 16 - i
+    = if 16 ≤ i then hist
+      else let k = array_get a i & 15 in nibbles a (array_set hist k (array_get hist k + 1)) (i + 1)
+
+  /// s mixed with words i..15 of a, each scaled by the word its high
+  /// nibble selects (past the end for a word of 240 or more) and by its
+  /// low nibble's count in hist.
+  total fn rounds (a : Array Int) (hist : Array Int) (i : Nat) (s : Int) : Int
+    decreases 16 - i
+    = if 16 ≤ i then s
+      else let x = array_get a i in
+           let y = array_get a ((x >> 4) + (x >> 7)) in
+           let z = array_get hist (x & 15) in
+           rounds a hist (i + 1) ((s *% 31 +% x *% y) ^ (z *% 17 +% (s >> 7)))
+
+  /// The mix of a from seed s.
+  total fn mix (a : Array Int) (s : Int) : Int ! {alloc}
+    = rounds a (nibbles a (array_new 16 0) 0) 0 s
+
+  total fn main (c : XdpMd) : Int ! {Bpf, alloc}
+    = let a = fill c (array_new 16 0) 0 in
+      let m1 = mix a 1 in
+      let m2 = mix a (m1 & 7) in
+      let m3 = mix a (m2 & 7) in
+      let m4 = mix a (m3 & 7) in
+      let m5 = mix a (m4 & 7) in
+      let m6 = mix a (m5 & 7) in
+      if (m1 ^ m2 ^ m3 ^ m4 ^ m5 ^ m6) & 1 = 1 then xdpPass else xdpDrop

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-edge line=10 message="camera: detect commits write 2 before its shadow has it"
 module example::edge_replica where
   @[open] import std::edge
   @[open] import std::option

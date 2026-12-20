@@ -3,11 +3,9 @@ package shader
 import (
 	"encoding/binary"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 
 	"hilang/internal/core"
+	"hilang/internal/domains"
 	"hilang/internal/domains/dfg"
 )
 
@@ -260,32 +258,17 @@ func (k Kernel) SPIRV() ([]byte, error) {
 	return buf, nil
 }
 
-// Validate checks a module the emitter produced: with spirv-val (the
-// Khronos validator, for the Vulkan 1.1 environment that SPIR-V 1.3
-// targets) when it is installed, and always structurally — header, word
-// counts, every result id defined once below the bound and before its
-// uses in the function.
-func Validate(module []byte) error {
+// Validate checks a module the emitter produced: always structurally —
+// header, word counts, every result id defined once below the bound and
+// before its uses in the function — and with spirv-val (the Khronos
+// validator, for the Vulkan 1.1 environment that SPIR-V 1.3 targets) when
+// it is installed; without it the outcome says spirv-val was skipped.
+func Validate(module []byte) (domains.External, error) {
 	if err := structural(module); err != nil {
-		return err
+		return domains.External{}, err
 	}
-	tool, err := exec.LookPath("spirv-val")
-	if err != nil {
-		return nil
-	}
-	dir, err := os.MkdirTemp("", "hilang-spirv")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "kernel.spv")
-	if err := os.WriteFile(path, module, 0o600); err != nil {
-		return err
-	}
-	if out, err := exec.Command(tool, "--target-env", "vulkan1.1", path).CombinedOutput(); err != nil {
-		return fmt.Errorf("spirv-val: %v: %s", err, out)
-	}
-	return nil
+	ext, _, err := domains.RunExternal("spirv-val", "kernel.spv", module, "--target-env", "vulkan1.1")
+	return ext, err
 }
 
 type instr struct {

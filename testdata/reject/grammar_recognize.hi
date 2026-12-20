@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-grammar line=10 message="balanced: recognize decides right-linear grammars only, and parens is not one"
 /// Balanced parentheses are not right-linear: the library recognizer
 /// cannot decide them, so parse-total-check rejects the call.
 module example::grammar_recognize where

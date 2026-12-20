@@ -1,6 +1,9 @@
+// expect-error: E.PASS kernel-code=domain-rt line=8 message="flight: a path of ctl costs 6µs above its WCET 4"
 module example::rt_path where
   @[open] import std::rt
 
-  // A path of 3 + 3 µs exceeds the 4 µs HI WCET.
+  // A path of 3 + 3 µs exceeds the 4 µs HI WCET. (ctl's arrivals are
+  // bounded, so the rely-guarantee check is not what rejects it.)
   total fn flight : Unit ! {RealTime}
-    = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Cons (Cons 3 (Cons 3 Nil)) Nil, budget := 0 })
+    = let a = perform task({ name := "ctl", level := Hi, period := 10, deadline := 10, wcetLo := 2, wcetHi := 4, paths := Cons (Cons 3 (Cons 3 Nil)) Nil, budget := 0 }) in
+      perform arrival("ctl", 10)

@@ -37,7 +37,8 @@ func removableCalls(m *Module) map[string]bool {
 		scan:
 			for bi := range fn.Blocks {
 				for _, inst := range fn.Blocks[bi].Insts {
-					if inst.Op == OpCall && !removable[inst.Target] {
+					// An indirect callee is unknown: it may exit.
+					if inst.Op == OpCall && !removable[inst.Target] || inst.Op == OpCallIndirect {
 						removable[fn.Name], changed = false, true
 						break scan
 					}

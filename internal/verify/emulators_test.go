@@ -15,6 +15,8 @@ func TestBPFVMExecutesCompiledProgramsAndMatchesNative(t *testing.T) {
 		"../../testdata/answer.hi",
 		"../../testdata/fact.hi",
 		"../../testdata/operators.hi",
+		// main stays in .text and calls a function after it there.
+		"../../testdata/bitcount.hi",
 	}
 	for _, path := range files {
 		t.Run(path, func(t *testing.T) {

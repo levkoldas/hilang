@@ -46,7 +46,9 @@ const Triple = "x86_64-unknown-linux-gnu"
 // Program is a module linked for verification.
 type Program struct {
 	Decl *core.Decl // the @[verify_link] entry
-	Data *core.ModuleData
+	// View is the linked module's view, on which the backend's refused
+	// changes are noted (domains.View.NoteRefused).
+	View *domains.View
 	// Inputs are the relocatable objects in link order, as read back from
 	// their ELF bytes.
 	Inputs []*ilink.Object
@@ -69,7 +71,7 @@ func Extract(v *domains.View) (*Program, bool, error) {
 	if at == nil {
 		return nil, false, nil
 	}
-	g, err := Build(v.Data)
+	g, err := Build(v)
 	if err != nil {
 		return nil, true, domains.Diagnostic(DiagCode, at.Span, "%v", err)
 	}
@@ -77,9 +79,10 @@ func Extract(v *domains.View) (*Program, bool, error) {
 	return g, true, nil
 }
 
-// Build compiles md to an ELF object for Triple and links it.
-func Build(md *core.ModuleData) (*Program, error) {
-	obj, _, err := native.Emit(md, 4)
+// Build compiles v's module to an ELF object for Triple and links it.
+func Build(v *domains.View) (*Program, error) {
+	md := v.Data
+	obj, err := native.Emit(v, md, 4)
 	if err != nil {
 		return nil, fmt.Errorf("link: compiling the module: %w", err)
 	}
@@ -97,11 +100,11 @@ func Build(md *core.ModuleData) (*Program, error) {
 	if err != nil {
 		return nil, fmt.Errorf("link: reading the object back: %w", err)
 	}
-	image, err := codegen.Executable(u)
+	image, err := codegen.Executable(u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("link: linking: %w", err)
 	}
-	return &Program{Data: md, Inputs: []*ilink.Object{in}, Manifest: digest[:], Image: image}, nil
+	return &Program{View: v, Inputs: []*ilink.Object{in}, Manifest: digest[:], Image: image}, nil
 }
 
 // skipped are the input sections the linker does not place: it writes
@@ -355,7 +358,7 @@ func (g *Program) ParallelLink() (Link, error) {
 	if i := firstDiff(out, g.Image); i >= 0 {
 		return Link{}, domains.Diagnostic(DiagCode, g.span(), "the parallel relocation differs from the linker's image at file offset %#x", i)
 	}
-	again, err := Build(g.Data)
+	again, err := Build(g.View)
 	if err != nil {
 		return Link{}, err
 	}

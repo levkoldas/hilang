@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-lang line=8 message="send: message Worker.job to actor Worker carries Ref (a mutable or borrowed alias)"
 module reject::refcap_send where
   @[open] import std::refcap
 

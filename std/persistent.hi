@@ -1,55 +1,198 @@
-/// Persistent maps from Int keys to Int values: binary search trees whose
-/// updates copy only the path to the changed node, so every earlier
-/// version stays valid and shares the rest of its structure. Nodes live in
-/// the region of the computation that builds them.
+/// Persistent data structures: every update returns a new version that
+/// shares all it can with the old one, and every earlier version stays
+/// valid.
+///
+/// `PMap v` maps Int keys to values of type v: a big-endian Patricia trie
+/// (Okasaki and Gill), a binary trie over the keys' bits that keeps only
+/// the bits where keys differ. Its shape depends only on the set of keys,
+/// never on the order of insertion, so it needs no rebalancing and its
+/// depth is at most 64; an update copies one path. Folds visit the keys
+/// in ascending order.
 ///
 /// `Persistent DS M` is the measured family: a persistent structure of
-/// shape DS (here `MapDS`, a search tree) whose every node caches the
-/// measure M of its subtree, an instance of the class `Measured` (a monoid
-/// with the measure of one binding). The cache makes the measure of any
-/// version O(1) and is kept by the smart constructor `bin`; the compiler's
-/// finger-tree-invariant-check rejects a node built around it, and
+/// shape DS (here `MapDS`, the Patricia trie from Int keys to Int values)
+/// whose every branch caches the measure M of its subtree, an instance of
+/// the class `Measured` (a monoid with the measure of one binding),
+/// combined in key order. The cache makes the measure of any version
+/// O(1) and is kept by the smart constructor `bin`; the compiler's
+/// finger-tree-invariant-check rejects a branch built around it, and
 /// measure-index-check requires the monoid laws of every instance.
+///
+/// `PVec a` is a 32-way radix-balanced persistent vector (Bagwell, as in
+/// Clojure): the elements live in leaves of 32 under a trie of branching
+/// factor 32, the last 1 to 32 of them in a tail outside it. `push` is
+/// O(1) amortized (a full tail moves into the trie), `get` and `set` are
+/// O(log₃₂ n): an update copies one path of at most 13 nodes.
 module std::persistent where
   @[open] import std::option
+  @[open] import std::list
 
-  data PMap where
-    Leaf : PMap
-    Node : PMap -> Int -> Int -> PMap -> PMap
+  // The bits of a Patricia trie. A branch is a prefix p and a branching
+  // bit b (a power of two, or the sign bit): its keys agree with p above b
+  // and the bit b of every key on its left is 0, on its right 1.
+
+  /// The highest bit where p and q differ (p ≠ q).
+  total fn branchBit (p : Int) (q : Int) : Int = 1 << (63 - clz (p ^ q))
+
+  /// The bits of k above bit b.
+  total fn prefixAbove (k : Int) (b : Int) : Int = k & ((0 -% b) ^ b)
+
+  /// Whether bit b of k is 0.
+  total fn zeroAt (k : Int) (b : Int) : Bool = (k & b) = 0
+
+  /// Whether k agrees with prefix p above bit b.
+  total fn matchesPrefix (k : Int) (p : Int) (b : Int) : Bool = prefixAbove k b = p
+
+  /// A map from Int keys to values of type v.
+  data PMap (v : Type) where
+    PEmpty : PMap v
+    PLeaf : Int -> v -> PMap v
+    PBranch : Int -> Int -> PMap v -> PMap v -> PMap v
+
+  /// A binding of a map.
+  data PBinding (v : Type) where
+    PBind : Int -> v -> PBinding v
 
   /// The empty map.
-  total fn empty : PMap = Leaf
+  total fn empty : PMap v = PEmpty
 
-  /// The map with k bound to v (a new version; m is unchanged).
-  total fn insert (k : Int) (v : Int) (m : PMap) : PMap
+  /// The map with the one binding k ↦ x.
+  total fn singleton (k : Int) (x : v) : PMap v = PLeaf k x
+
+  /// The branch holding s (whose keys share prefix p) and t (prefix q),
+  /// p ≠ q.
+  total fn link (p : Int) (s : PMap v) (q : Int) (t : PMap v) : PMap v
+    = let b = branchBit p q in
+      if zeroAt p b then PBranch (prefixAbove p b) b s t else PBranch (prefixAbove p b) b t s
+
+  /// A branch, or the other child when one is empty.
+  total fn branch (p : Int) (b : Int) (l : PMap v) (r : PMap v) : PMap v
+    = match l with
+      | PEmpty => r
+      | PLeaf k x => (match r with
+        | PEmpty => l
+        | PLeaf j y => PBranch p b l r
+        | PBranch q c s t => PBranch p b l r)
+      | PBranch q c s t => (match r with
+        | PEmpty => l
+        | PLeaf j y => PBranch p b l r
+        | PBranch q2 c2 s2 t2 => PBranch p b l r)
+
+  /// The map with k bound to f x y when k was bound to y, else to x (a
+  /// new version; m is unchanged).
+  total fn insertWith (f : v -> v -> v) (k : Int) (x : v) (m : PMap v) : PMap v
     = match m with
-      | Leaf => Node Leaf k v Leaf
-      | Node l key val r =>
-          if k < key then Node (insert k v l) key val r
-          else if k > key then Node l key val (insert k v r)
-          else Node l key v r
+      | PEmpty => PLeaf k x
+      | PLeaf key y => if k = key then PLeaf k (f x y) else link k (PLeaf k x) key m
+      | PBranch p b l r =>
+          if matchesPrefix k p b then (if zeroAt k b then PBranch p b (insertWith f k x l) r else PBranch p b l (insertWith f k x r))
+          else link k (PLeaf k x) p m
+
+  /// The map with k bound to x (a new version; m is unchanged).
+  total fn insert (k : Int) (x : v) (m : PMap v) : PMap v
+    = match m with
+      | PEmpty => PLeaf k x
+      | PLeaf key y => if k = key then PLeaf k x else link k (PLeaf k x) key m
+      | PBranch p b l r =>
+          if matchesPrefix k p b then (if zeroAt k b then PBranch p b (insert k x l) r else PBranch p b l (insert k x r))
+          else link k (PLeaf k x) p m
 
   /// The value bound to k, if any.
-  total fn lookup (k : Int) (m : PMap) : Option Int
+  total fn lookup (k : Int) (m : PMap v) : Option v
     = match m with
-      | Leaf => None
-      | Node l key val r =>
-          if k < key then lookup k l
-          else if k > key then lookup k r
-          else Some val
+      | PEmpty => None
+      | PLeaf key y => if k = key then Some y else None
+      | PBranch p b l r => if matchesPrefix k p b then (if zeroAt k b then lookup k l else lookup k r) else None
 
-  /// The number of bindings.
-  total fn bindings (m : PMap) : Nat
-    = match m with
-      | Leaf => 0
-      | Node l key val r => bindings l + 1 + bindings r
+  /// The value bound to k, or d.
+  total fn lookupOr (d : v) (k : Int) (m : PMap v) : v
+    = match lookup k m with
+      | None => d
+      | Some x => x
 
   /// Whether k is bound.
-  total fn member (k : Int) (m : PMap) : Bool = isSome (lookup k m)
+  total fn member (k : Int) (m : PMap v) : Bool = isSome (lookup k m)
+
+  /// The map without a binding of k.
+  total fn delete (k : Int) (m : PMap v) : PMap v
+    = match m with
+      | PEmpty => PEmpty
+      | PLeaf key y => if k = key then PEmpty else m
+      | PBranch p b l r =>
+          if matchesPrefix k p b then (if zeroAt k b then branch p b (delete k l) r else branch p b l (delete k r))
+          else m
+
+  /// The map with the value bound to k replaced by f of it (m when k is
+  /// unbound).
+  total fn adjust (f : v -> v) (k : Int) (m : PMap v) : PMap v
+    = match m with
+      | PEmpty => PEmpty
+      | PLeaf key y => if k = key then PLeaf key (f y) else m
+      | PBranch p b l r =>
+          if matchesPrefix k p b then (if zeroAt k b then PBranch p b (adjust f k l) r else PBranch p b l (adjust f k r))
+          else m
+
+  /// The number of bindings.
+  total fn bindings (m : PMap v) : Nat
+    = match m with
+      | PEmpty => 0
+      | PLeaf k x => 1
+      | PBranch p b l r => bindings l + bindings r
+
+  /// Whether m has no bindings.
+  total fn isEmpty (m : PMap v) : Bool
+    = match m with
+      | PEmpty => true
+      | PLeaf k x => false
+      | PBranch p b l r => false
+
+  /// Right fold over the bindings in ascending key order:
+  /// f k₁ x₁ (… (f kₙ xₙ z)). Below a sign-bit branch the negative keys
+  /// are on the right.
+  total fn foldBindings (f : Int -> v -> c -> c) (z : c) (m : PMap v) : c
+    = match m with
+      | PEmpty => z
+      | PLeaf k x => f k x z
+      | PBranch p b l r => if b < 0 then foldBindings f (foldBindings f z l) r else foldBindings f (foldBindings f z r) l
+
+  total fn consEntry (k : Int) (x : v) (acc : List (PBinding v)) : List (PBinding v) = Cons (PBind k x) acc
+  total fn consEntryKey (k : Int) (x : v) (acc : List Int) : List Int = Cons k acc
+  total fn consEntryValue (k : Int) (x : v) (acc : List v) : List v = Cons x acc
+
+  /// The bindings in ascending key order.
+  total fn entries (m : PMap v) : List (PBinding v) = foldBindings consEntry Nil m
+
+  /// The keys in ascending order.
+  total fn entryKeys (m : PMap v) : List Int = foldBindings consEntryKey Nil m
+
+  /// The values in ascending key order.
+  total fn entryValues (m : PMap v) : List v = foldBindings consEntryValue Nil m
+
+  /// m with the bindings of xs added in order (a later binding of a key
+  /// wins).
+  total fn insertEntries (xs : List (PBinding v)) (m : PMap v) : PMap v
+    = match xs with
+      | Nil => m
+      | Cons e rest => (match e with
+        | PBind k x => insertEntries rest (insert k x m))
+
+  /// The map of the bindings of xs (a later binding of a key wins).
+  total fn fromEntries (xs : List (PBinding v)) : PMap v = insertEntries xs PEmpty
+
+  /// The bindings of m and n; where both bind a key, m's binding wins.
+  total fn unionLeft (m : PMap v) (n : PMap v) : PMap v = foldBindings insert n m
+
+  /// The map of f applied to every value; same keys, same shape.
+  total fn mapValues (f : v -> w) (m : PMap v) : PMap w
+    = match m with
+      | PEmpty => PEmpty
+      | PLeaf k x => PLeaf k (f x)
+      | PBranch p b l r => PBranch p b (mapValues f l) (mapValues f r)
 
   // Laws, proved by induction on the map.
-  theorem lookup_insert (k : Int) (v : Int) (m : PMap) : lookup k (insert k v m) = Some v := by { induction m }
-  theorem insert_insert (k : Int) (v : Int) (w : Int) (m : PMap) : insert k v (insert k w m) = insert k v m := by { induction m }
+  theorem lookup_empty (k : Int) : lookup k PEmpty = None := by { simp }
+  theorem lookup_insert (k : Int) (v : Int) (m : PMap Int) : lookup k (insert k v m) = Some v := by { induction m }
+  theorem insert_insert (k : Int) (v : Int) (w : Int) (m : PMap Int) : insert k v (insert k w m) = insert k v m := by { induction m }
 
 
   /// A monoid of measures with the measure of one binding.
@@ -81,31 +224,42 @@ module std::persistent where
   total fn combineLeft [i : Measured m] (a : m) (b : m) (c : m) : m = mcombine (mcombine a b) c
   total fn combineRight [i : Measured m] (a : m) (b : m) (c : m) : m = mcombine a (mcombine b c)
   total fn combineUnit [i : Measured m] (a : m) : m = mcombine mzero a
+  total fn combineTwo [i : Measured m] (a : m) (b : m) : m = mcombine a b
 
   theorem size_assoc (a : Size) (b : Size) (c : Size) : combineLeft sizeMeasured a b c = combineRight sizeMeasured a b c := by { simp }
   theorem size_unit (a : Size) : combineUnit sizeMeasured a = a := by { cases a }
   theorem total_assoc (a : Total) (b : Total) (c : Total) : combineLeft totalMeasured a b c = combineRight totalMeasured a b c := by { simp }
   theorem total_unit (a : Total) : combineUnit totalMeasured a = a := by { cases a }
 
-  /// The shape of a search tree from keys to values.
+  /// The shape of a Patricia trie from Int keys to Int values.
   data MapDS where
     MapShape : MapDS
 
-  /// A persistent structure of shape DS whose nodes cache their measure M.
+  /// A persistent structure of shape DS whose branches cache their
+  /// measure M: no binding, one binding, or a branch (prefix, branching
+  /// bit, measure, left and right).
   data Persistent (DS : Type) (M : Type) where
     Tip : Persistent DS M
-    Bin : Persistent DS M -> Int -> Int -> M -> Persistent DS M -> Persistent DS M
+    Leaf : Int -> Int -> Persistent DS M
+    Bin : Int -> Int -> M -> Persistent DS M -> Persistent DS M -> Persistent DS M
 
   /// The measure of a version, read from its root.
   total fn pmeasure [i : Measured m] (t : Persistent ds m) : m
     = match t with
       | Tip => mzero
-      | Bin l k v c r => c
+      | Leaf k v => measureOf k v
+      | Bin p b c l r => c
 
-  /// A node with its measure computed from its children (the only way the
-  /// library builds one).
-  total fn bin [i : Measured m] (l : Persistent ds m) (k : Int) (v : Int) (r : Persistent ds m) : Persistent ds m
-    = Bin l k v (mcombine (mcombine (pmeasure l) (measureOf k v)) (pmeasure r)) r
+  /// A branch with its measure computed from its children in key order
+  /// (the only way the library builds one): below the sign bit the
+  /// negative keys are on the right.
+  total fn bin [i : Measured m] (p : Int) (b : Int) (l : Persistent ds m) (r : Persistent ds m) : Persistent ds m
+    = Bin p b (if b < 0 then mcombine (pmeasure r) (pmeasure l) else mcombine (pmeasure l) (pmeasure r)) l r
+
+  /// The branch holding s (prefix p) and t (prefix q), p ≠ q.
+  total fn plink [i : Measured m] (p : Int) (s : Persistent ds m) (q : Int) (t : Persistent ds m) : Persistent ds m
+    = let b = branchBit p q in
+      if zeroAt p b then bin (prefixAbove p b) b s t else bin (prefixAbove p b) b t s
 
   /// The empty version.
   total fn pempty : Persistent ds m = Tip
@@ -114,30 +268,259 @@ module std::persistent where
   /// node off the path to k.
   total fn pinsert [i : Measured m] (k : Int) (v : Int) (t : Persistent MapDS m) : Persistent MapDS m
     = match t with
-      | Tip => bin Tip k v Tip
-      | Bin l key val c r =>
-          if k < key then bin (pinsert k v l) key val r
-          else if k > key then bin l key val (pinsert k v r)
-          else bin l key v r
+      | Tip => Leaf k v
+      | Leaf key val => if k = key then Leaf k v else plink k (Leaf k v) key t
+      | Bin p b c l r =>
+          if matchesPrefix k p b then (if zeroAt k b then bin p b (pinsert k v l) r else bin p b l (pinsert k v r))
+          else plink k (Leaf k v) p t
 
   /// The value bound to k in a version, if any.
   total fn plookup (k : Int) (t : Persistent MapDS m) : Option Int
     = match t with
       | Tip => None
-      | Bin l key val c r =>
-          if k < key then plookup k l
-          else if k > key then plookup k r
-          else Some val
+      | Leaf key val => if k = key then Some val else None
+      | Bin p b c l r => if matchesPrefix k p b then (if zeroAt k b then plookup k l else plookup k r) else None
+
+  /// The measure of the bindings of t whose keys are below k, from the
+  /// cached measures of the subtrees wholly below k: O(depth).
+  total fn pmeasureBelow [i : Measured m] (k : Int) (t : Persistent MapDS m) : m
+    = match t with
+      | Tip => mzero
+      | Leaf key val => if key < k then measureOf key val else mzero
+      | Bin p b c l r =>
+          if matchesPrefix k p b then
+            (if b < 0 then (if zeroAt k b then mcombine (pmeasure r) (pmeasureBelow k l) else pmeasureBelow k r)
+             else (if zeroAt k b then pmeasureBelow k l else mcombine (pmeasure l) (pmeasureBelow k r)))
+          else (if p < prefixAbove k b then c else mzero)
 
   /// The measure recomputed from the bindings (what the cache stands for).
   total fn remeasure [i : Measured m] (t : Persistent ds m) : m
     = match t with
       | Tip => mzero
-      | Bin l k v c r => mcombine (mcombine (remeasure l) (measureOf k v)) (remeasure r)
+      | Leaf k v => measureOf k v
+      | Bin p b c l r => if b < 0 then mcombine (remeasure r) (remeasure l) else mcombine (remeasure l) (remeasure r)
 
   // Laws of the measured family.
   theorem plookup_pinsert (k : Int) (v : Int) (t : Persistent MapDS Size) : plookup k (pinsert sizeMeasured k v t) = Some v := by { induction t }
-  theorem pmeasure_bin (l : Persistent MapDS Size) (k : Int) (v : Int) (r : Persistent MapDS Size) : pmeasure sizeMeasured (bin sizeMeasured l k v r) = combineLeft sizeMeasured (pmeasure sizeMeasured l) (pmeasure sizeMeasured (bin sizeMeasured Tip k v Tip)) (pmeasure sizeMeasured r) := by { simp }
+  theorem pmeasure_bin (p : Int) (l : Persistent MapDS Size) (r : Persistent MapDS Size) : pmeasure sizeMeasured (bin sizeMeasured p 1 l r) = combineTwo sizeMeasured (pmeasure sizeMeasured l) (pmeasure sizeMeasured r) := by { simp }
+
+  /// A node of a vector's trie: no elements, a full leaf of 32 elements
+  /// (height 0), or an inner node of height h + 1 with 1 to 32 children
+  /// of height h, the first ones of its 32 slots (a nested occurrence:
+  /// the children are an array of nodes).
+  data VNode (a : Type) where
+    VNone : VNode a
+    VLeaf : Array a -> VNode a
+    VInner : Array (VNode a) -> VNode a
+
+  /// A persistent vector: no element, or the number of elements n, the
+  /// height h of the root, the root (the first n − |tail| elements in full
+  /// leaves) and the tail (the last 1 to 32 elements).
+  data PVec (a : Type) where
+    PVEmpty : PVec a
+    PV : Nat -> Nat -> VNode a -> Array a -> PVec a
+
+  /// The empty vector.
+  total fn vempty : PVec a = PVEmpty
+
+  /// The number of elements.
+  total fn vsize (v : PVec a) : Nat
+    = match v with
+      | PVEmpty => 0
+      | PV n h root tail => n
+
+  /// The bit position of the child index of element i in a node of
+  /// height h ≥ 1: 32 elements per leaf, 32 children per inner node.
+  total fn vshift (h : Nat) : Int = 5 * h
+
+  /// The slot of element i among the children of a node of height h ≥ 1.
+  total fn vslot (h : Nat) (i : Int) : Int = (i >> vshift h) & 31
+
+  /// The node of height h holding just the leaf, as its first elements.
+  total fn vpath (h : Nat) (leaf : VNode a) : VNode a ! {alloc}
+    decreases h
+    = if h = 0 then leaf else VInner (array_new 1 (vpath (h - 1) leaf))
+
+  /// Element i of the node of height h, if present.
+  total fn vnodeGet (node : VNode a) (h : Nat) (i : Int) : Option a
+    decreases h
+    = match node with
+      | VNone => None
+      | VLeaf xs => Some (array_get xs (i & 31))
+      | VInner cs =>
+          if h = 0 then None
+          else (let j = vslot h i in
+                if 0 ≤ j && j < array_len cs then vnodeGet (array_get cs j) (h - 1) i else None)
+
+  /// Element i, if 0 ≤ i < vsize v.
+  total fn vget (v : PVec a) (i : Int) : Option a
+    = match v with
+      | PVEmpty => None
+      | PV n h root tail =>
+          let off = n - array_len tail in
+          if i < 0 then None
+          else if i ≥ n then None
+          else if i ≥ off then Some (array_get tail (i - off))
+          else vnodeGet root h i
+
+  /// Element i, or d when i is out of range.
+  total fn vgetOr (d : a) (v : PVec a) (i : Int) : a
+    = match vget v i with
+      | None => d
+      | Some x => x
+
+  /// The node of height h with the full leaf holding elements off to
+  /// off + 31 added after its last element (off is below its capacity).
+  total fn vpushLeaf (node : VNode a) (h : Nat) (off : Int) (leaf : VNode a) : VNode a ! {alloc}
+    decreases h
+    = if h = 0 then leaf
+      else (match node with
+            | VNone => vpath h leaf
+            | VLeaf xs => leaf
+            | VInner cs =>
+                let j = vslot h off in
+                if 0 ≤ j && j < array_len cs then VInner (array_set cs j (vpushLeaf (array_get cs j) (h - 1) off leaf))
+                else VInner (array_resize cs (array_len cs + 1) (vpath (h - 1) leaf)))
+
+  /// v with x added at the end (a new version; v is unchanged).
+  total fn vpush (v : PVec a) (x : a) : PVec a ! {alloc}
+    = match v with
+      | PVEmpty => PV 1 0 VNone (array_new 1 x)
+      | PV n h root tail =>
+          if array_len tail < 32 then PV (n + 1) h root (array_resize tail (array_len tail + 1) x)
+          else (let off = n - 32 in
+                match root with
+                | VNone => PV (n + 1) 0 (VLeaf tail) (array_new 1 x)
+                | VLeaf xs => PV (n + 1) 1 (VInner (array_resize (array_new 1 root) 2 (VLeaf tail))) (array_new 1 x)
+                | VInner cs =>
+                    if (off >> vshift (h + 1)) > 0
+                    then PV (n + 1) (h + 1) (VInner (array_resize (array_new 1 root) 2 (vpath h (VLeaf tail)))) (array_new 1 x)
+                    else PV (n + 1) h (vpushLeaf root h off (VLeaf tail)) (array_new 1 x))
+
+  /// The node of height h with element i replaced by x.
+  total fn vnodeSet (node : VNode a) (h : Nat) (i : Int) (x : a) : VNode a ! {alloc}
+    decreases h
+    = match node with
+      | VNone => VNone
+      | VLeaf xs => VLeaf (array_set xs (i & 31) x)
+      | VInner cs =>
+          if h = 0 then node
+          else (let j = vslot h i in
+                if 0 ≤ j && j < array_len cs then VInner (array_set cs j (vnodeSet (array_get cs j) (h - 1) i x)) else node)
+
+  /// v with element i replaced by x (v itself unless 0 ≤ i < vsize v).
+  total fn vset (v : PVec a) (i : Int) (x : a) : PVec a ! {alloc}
+    = match v with
+      | PVEmpty => PVEmpty
+      | PV n h root tail =>
+          let off = n - array_len tail in
+          if i < 0 then v
+          else if i ≥ n then v
+          else if i ≥ off then PV n h root (array_set tail (i - off) x)
+          else PV n h (vnodeSet root h i x) tail
+
+  /// The elements of the leaf of the node of height h holding element i.
+  total fn vleafAt (node : VNode a) (h : Nat) (i : Int) : Option (Array a)
+    decreases h
+    = match node with
+      | VNone => None
+      | VLeaf xs => Some xs
+      | VInner cs =>
+          if h = 0 then None
+          else (let j = vslot h i in
+                if 0 ≤ j && j < array_len cs then vleafAt (array_get cs j) (h - 1) i else None)
+
+  /// The node of height h without its last leaf, the one holding element
+  /// i: VNone when nothing is left.
+  total fn vpopLeaf (node : VNode a) (h : Nat) (i : Int) : VNode a ! {alloc}
+    decreases h
+    = match node with
+      | VNone => VNone
+      | VLeaf xs => VNone
+      | VInner cs =>
+          if h = 0 then VNone
+          else (let j = vslot h i in
+                if 0 ≤ j && j < array_len cs then
+                  (match vpopLeaf (array_get cs j) (h - 1) i with
+                   | VNone => if j = 0 then VNone else VInner (array_resize cs j (array_get cs 0))
+                   | VLeaf ys => VInner (array_set cs j (VLeaf ys))
+                   | VInner ds => VInner (array_set cs j (VInner ds)))
+                else node)
+
+  /// A root of height h + 1 with only its first child is that child.
+  total fn vshrink (n : Nat) (h : Nat) (root : VNode a) (tail : Array a) : PVec a
+    = match root with
+      | VNone => PV n 0 VNone tail
+      | VLeaf xs => PV n h root tail
+      | VInner cs => if h > 0 && array_len cs = 1 then PV n (h - 1) (array_get cs 0) tail else PV n h root tail
+
+  /// v without its last element (v itself when empty).
+  total fn vpop (v : PVec a) : PVec a ! {alloc}
+    = match v with
+      | PVEmpty => PVEmpty
+      | PV n h root tail =>
+          if n ≤ 1 then PVEmpty
+          else if array_len tail > 1 then PV (n - 1) h root (array_resize tail (array_len tail - 1) (array_get tail 0))
+          else (match vleafAt root h (n - 2) with
+                | None => PVEmpty
+                | Some leaf => vshrink (n - 1) h (vpopLeaf root h (n - 2)) leaf)
+
+  /// The last element, if any.
+  total fn vlast (v : PVec a) : Option a
+    = match v with
+      | PVEmpty => None
+      | PV n h root tail => Some (array_get tail (array_len tail - 1))
+
+  /// v with the elements of xs added in order.
+  total fn vpushAll (v : PVec a) (xs : List a) : PVec a ! {alloc}
+    = match xs with
+      | Nil => v
+      | Cons y ys => vpushAll (vpush v y) ys
+
+  /// The vector of the elements of xs.
+  total fn vfromList (xs : List a) : PVec a ! {alloc} = vpushAll PVEmpty xs
+
+  /// Elements i − 1 down to 0 of v onto acc.
+  total fn vlistFrom (v : PVec a) (i : Nat) (acc : List a) : List a
+    decreases i
+    = if i = 0 then acc
+      else (match vget v (i - 1) with
+            | None => vlistFrom v (i - 1) acc
+            | Some x => vlistFrom v (i - 1) (Cons x acc))
+
+  /// The elements in order.
+  total fn vtoList (v : PVec a) : List a = vlistFrom v (vsize v) Nil
+
+  /// Left fold over the elements xs[i], xs[i + 1], … of an array.
+  total fn vfoldArray (f : c -> a -> c) (z : c) (xs : Array a) (i : Nat) : c
+    = if i < array_len xs then vfoldArray f (f z (array_get xs i)) xs (i + 1) else z
+
+  // Left folds over a trie, by structural recursion through its arrays
+  // of children: a child is an element of its parent's array, taken at
+  // an index in bounds, and the walk along an array breaks the tie with
+  // its remaining length.
+  mutual
+    /// Left fold over the elements of a node, in order.
+    total fn vfoldNode (f : c -> a -> c) (z : c) (node : VNode a) : c
+      = match node with
+        | VNone => z
+        | VLeaf xs => vfoldArray f z xs 0
+        | VInner cs => vfoldChildren f z cs 0
+    /// Left fold over the elements of the nodes cs[j], cs[j + 1], ….
+    total fn vfoldChildren (f : c -> a -> c) (z : c) (cs : Array (VNode a)) (j : Nat) : c
+      = if j < array_len cs then vfoldChildren f (vfoldNode f z (array_get cs j)) cs (j + 1) else z
+  end
+
+  /// Left fold: f (… (f z v[0]) …) v[n−1].
+  total fn vfoldl (f : c -> a -> c) (z : c) (v : PVec a) : c
+    = match v with
+      | PVEmpty => z
+      | PV n h root tail => vfoldArray f (vfoldNode f z root) tail 0
+
+  // Laws of the vector.
+  theorem vsize_empty : vsize PVEmpty = 0 := by { simp }
+  theorem vget_empty (i : Int) : vget PVEmpty i = None := by { simp }
+  theorem vlast_empty : vlast PVEmpty = None := by { simp }
 
   /// The update histories the compiler checks (§34.3): a 32-way persistent
   /// vector (`push`, `assoc`, named `snapshot`s, transient batches between

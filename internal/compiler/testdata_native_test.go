@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func unhandledUserEffects(t *testing.T, src []byte) []string {
 	session := map[string]bool{}
 	for i := range md.Decls {
 		d := &md.Decls[i]
-		if d.Kind == "effect" && !slices.Contains(d.Attributes, "native") {
+		if d.Kind == "effect" && !d.HasAttr("native") {
 			declared[d.Name] = true // a native effect's default handler is the target's
 		}
 		walkTerm(d.Body, func(x *core.Term) {
@@ -65,6 +66,13 @@ func unhandledUserEffects(t *testing.T, src []byte) []string {
 	return out
 }
 
+// sortedLines is out's lines (each with its newline) in sorted order.
+func sortedLines(out []byte) []byte {
+	lines := slices.Collect(strings.Lines(string(out)))
+	slices.Sort(lines)
+	return []byte(strings.Join(lines, ""))
+}
+
 func walkTerm(t *core.Term, f func(*core.Term)) {
 	if t == nil {
 		return
@@ -81,10 +89,14 @@ func walkTerm(t *core.Term, f func(*core.Term)) {
 // Every testdata program's native entry is decided by its elaborated
 // effect row: an entry whose row names a user effect is rejected with
 // E.UNHANDLED (a native effect's default handler is the target's); a
-// module without main whose fallback entry takes other than Int/Nat
-// arguments or a List String is rejected with E.ENTRY; any other compiles, and its executable, run with the
+// reject fixture (an `// expect-error: <code> …` line, verify's reject
+// suite) with its declared code; any other compiles (choices.md C18
+// picks an entry the ABI accepts), and its executable, run with the
 // argument 5, exits like the backend's reference interpreter running the
-// unoptimized program, with the same output.
+// unoptimized program, with the same output (with threads, the same
+// lines, in the order of some schedule). The reference run has 2^26
+// steps unless the fixture declares its budget (`// interpret-fuel:
+// <steps>`).
 func TestTestdataNativeEntries(t *testing.T) {
 	t.Parallel()
 	if runtime.GOARCH != "amd64" || runtime.GOOS != "linux" {
@@ -106,6 +118,23 @@ func TestTestdataNativeEntries(t *testing.T) {
 				t.Fatal(err)
 			}
 			unhandled := unhandledUserEffects(t, src)
+			var rejectCode string
+			// The reference run's step budget: a fixture that needs more
+			// than the default declares its budget (the interpreter is
+			// deterministic, so its step count is the fixture's).
+			fuel := 1 << 26
+			for line := range strings.Lines(string(src)) {
+				line = strings.TrimSpace(line)
+				if rest, ok := strings.CutPrefix(line, "// expect-error:"); ok {
+					rejectCode, _, _ = strings.Cut(strings.TrimSpace(rest), " ")
+				}
+				if rest, ok := strings.CutPrefix(line, "// interpret-fuel:"); ok {
+					steps, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
+					if fuel, err = strconv.Atoi(steps); err != nil {
+						t.Fatalf("interpret-fuel: %v", err)
+					}
+				}
+			}
 			opts := Options{Target: "x86_64-unknown-linux-gnu", Emit: "elf", Solver: "z3", SourcePath: path}
 			out, rep, err := Compile(src, opts)
 			if len(unhandled) > 0 {
@@ -114,8 +143,11 @@ func TestTestdataNativeEntries(t *testing.T) {
 				}
 				return
 			}
-			if err != nil && strings.HasPrefix(err.Error(), "E.ENTRY: ") && !strings.HasPrefix(err.Error(), "E.ENTRY: entry main:") {
-				return // no main, and the fallback entry's parameters are not arguments the entry ABI parses
+			if rejectCode != "" {
+				if err == nil || !strings.HasPrefix(err.Error(), rejectCode+": ") {
+					t.Fatalf("declared rejected with %s, but native compilation gave %v", rejectCode, err)
+				}
+				return
 			}
 			if err != nil {
 				t.Fatalf("compile: %v (%v)", err, rep.Diagnostics)
@@ -135,11 +167,19 @@ func TestTestdataNativeEntries(t *testing.T) {
 				}
 				exit = ee.ExitCode()
 			}
-			want, rep, err := Interpret(src, opts, []uint64{5}, 1<<26, nil)
+			want, rep, err := Interpret(src, opts, []uint64{5}, fuel, nil)
 			if err != nil {
 				t.Fatalf("interpreter: %v (%v)", err, rep.Diagnostics)
 			}
-			if want.Trapped || uint64(exit) != want.Exit&0xff || !slices.Equal(stdout.Bytes(), want.Stdout) {
+			got, ref := stdout.Bytes(), want.Stdout
+			if want.Spawned > 0 {
+				// The interpreter's output is one schedule's; native
+				// threads interleave their writes otherwise. The fixtures'
+				// threads write whole lines, so each line arrives whole and
+				// the outputs agree as multisets of lines.
+				got, ref = sortedLines(got), sortedLines(ref)
+			}
+			if want.Trapped || uint64(exit) != want.Exit&0xff || !slices.Equal(got, ref) {
 				t.Fatalf("native exit %d, stdout %q; interpreter %+v, stdout %q", exit, stdout.Bytes(), want, want.Stdout)
 			}
 		})

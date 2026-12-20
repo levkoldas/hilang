@@ -53,8 +53,8 @@ func TestInterfaceSealPreservesProofOrderOnWire(t *testing.T) {
 
 func TestLawsMustBeUsableRewrites(t *testing.T) {
 	for src, want := range map[string]string{
-		"module t::l where\n  law bad (x : Int) : x = x + 0 := by { smt }\n":                "not a usable rewrite",
-		"module t::l where\n  law ok (x : Int) (y : Int) : (x + y) - y = x := by { smt }\n": "",
+		"module t::l where\n  @[law] theorem bad (x : Int) : x = x + 0 := by { omega }\n":                "not a usable rewrite",
+		"module t::l where\n  @[law] theorem ok (x : Int) (y : Int) : (x + y) - y = x := by { omega }\n": "",
 	} {
 		err := checkSource(src)
 		if want == "" {
@@ -64,7 +64,7 @@ func TestLawsMustBeUsableRewrites(t *testing.T) {
 			t.Fatalf("%q: expected %q, got %v", src, want, err)
 		}
 	}
-	if err := checkSource("module t::l where\n  law ok (x : Int) (y : Int) : (x + y) - y = x := by { smt }\n"); err != nil {
+	if err := checkSource("module t::l where\n  @[law] theorem ok (x : Int) (y : Int) : (x + y) - y = x := by { omega }\n"); err != nil {
 		t.Fatal(err)
 	}
 }

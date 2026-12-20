@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="dev is used after revoke(dev) ended it"
+module kernel::capability_revoked where
+  // The capability is used after it was revoked.
+  effect Uart { put : 1 cap<Dev, W> -> Int -> Int }
+  fn send (1 dev : cap<Dev, W, iso>) (c : Int) : Int ! {Uart}
+    = let gone = revoke(dev) in perform put(dev, c)

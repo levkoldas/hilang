@@ -1,0 +1,4 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=4 message="session endpoints a and b of protocol Both are not dual"
+module kernel::session_dual where
+  // Both endpoints send first: they are not dual.
+  protocol Both { a : !Int.?Int.end; b : !Int.?Int.end }

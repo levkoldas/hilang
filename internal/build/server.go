@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"hilang/internal/blobstore"
 	"hilang/internal/hash"
 )
 
@@ -39,10 +40,10 @@ type Server struct {
 	repb.UnimplementedExecutionServer
 	bspb.UnimplementedByteStreamServer
 
-	name string
-	cas  *CAS
-	root string
-	exec *localExecutor
+	name  string
+	blobs *blobstore.Store[wireHash]
+	root  string
+	exec  *localExecutor
 
 	mu  sync.Mutex
 	ops map[string]*longrunningpb.Operation
@@ -52,12 +53,10 @@ type Server struct {
 }
 
 // NewServer serves the store under root, executing with hic in sandbox
-// ("linux" or "none"); name identifies it in results' metadata.
+// ("linux" or "none"); name identifies it in results' metadata. Blobs
+// are addressed by SHA-256 (DigestFunction).
 func NewServer(name, root, hic, sandbox string) (*Server, error) {
-	cas, err := OpenCAS(root)
-	if err != nil {
-		return nil, err
-	}
+	blobs := blobstore.Open(filepath.Join(root, "cas-sha256"), wireSum)
 	if err := os.MkdirAll(filepath.Join(root, "reapi-ac"), 0o755); err != nil {
 		return nil, err
 	}
@@ -66,7 +65,7 @@ func NewServer(name, root, hic, sandbox string) (*Server, error) {
 		return nil, fmt.Errorf("hic: %w", err)
 	}
 	return &Server{
-		name: name, cas: cas, root: root, ops: map[string]*longrunningpb.Operation{},
+		name: name, blobs: blobs, root: root, ops: map[string]*longrunningpb.Operation{},
 		exec: &localExecutor{sandbox: sandbox, hic: hic, hicDigest: hash.Bytes(data)},
 	}, nil
 }
@@ -87,9 +86,11 @@ func (s *Server) Serve(lis net.Listener) error {
 	return g.Serve(lis)
 }
 
+// checkDigestFunction accepts SHA-256, named or (REAPI's default) left
+// unset.
 func checkDigestFunction(f repb.DigestFunction_Value) error {
 	if f != DigestFunction && f != repb.DigestFunction_UNKNOWN {
-		return status.Errorf(codes.InvalidArgument, "digest function %d: this server addresses blobs by BLAKE2b-256 (%d)", f, DigestFunction)
+		return status.Errorf(codes.InvalidArgument, "digest function %s: this server addresses blobs by SHA-256", f)
 	}
 	return nil
 }
@@ -112,25 +113,28 @@ func (s *Server) GetCapabilities(context.Context, *repb.GetCapabilitiesRequest) 
 
 // blob reads a blob by REAPI digest.
 func (s *Server) blob(d *repb.Digest) ([]byte, error) {
-	h, err := parseDigest(d)
+	h, err := parseWire(d)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	data, err := s.cas.Get(h)
+	data, err := s.blobs.Get(h)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, status.Errorf(codes.NotFound, "blob %s", d.Hash)
 	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	if int64(len(data)) != d.SizeBytes {
+		return nil, status.Errorf(codes.InvalidArgument, "blob %s has %d bytes, not %d", d.Hash, len(data), d.SizeBytes)
+	}
 	return data, nil
 }
 
 func (s *Server) putBlob(d *repb.Digest, data []byte) error {
-	if hash.Bytes(data).String() != d.GetHash() || int64(len(data)) != d.GetSizeBytes() {
+	if wireSum(data).String() != d.GetHash() || int64(len(data)) != d.GetSizeBytes() {
 		return status.Errorf(codes.InvalidArgument, "blob does not match digest %s/%d", d.GetHash(), d.GetSizeBytes())
 	}
-	if _, err := s.cas.Put(data); err != nil {
+	if _, err := s.blobs.Put(data); err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
 	return nil
@@ -142,11 +146,11 @@ func (s *Server) FindMissingBlobs(_ context.Context, req *repb.FindMissingBlobsR
 	}
 	res := &repb.FindMissingBlobsResponse{}
 	for _, d := range req.BlobDigests {
-		h, err := parseDigest(d)
+		h, err := parseWire(d)
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		ok, err := s.cas.Has(h)
+		ok, err := s.blobs.Has(h)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -214,18 +218,16 @@ func (s *Server) GetTree(req *repb.GetTreeRequest, stream repb.ContentAddressabl
 	return stream.Send(&repb.GetTreeResponse{Directories: dirs})
 }
 
-// resourceDigest parses "[instance/]{blobs|uploads/<id>/blobs}/[fn/]hash/size".
+// resourceDigest parses "[instance/]{blobs|uploads/<uuid>/blobs}/hash/size",
+// the form of SHA-256 resource names (REAPI omits the digest function).
 func resourceDigest(name string) (*repb.Digest, error) {
 	parts := strings.Split(name, "/")
-	if len(parts) < 3 {
-		return nil, status.Errorf(codes.InvalidArgument, "resource name %q", name)
+	if len(parts) < 3 || parts[len(parts)-3] != "blobs" {
+		return nil, status.Errorf(codes.InvalidArgument, "resource name %q is not [instance/]blobs/{hash}/{size} or [instance/]uploads/{uuid}/blobs/{hash}/{size}", name)
 	}
 	size, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "resource name %q: %v", name, err)
-	}
-	if fn := parts[len(parts)-3]; fn != "blobs" && fn != DigestFunctionName {
-		return nil, status.Errorf(codes.InvalidArgument, "resource name %q: digest function %q", name, fn)
+	if err != nil || size < 0 {
+		return nil, status.Errorf(codes.InvalidArgument, "resource name %q: size %q", name, parts[len(parts)-1])
 	}
 	return &repb.Digest{Hash: parts[len(parts)-2], SizeBytes: size}, nil
 }
@@ -291,11 +293,11 @@ func (s *Server) QueryWriteStatus(_ context.Context, req *bspb.QueryWriteStatusR
 	if err != nil {
 		return nil, err
 	}
-	h, err := parseDigest(d)
+	h, err := parseWire(d)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	ok, err := s.cas.Has(h)
+	ok, err := s.blobs.Has(h)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -306,7 +308,7 @@ func (s *Server) QueryWriteStatus(_ context.Context, req *bspb.QueryWriteStatusR
 }
 
 func (s *Server) acPath(d *repb.Digest) (string, error) {
-	h, err := parseDigest(d)
+	h, err := parseWire(d)
 	if err != nil {
 		return "", status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -347,13 +349,21 @@ func (s *Server) UpdateActionResult(_ context.Context, req *repb.UpdateActionRes
 
 // storeResult records a result whose outputs are all in the CAS.
 func (s *Server) storeResult(d *repb.Digest, res *repb.ActionResult) error {
+	var refs []*repb.Digest
+	var paths []string
 	for _, f := range res.OutputFiles {
-		h, err := parseDigest(f.Digest)
+		refs, paths = append(refs, f.Digest), append(paths, f.Path)
+	}
+	for _, o := range res.OutputDirectories {
+		refs, paths = append(refs, o.TreeDigest), append(paths, o.Path)
+	}
+	for i, ref := range refs {
+		h, err := parseWire(ref)
 		if err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		if ok, err := s.cas.Has(h); err != nil || !ok {
-			return status.Errorf(codes.FailedPrecondition, "output %s is not in the CAS", f.Path)
+		if ok, err := s.blobs.Has(h); err != nil || !ok {
+			return status.Errorf(codes.FailedPrecondition, "output %s is not in the CAS", paths[i])
 		}
 	}
 	p, err := s.acPath(d)
@@ -364,7 +374,7 @@ func (s *Server) storeResult(d *repb.Digest, res *repb.ActionResult) error {
 	if err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
-	if err := writeAtomic(p, data, 0o644); err != nil {
+	if err := blobstore.WriteAtomic(p, data, 0o644); err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
 	return nil
@@ -409,9 +419,9 @@ func (s *Server) WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execu
 	return stream.Send(op)
 }
 
-// tree reads the files of an input root.
-func (s *Server) tree(d *repb.Digest, prefix string, files map[string][]byte, exec map[string]bool) error {
-	data, err := s.blob(d)
+// tree reads an input root into cmd: its files and symlinks by path.
+func (s *Server) tree(d *repb.Digest, prefix string, cmd *command) error {
+	data, err := s.inputBlob(d)
 	if err != nil {
 		return err
 	}
@@ -419,29 +429,53 @@ func (s *Server) tree(d *repb.Digest, prefix string, files map[string][]byte, ex
 	if err := proto.Unmarshal(data, &dir); err != nil {
 		return status.Errorf(codes.InvalidArgument, "directory %s: %v", d.Hash, err)
 	}
-	if len(dir.Symlinks) > 0 {
-		return status.Error(codes.InvalidArgument, "input symlinks are not supported")
+	name := func(n string) (string, error) {
+		if !filepath.IsLocal(n) || strings.Contains(n, "/") {
+			return "", status.Errorf(codes.InvalidArgument, "name %q in directory %s", n, d.Hash)
+		}
+		return path.Join(prefix, n), nil
 	}
 	for _, f := range dir.Files {
-		if !filepath.IsLocal(f.Name) || strings.Contains(f.Name, "/") {
-			return status.Errorf(codes.InvalidArgument, "file name %q", f.Name)
-		}
-		content, err := s.blob(f.Digest)
+		p, err := name(f.Name)
 		if err != nil {
 			return err
 		}
-		p := path.Join(prefix, f.Name)
-		files[p], exec[p] = content, f.IsExecutable
+		content, err := s.inputBlob(f.Digest)
+		if err != nil {
+			return err
+		}
+		cmd.Inputs[p], cmd.Executable[p] = content, f.IsExecutable
+	}
+	for _, l := range dir.Symlinks {
+		p, err := name(l.Name)
+		if err != nil {
+			return err
+		}
+		if err := checkSymlink(p, l.Target); err != nil {
+			return status.Errorf(codes.InvalidArgument, "input symlink %s: %v", p, err)
+		}
+		cmd.Symlinks[p] = l.Target
 	}
 	for _, c := range dir.Directories {
-		if !filepath.IsLocal(c.Name) || strings.Contains(c.Name, "/") {
-			return status.Errorf(codes.InvalidArgument, "directory name %q", c.Name)
+		p, err := name(c.Name)
+		if err != nil {
+			return err
 		}
-		if err := s.tree(c.Digest, path.Join(prefix, c.Name), files, exec); err != nil {
+		if err := s.tree(c.Digest, p, cmd); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// inputBlob reads a blob an action references: a missing one fails the
+// precondition that the client uploaded its inputs (REAPI Execute).
+func (s *Server) inputBlob(d *repb.Digest) ([]byte, error) {
+	data, err := s.blob(d)
+	if status.Code(err) == codes.NotFound {
+		return nil, status.Errorf(codes.FailedPrecondition, "missing blob %s/%d", d.GetHash(), d.GetSizeBytes())
+	}
+	return data, err
 }
 
 func (s *Server) execute(ctx context.Context, req *repb.ExecuteRequest) (*repb.ExecuteResponse, error) {
@@ -454,26 +488,25 @@ func (s *Server) execute(ctx context.Context, req *repb.ExecuteRequest) (*repb.E
 	}
 	var action repb.Action
 	var command repb.Command
-	data, err := s.blob(req.ActionDigest)
+	data, err := s.inputBlob(req.ActionDigest)
 	if err != nil {
 		return nil, err
 	}
 	if err := proto.Unmarshal(data, &action); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "action: %v", err)
 	}
-	data, err = s.blob(action.CommandDigest)
+	data, err = s.inputBlob(action.CommandDigest)
 	if err != nil {
 		return nil, err
 	}
 	if err := proto.Unmarshal(data, &command); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "command: %v", err)
 	}
-	if command.WorkingDirectory != "" || len(command.OutputDirectories) > 0 {
-		return nil, status.Error(codes.InvalidArgument, "working directories and output directories are not supported")
+	cmd, outs, err := actionCommand(&command)
+	if err != nil {
+		return nil, err
 	}
-	cmd := actionCommand(&command)
-	cmd.Inputs, cmd.Executable = map[string][]byte{}, map[string]bool{}
-	if err := s.tree(action.InputRootDigest, "", cmd.Inputs, cmd.Executable); err != nil {
+	if err := s.tree(action.InputRootDigest, "", &cmd); err != nil {
 		return nil, err
 	}
 	for _, p := range platformProperties(&action, &command) {
@@ -507,46 +540,202 @@ func (s *Server) execute(ctx context.Context, req *repb.ExecuteRequest) (*repb.E
 		ExitCode:          int32(run.ExitCode),
 		ExecutionMetadata: &repb.ExecutedActionMetadata{Worker: s.name, AuxiliaryMetadata: []*anypb.Any{auxAny}},
 	}
-	for _, out := range []struct {
-		data []byte
-		d    **repb.Digest
-	}{{run.Stdout, &res.StdoutDigest}, {run.Stderr, &res.StderrDigest}} {
-		h, err := s.cas.Put(out.data)
-		if err != nil {
+	blobs := wireBlobs{}
+	res.StdoutDigest, res.StderrDigest = blobs.add(run.Stdout), blobs.add(run.Stderr)
+	if run.ExitCode == 0 {
+		if err := outputResult(outs, run.Outputs, res, blobs); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-		*out.d = digestOf(h, len(out.data))
 	}
-	if run.ExitCode == 0 {
-		for _, p := range cmd.Outputs {
-			data := run.Outputs[p]
-			h, err := s.cas.Put(data)
-			if err != nil {
-				return nil, status.Error(codes.Internal, err.Error())
-			}
-			res.OutputFiles = append(res.OutputFiles, &repb.OutputFile{Path: p, Digest: digestOf(h, len(data))})
+	for _, b := range blobs {
+		if _, err := s.blobs.Put(b); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
 		}
-		if !action.DoNotCache {
-			if err := s.storeResult(req.ActionDigest, res); err != nil {
-				return nil, err
-			}
+	}
+	if run.ExitCode == 0 && !action.DoNotCache {
+		if err := s.storeResult(req.ActionDigest, res); err != nil {
+			return nil, err
 		}
 	}
 	return &repb.ExecuteResponse{Result: res}, nil
 }
 
-// actionCommand is the command a Command message describes, without
-// its inputs.
-func actionCommand(c *repb.Command) command {
-	cmd := command{Argv: c.Arguments, Env: map[string]string{}, Tools: map[string]hash.Hash{}}
+// outputKind is how a Command declares an output path: in output_paths
+// (REAPI v2.1, any kind of node), output_files or output_directories.
+type outputKind uint8
+
+const (
+	declaredPath outputKind = iota
+	declaredFile
+	declaredDir
+)
+
+// declaredOutput is one declared output path, relative to the working
+// directory.
+type declaredOutput struct {
+	path string
+	kind outputKind
+}
+
+// actionCommand is the command a Command message describes, without its
+// inputs, and its declared outputs.
+func actionCommand(c *repb.Command) (command, []declaredOutput, error) {
+	cmd := command{
+		Argv: c.Arguments, Env: map[string]string{}, Tools: map[string]hash.Hash{}, Dir: c.WorkingDirectory,
+		Inputs: map[string][]byte{}, Executable: map[string]bool{}, Symlinks: map[string]string{},
+	}
+	if len(cmd.Argv) == 0 {
+		return cmd, nil, status.Error(codes.InvalidArgument, "command has no arguments")
+	}
+	if cmd.Dir != "" && !filepath.IsLocal(cmd.Dir) {
+		return cmd, nil, status.Errorf(codes.InvalidArgument, "working directory %q is not inside the input root", cmd.Dir)
+	}
 	for _, e := range c.EnvironmentVariables {
 		cmd.Env[e.Name] = e.Value
 	}
-	cmd.Outputs = append(cmd.Outputs, c.OutputPaths...)
-	if len(cmd.Outputs) == 0 {
-		cmd.Outputs = append(cmd.Outputs, c.OutputFiles...)
+	var outs []declaredOutput
+	if len(c.OutputPaths) > 0 {
+		for _, p := range c.OutputPaths {
+			outs = append(outs, declaredOutput{p, declaredPath})
+		}
+	} else {
+		for _, p := range c.OutputFiles {
+			outs = append(outs, declaredOutput{p, declaredFile})
+		}
+		for _, p := range c.OutputDirectories {
+			outs = append(outs, declaredOutput{p, declaredDir})
+		}
 	}
-	return cmd
+	for _, o := range outs {
+		if !filepath.IsLocal(o.path) {
+			return cmd, nil, status.Errorf(codes.InvalidArgument, "output path %q is not inside the working directory", o.path)
+		}
+		cmd.Outputs = append(cmd.Outputs, o.path)
+	}
+	return cmd, outs, nil
+}
+
+// outputResult fills res with the declared outputs among nodes — files,
+// directories (as Tree messages, every Directory stored too) and symlinks
+// — adding the blobs they reference to blobs.
+func outputResult(outs []declaredOutput, nodes map[string]outputNode, res *repb.ActionResult, blobs wireBlobs) error {
+	for _, o := range outs {
+		p := path.Clean(filepath.ToSlash(o.path))
+		n, ok := nodes[p]
+		if !ok {
+			continue
+		}
+		switch n.Kind {
+		case nodeFile:
+			if o.kind == declaredDir {
+				return fmt.Errorf("output directory %s is a file", p)
+			}
+			res.OutputFiles = append(res.OutputFiles, &repb.OutputFile{Path: o.path, Digest: blobs.add(n.Data), IsExecutable: n.Executable})
+		case nodeDir:
+			if o.kind == declaredFile {
+				return fmt.Errorf("output file %s is a directory", p)
+			}
+			tree, root, err := outputTree(p, nodes, blobs)
+			if err != nil {
+				return err
+			}
+			res.OutputDirectories = append(res.OutputDirectories, &repb.OutputDirectory{
+				Path: o.path, TreeDigest: tree, IsTopologicallySorted: true, RootDirectoryDigest: root,
+			})
+		case nodeSymlink:
+			l := &repb.OutputSymlink{Path: o.path, Target: n.Target}
+			switch o.kind {
+			case declaredPath:
+				res.OutputSymlinks = append(res.OutputSymlinks, l)
+			case declaredFile:
+				res.OutputFileSymlinks = append(res.OutputFileSymlinks, l)
+			case declaredDir:
+				res.OutputDirectorySymlinks = append(res.OutputDirectorySymlinks, l)
+			}
+		}
+	}
+	return nil
+}
+
+// outputTree encodes the output directory at prefix among nodes as a
+// REAPI Tree, its children in topological order without duplicates. It
+// adds the tree, every Directory and every file to blobs and returns the
+// digests of the tree and of its root Directory.
+func outputTree(prefix string, nodes map[string]outputNode, blobs wireBlobs) (*repb.Digest, *repb.Digest, error) {
+	type dir struct {
+		files    map[string]*repb.FileNode
+		symlinks map[string]*repb.SymlinkNode
+		dirs     map[string]*dir
+	}
+	newDir := func() *dir {
+		return &dir{files: map[string]*repb.FileNode{}, symlinks: map[string]*repb.SymlinkNode{}, dirs: map[string]*dir{}}
+	}
+	root := newDir()
+	for p, n := range nodes {
+		rel, ok := strings.CutPrefix(p, prefix+"/")
+		if !ok {
+			continue
+		}
+		parts := strings.Split(rel, "/")
+		d := root
+		for _, part := range parts[:len(parts)-1] {
+			if d.dirs[part] == nil {
+				d.dirs[part] = newDir()
+			}
+			d = d.dirs[part]
+		}
+		base := parts[len(parts)-1]
+		switch n.Kind {
+		case nodeFile:
+			d.files[base] = &repb.FileNode{Name: base, Digest: blobs.add(n.Data), IsExecutable: n.Executable}
+		case nodeSymlink:
+			d.symlinks[base] = &repb.SymlinkNode{Name: base, Target: n.Target}
+		case nodeDir:
+			if d.dirs[base] == nil {
+				d.dirs[base] = newDir()
+			}
+		}
+	}
+	// Post-order: each directory after its descendants.
+	var post []*repb.Directory
+	var encode func(*dir) (*repb.Directory, *repb.Digest, error)
+	encode = func(d *dir) (*repb.Directory, *repb.Digest, error) {
+		msg := &repb.Directory{}
+		for _, n := range sortedNames(d.files) {
+			msg.Files = append(msg.Files, d.files[n])
+		}
+		for _, n := range sortedNames(d.dirs) {
+			_, child, err := encode(d.dirs[n])
+			if err != nil {
+				return nil, nil, err
+			}
+			msg.Directories = append(msg.Directories, &repb.DirectoryNode{Name: n, Digest: child})
+		}
+		for _, n := range sortedNames(d.symlinks) {
+			msg.Symlinks = append(msg.Symlinks, d.symlinks[n])
+		}
+		digest, err := blobs.addProto(msg)
+		post = append(post, msg)
+		return msg, digest, err
+	}
+	rootMsg, rootDigest, err := encode(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	tree := &repb.Tree{Root: rootMsg}
+	seen := map[string]bool{rootDigest.Hash: true}
+	for i := len(post) - 2; i >= 0; i-- {
+		data, err := proto.MarshalOptions{Deterministic: true}.Marshal(post[i])
+		if err != nil {
+			return nil, nil, err
+		}
+		if h := wireSum(data).String(); !seen[h] {
+			seen[h] = true
+			tree.Children = append(tree.Children, post[i])
+		}
+	}
+	treeDigest, err := blobs.addProto(tree)
+	return treeDigest, rootDigest, err
 }
 
 func platformProperties(a *repb.Action, c *repb.Command) []*repb.Platform_Property {

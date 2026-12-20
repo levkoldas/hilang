@@ -2,7 +2,7 @@ package backend
 
 import "math/bits"
 
-// Instruction scheduling (IMPLEMENTATION.md §23.1): a list scheduler over
+// Instruction scheduling (implementation.md §23.1): a list scheduler over
 // each basic block of the out-of-SSA program, before register allocation.
 // It orders the instructions by their critical path under the target's
 // latency model, so a long-latency result (a multiply, a load, a divide,
@@ -71,7 +71,8 @@ func latency(op Opcode, target Target) int {
 // scheduleBarrier reports whether no instruction may move across inst.
 func scheduleBarrier(inst *Inst) bool {
 	switch inst.Op {
-	case OpCall, OpSys, OpSpawn, OpJoin, OpArgv, OpVector, OpFence, OpLoadParam, OpPhi:
+	case OpCall, OpCallIndirect, OpSys, OpSpawn, OpJoin, OpArgv, OpVector, OpFence, OpLoadParam, OpPhi,
+		OpMMIORead, OpMMIOWrite: // device accesses keep their program order
 		return true
 	}
 	return false

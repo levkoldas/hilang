@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-format line=7 message="broken: body takes the rest of the input but 1 fields follow it"
 /// The rest of the input is not the last field: format checks reject the
 /// layout.
 module example::format_rest where

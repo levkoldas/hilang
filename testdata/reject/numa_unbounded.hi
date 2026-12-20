@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-layout line=7 message="scratch: the region placed on node 1 has no static footprint (array length n is not a"
 module reject::numa_unbounded where
   /// The region's array has a length known only at run time: numa-place
   /// cannot know the bytes it would place.

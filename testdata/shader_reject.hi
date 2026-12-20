@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-shader line=29 message="a barrier under control flow that diverges across invocations"
 module example::shader_reject where
   @[open] import std::shader
 

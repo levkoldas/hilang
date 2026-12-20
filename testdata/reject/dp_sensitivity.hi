@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-attest line=13 message="survey: release sum declares sensitivity 10, but removing record 1 (40) changes it by 40"
 /// Rejected by dp-sensitivity-check: an unclamped sum changes by more than
 /// its declared sensitivity when the record 40 is removed.
 module example::dp_sensitivity where

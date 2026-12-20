@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-shape line=7 message="grid: partition cells is not a disjoint tiling at 30"
 module example::region_overlap where
   @[open] import std::shape
 

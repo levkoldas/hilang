@@ -27,7 +27,6 @@ type hiModule struct {
 	src     []byte // nil when no file on disk matches source
 	srcPath string
 	decls   map[string]*core.Decl
-	regions []string // module-level region declarations
 	obls    []core.Obligation
 	grades  map[string]any
 }
@@ -58,14 +57,8 @@ func loadHI(artifact []byte, candidates []string) (*hiModule, error) {
 	h := &hiModule{target: m.Target, source: md.Source, decls: map[string]*core.Decl{}, obls: md.Obligations}
 	h.grades, _ = m.Fields["grades"].(map[string]any)
 	for i := range md.Decls {
-		d := &md.Decls[i]
-		switch d.Kind {
-		case "region":
-			h.regions = append(h.regions, d.Name)
-		default:
-			if d.Name != "" {
-				h.decls[d.Name] = d
-			}
+		if d := &md.Decls[i]; d.Name != "" {
+			h.decls[d.Name] = d
 		}
 	}
 	for _, path := range candidates {
@@ -205,17 +198,14 @@ func (h *hiModule) grade(d *core.Decl) []variable {
 	return out
 }
 
-// regions are the module's region declarations and the lexical regions
-// of d whose scope contains the stop position.
+// activeRegions are the lexical regions of d whose scope contains the stop
+// position.
 func (h *hiModule) activeRegions(d *core.Decl, line, col int) []variable {
-	out := make([]variable, 0, len(h.regions))
-	for _, name := range h.regions {
-		out = append(out, variable{Name: name, Value: "declared", Type: "Region"})
-	}
 	off, ok := h.offset(line, col)
 	if !ok || d == nil || d.Span.File != h.source {
-		return out
+		return nil
 	}
+	var out []variable
 	var walk func(t *core.Term)
 	walk = func(t *core.Term) {
 		if t == nil {

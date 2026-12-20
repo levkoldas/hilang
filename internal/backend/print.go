@@ -23,6 +23,9 @@ var opNames = [...]string{
 	OpRegionEnter: "region.enter", OpRegionExit: "region.exit", OpFreeTop: "freetop",
 	OpAddChecked: "addck", OpSubChecked: "subck", OpMulChecked: "mulck",
 	OpDataAddr: "dataaddr", OpPrefetch: "prefetch",
+	OpMMIORead: "mmio.read", OpMMIOWrite: "mmio.write", OpFuncAddr: "funcaddr", OpCallIndirect: "calli",
+	OpFrameLoad: "frameload", OpFrameStore: "framestore", OpFrameAddr: "frameaddr",
+	OpBlockLoad: "blockload", OpBlockStore: "blockstore",
 }
 
 func (op Opcode) String() string {
@@ -32,7 +35,7 @@ func (op Opcode) String() string {
 	return fmt.Sprintf("op%d", uint8(op))
 }
 
-var condNames = [...]string{CondNZ: "nz", CondEq: "eq", CondNe: "ne", CondLt: "lt", CondLe: "le", CondGt: "gt", CondGe: "ge"}
+var condNames = [...]string{CondNZ: "nz", CondEq: "eq", CondNe: "ne", CondLt: "lt", CondLe: "le", CondGt: "gt", CondGe: "ge", CondTestZ: "tz", CondTestNZ: "tnz"}
 
 func (c Cond) String() string {
 	if int(c) < len(condNames) {
@@ -62,7 +65,7 @@ func (v Value) appendText(dst []byte) []byte {
 // inverts it exactly. The unexported lowering statistics are not part of
 // the text. Grammar, one item per line:
 //
-//	func "<name>" (<class>, ..) -> <class>      (class: int | float)
+//	func "<name>" (<class>, ..) -> <class>[ cabi locs=[..] stack=<n> results=[..] retbuf=<n> vec=<n>]   (class: int | float)
 //	facts pure=<b> open=<b> effects=[..] slots={..} const=<n|_> cold=[..] secret=[..] flowsecret=[..] noalloc=<b> size=<n>
 //	block "<label>"[ cold][ hot]:
 //	  <op>[.<cond>] <dst> <a> <b> <c> <d>[ @"<target>"][ (<v> ..)][ ["<pred>": <v>, ..]]
@@ -88,6 +91,13 @@ func (fn *Function) appendHeader(dst []byte) []byte {
 		dst = append(dst, classNames[c]...)
 	}
 	dst = append(append(dst, ") -> "...), classNames[fn.Result]...)
+	if c := fn.C; c != nil {
+		dst = appendIntList(append(dst, " cabi locs=["...), c.Locs)
+		dst = strconv.AppendInt(append(dst, " stack="...), int64(c.Stack), 10)
+		dst = appendIntList(append(dst, " results=["...), c.Results)
+		dst = strconv.AppendInt(append(dst, " retbuf="...), int64(c.RetBuf), 10)
+		dst = strconv.AppendInt(append(dst, " vec="...), int64(c.VectorArgs), 10)
+	}
 	f := &fn.Facts
 	dst = strconv.AppendBool(append(dst, "\nfacts pure="...), f.Pure)
 	dst = strconv.AppendBool(append(dst, " open="...), f.OpenRow)

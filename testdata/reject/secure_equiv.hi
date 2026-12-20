@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-secure line=7 message="summed is not contextually equivalent to doubled: the context answering [0 0] sees"
 /// Rejected by contextual-eq-check: `doubled` asks once and `summed` asks
 /// twice, so a context sees a different interaction.
 module example::secure_equiv where

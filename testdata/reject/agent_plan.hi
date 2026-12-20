@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agentloop line=29 message="sumPlan: the invariant is not inductive: it holds at n = 1, state [0 0], but not after"
 module example::agent_plan where
   @[open] import std::list
   @[open] import std::synth

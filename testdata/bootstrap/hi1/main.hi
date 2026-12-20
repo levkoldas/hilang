@@ -1,0 +1,56 @@
+/// hi1, the self-hosted front end of HILANG: `hi1 file.hi` normalizes,
+/// lexes and parses the file as internal/syntax.Parse does and writes
+/// internal/syntax.Encode of its concrete syntax tree to stdout (exit 0),
+/// or, when the file has lexical or syntax errors, encoding/json of the
+/// errors internal/syntax reports (exit 1). It cannot read the file:
+/// exit 2.
+module bootstrap::hi1::main where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::result
+  @[open] import std::os
+  import std::string as S
+  import bootstrap::hi1::blake2b as B
+  import bootstrap::hi1::unicode as U
+  import bootstrap::hi1::lexer as L
+  import bootstrap::hi1::parser as P
+  import bootstrap::hi1::encode as E
+
+  /// The output for the source bytes raw and its exit status.
+  fn front (u : U::Uni) (raw : String) : Int ! {Io, alloc}
+    = let h = B::digestHex raw in
+      match U::normalize u raw with
+      | U::NormBad off =>
+        (match U::lineColumn raw off with
+         | U::LC line col =>
+           let v = print (S::build (E::encodeErrors h S::builder (Cons (L::spanError "invalid UTF-8 sequence" line col off (off + 1) Nil) Nil))) in
+           1)
+      | U::NormOk src =>
+        match L::lex u src with
+        | L::MkLexed ts lexErrs =>
+          match P::parse (P::context u src ts) lexErrs with
+          | P::MkParsed name modSpan decls attrs errs =>
+            match errs with
+            | Nil =>
+              let v = print (S::build (E::encodeFile h S::builder name modSpan decls ts attrs src)) in
+              0
+            | Cons e rest =>
+              let v = print (S::build (E::encodeErrors h S::builder (L::sortErrs (reverse errs)))) in
+              1
+
+  fn main (args : List String) : Int
+    = match args with
+      | Nil =>
+        let v = eprintln "usage: hi1 <file.hi>" in
+        2
+      | Cons path rest =>
+        match rest with
+        | Cons extra more =>
+          let v = eprintln "usage: hi1 <file.hi>" in
+          2
+        | Nil =>
+          match readFile path with
+          | Err e =>
+            let v = eprintln (S::concat "hi1: cannot read " path) in
+            2
+          | Ok raw => front U::load raw

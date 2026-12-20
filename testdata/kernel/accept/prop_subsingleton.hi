@@ -1,0 +1,8 @@
+module kernel::prop_subsingleton where
+  // A Prop family with one constructor and no data fields is a
+  // subsingleton: matching on its proof may produce a value of a Type.
+  data Hold : Prop where
+    HoldI : Hold
+
+  total fn three (p : Hold) : Int = match p with
+    | HoldI => 3

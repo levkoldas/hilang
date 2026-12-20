@@ -1,0 +1,31 @@
+// expect-error: E.PASS kernel-code=domain-dist line=31 message="register: replicas 0 and 1 decide 1 and 2"
+module example::consensus_unsafe where
+  @[open] import std::consensus
+
+  // Three replicas vote for 1 or 2 and decide; the decision rule is wrong:
+  // a replica decides its own vote without waiting for a quorum.
+  data Votes where
+    V : Int -> Int -> Int -> Int -> Int -> Int -> Votes
+
+  total fn vote (s : Votes) (r : Nat) (x : Int) : Votes
+    = match s with
+      | V a b c d e f => if r = 0 then (if a = 0 then V x b c d e f else s) else if r = 1 then (if b = 0 then V a x c d e f else s) else (if c = 0 then V a b x d e f else s)
+
+  total fn decide (s : Votes) (r : Nat) : Votes
+    = match s with
+      | V a b c d e f => if r = 0 then V a b c a e f else if r = 1 then V a b c d b f else V a b c d e c
+
+  total fn step (s : Votes) (a : Nat) : Votes
+    = if a = 0 then vote s 0 1 else if a = 1 then vote s 0 2 else if a = 2 then vote s 1 1 else if a = 3 then vote s 1 2 else if a = 4 then vote s 2 1 else if a = 5 then vote s 2 2 else if a = 6 then decide s 0 else if a = 7 then decide s 1 else decide s 2
+
+  total fn actor (a : Nat) : Nat = if a < 2 then 0 else if a < 4 then 1 else if a < 6 then 2 else if a = 6 then 0 else if a = 7 then 1 else 2
+
+  total fn decision (s : Votes) (r : Nat) : Int
+    = match s with
+      | V a b c d e f => if r = 0 then d else if r = 1 then e else f
+
+  effect Distributed { cluster : Consensus Crash Agreement -> Int; machine : Votes -> (Votes -> Nat -> Votes) -> Nat -> (Nat -> Nat) -> (Votes -> Nat -> Int) -> Int }
+
+  total fn three : Consensus Crash Agreement = Cluster 3 1
+
+  total fn register : Int = let a = perform cluster(three) in perform machine(V 0 0 0 0 0 0, step, 9, actor, decision)

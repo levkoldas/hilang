@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-dist line=8 message="replicated: crash faults f=1 need n ≥ 2f+1 replicas and a majority quorum, the cluster"
 module example::consensus_small where
   @[open] import std::consensus
 

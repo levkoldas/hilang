@@ -184,16 +184,7 @@ func Separation(v *domains.View) (map[string]any, error) {
 		return nil, err
 	}
 	for _, i := range insts {
-		var claims [][]string
-		for _, a := range i.Model.Decl.Attributes {
-			if domains.AttributeName(a) == "independent" {
-				args := domains.AttributeArgs(a)
-				if len(args) != 2 {
-					return nil, domains.Diagnostic(DiagCode, i.Model.Span(), "@[independent] names two draws of %s", i.Model.Name())
-				}
-				claims = append(claims, args)
-			}
-		}
+		claims := i.Model.Decl.AttrEach("independent")
 		if len(claims) == 0 {
 			continue
 		}
@@ -290,16 +281,12 @@ func Refinement(v *domains.View) (map[string]any, error) {
 		for x, p := range post {
 			record[x] = p.RatString()
 		}
-		for _, a := range i.Model.Decl.Attributes {
-			if domains.AttributeName(a) != "posterior" {
-				continue
-			}
-			args := domains.AttributeArgs(a)
+		for _, args := range i.Model.Decl.AttrEach("posterior") {
 			nums := make([]int64, len(args))
 			for j, s := range args {
 				n, err := strconv.ParseInt(s, 10, 64)
-				if err != nil || len(args) != 3 {
-					return nil, domains.Diagnostic(DiagCode, i.Model.Span(), "@[posterior(v, lo, hi)] takes a result value and bounds in thousandths, found %q", a)
+				if err != nil {
+					return nil, domains.Diagnostic(DiagCode, i.Model.Span(), "@[posterior(v, lo, hi)]: %v", err)
 				}
 				nums[j] = n
 			}

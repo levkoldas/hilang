@@ -1,12 +1,15 @@
 module example::files where
+  @[open] import std::os
 
   // Reads input.txt from the working directory (the first preopened
   // directory under WASI) and echoes it; exits with its length, or 100 when
-  // it cannot be opened.
-  total fn main : Int
-    = let fd = file_open "input.txt" in
-      if fd < 0 then 100 else
-      let text = file_read fd 4096 in
-      let closed = file_close fd in
-      let echoed = print_string text in
-      string_len text + closed + (if file_open "missing.txt" < 0 then 0 else 50)
+  // it cannot be read. A missing file fails with NotFound.
+  fn missing : Int
+    = match readFile "missing.txt" with
+      | Err e => if errorCode e = 2 then 0 else 60
+      | Ok t => 50
+
+  fn main : Int
+    = match readFile "input.txt" with
+      | Err e => 100
+      | Ok text => let echoed = print text in string_len text + missing

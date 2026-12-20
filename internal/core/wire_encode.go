@@ -1,18 +1,12 @@
 package core
 
 import (
-	"bytes"
 	"slices"
 	"sync"
 
 	"hilang/internal/cbor"
 	"hilang/internal/ir"
 )
-
-// Encode returns the canonical CBOR payload used as ir.Module.Data.
-func Encode(md ModuleData) []byte {
-	return encodeScratch(&md).ownedBytes()
-}
 
 // Fixed record keys below are written in encoded key order (shorter text
 // keys first, then bytewise order). Only affine coefficients have dynamic keys.
@@ -22,12 +16,6 @@ var wireScratch = sync.Pool{New: func() any { return new(wireEncoder) }}
 
 const maxWireScratch = 1 << 20
 
-func encodeScratch(md *ModuleData) *wireEncoder {
-	e := wireScratch.Get().(*wireEncoder)
-	e.module(md)
-	return e
-}
-
 func (e *wireEncoder) release() {
 	if cap(e.Encoder) <= maxWireScratch {
 		e.Encoder = e.Encoder[:0]
@@ -35,89 +23,11 @@ func (e *wireEncoder) release() {
 	}
 }
 
-func (e *wireEncoder) ownedBytes() []byte {
-	if cap(e.Encoder) > maxWireScratch {
-		return e.Encoder // too large to put back in the pool; transfer ownership
-	}
-	out := bytes.Clone(e.Encoder)
-	e.release()
-	return out
-}
-
-// EncodeChanged returns data unchanged if it is already the canonical
-// encoding of md. Otherwise it returns a newly owned canonical payload.
-func EncodeChanged(md ModuleData, data []byte) ([]byte, bool) {
-	e := encodeScratch(&md)
-	if !bytes.Equal(e.Encoder, data) {
-		return e.ownedBytes(), true
-	}
-	e.release()
-	return data, false
-}
-
-// MatchesEncoding reports whether data is exactly the canonical encoding of md.
-func MatchesEncoding(md ModuleData, data []byte) bool {
-	e := encodeScratch(&md)
-	match := bytes.Equal(e.Encoder, data)
-	e.release()
-	return match
-}
-
-// normalizeModule applies the wire decoder's defaults and conversions for
-// synthetic CORE checks. The decoded tree owns its strings and byte strings.
-func normalizeModule(md *ModuleData) (ModuleData, error) {
-	e := encodeScratch(md)
-	out, err := DecodeData(e.Encoder)
-	e.release()
-	return out, err
-}
-
-func (e *wireEncoder) module(md *ModuleData) {
-	e.Map(9)
-	e.Text("decls")
-	e.Array(len(md.Decls))
-	for i := range md.Decls {
-		e.decl(&md.Decls[i])
-	}
-	e.Text("spans")
-	e.Array(len(md.Spans))
-	for i := range md.Spans {
-		e.span(&md.Spans[i])
-	}
-	e.Text("erased")
-	e.Uint(md.ProofsErased)
-	e.Text("module")
-	e.Text(md.Module)
-	e.Text("source")
-	e.ByteString(md.Source[:])
-	e.Text("version")
-	e.Uint(md.Version)
-	e.Text("diagnostics")
-	e.Array(len(md.Diagnostics))
-	for i := range md.Diagnostics {
-		d := &md.Diagnostics[i]
-		e.Map(3)
-		e.Text("code")
-		e.Text(d.Code)
-		e.Text("span")
-		e.span(&d.Span)
-		e.Text("message")
-		e.Text(d.Message)
-	}
-	e.Text("obligations")
-	e.Array(len(md.Obligations))
-	for i := range md.Obligations {
-		e.obligation(&md.Obligations[i])
-	}
-	e.Text("certificates")
-	e.Array(len(md.Certificates))
-	for i := range md.Certificates {
-		e.certificate(&md.Certificates[i])
-	}
-}
-
 func (e *wireEncoder) decl(d *Decl) {
-	if d.LawLHS != nil {
+	// A law has both sides; one side alone is encoded so that decoding
+	// rejects it rather than silently dropping it.
+	law := d.LawLHS != nil || d.LawRHS != nil
+	if law {
 		e.Map(22)
 	} else {
 		e.Map(20)
@@ -172,7 +82,7 @@ func (e *wireEncoder) decl(d *Decl) {
 		e.Text("patterns")
 		e.patterns(c.Patterns)
 	}
-	if d.LawLHS != nil {
+	if law {
 		e.Text("law_lhs")
 		e.term(d.LawLHS)
 		e.Text("law_rhs")
@@ -310,7 +220,7 @@ func (e *wireEncoder) bindings(bindings []*Binding) {
 	e.Array(len(bindings))
 	for _, b := range bindings {
 		if b == nil {
-			e.Map(0)
+			e.Null()
 			continue
 		}
 		e.Map(6)
@@ -409,7 +319,9 @@ func (e *wireEncoder) formula(f *Formula) {
 		e.Null()
 		return
 	}
-	e.Map(7)
+	e.Map(8)
+	e.Text("var")
+	e.Text(f.Var)
 	e.Text("args")
 	e.Array(len(f.Args))
 	for _, a := range f.Args {

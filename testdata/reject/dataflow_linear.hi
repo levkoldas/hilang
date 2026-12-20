@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-dataflow line=7 message="execute: edges/a@0 consumed without a pending update"
 module reject::dataflow_linear where
   @[open] import std::dataflow
 

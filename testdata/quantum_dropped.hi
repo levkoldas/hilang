@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quantum line=6 message="qubit wire 1 is dropped"
 module example::quantum_dropped where
   @[open] import std::quantum
 

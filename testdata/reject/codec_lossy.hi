@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-codec line=15 message="instance clampedCodec of Codec has no proved round-trip law: a theorem"
 /// A lossy codec: values above 100 are clamped, so decoding does not give
 /// back what was encoded. roundtrip-verify finds a column it changes.
 module example::codec_lossy where

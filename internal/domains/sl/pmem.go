@@ -42,14 +42,8 @@ func ExtractPmem(v *domains.View) ([]Persistent, error) {
 	r := typed.Reader{V: v, Code: DiagCode}
 	var out []Persistent
 	for _, d := range v.Attributed("pmem") {
-		var name string
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) == "pmem" {
-				if args := domains.AttributeArgs(a); len(args) == 1 {
-					name = args[0]
-				}
-			}
-		}
+		args, _ := d.Attr("pmem")
+		name := args[0]
 		rd := v.Decl(name)
 		if rd == nil {
 			return nil, domains.Diagnostic(DiagCode, d.Span, "@[pmem(%s)]: no recovery constant %s", name, name)

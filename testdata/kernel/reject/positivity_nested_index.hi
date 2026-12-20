@@ -1,0 +1,9 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=9 message="constructor B: Bad occurs in the index t of Tag in Tag<Bad>: a nested occurrence must be at a parameter"
+module kernel::positivity_nested_index where
+  // Tag's argument is an index (T fixes it to Int): a family nested at
+  // an index has no translation to mutual inductive types.
+  data Tag (t : Type) where
+    T : Tag Int
+
+  data Bad where
+    B : Tag Bad -> Bad

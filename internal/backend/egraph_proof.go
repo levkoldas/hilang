@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -142,6 +143,28 @@ func (g *egraph) foldClaim(n int32) int32 {
 	c := int32(len(g.claims) - 1)
 	g.foldClaims[n] = c
 	return c
+}
+
+// proofClasses is the needed classes plus the conditions the code reads
+// only through a fused comparison (a branch on a comparison, a select whose
+// condition is one): the elaborated code compares the chosen comparison's
+// operands, so the original condition's explanation against that choice
+// must certify the extraction too.
+func (e *elaborator) proofClasses() map[int32]bool {
+	classes := maps.Clone(e.needed)
+	for b, c := range e.termClass {
+		if e.fused[b] {
+			classes[e.g.find(c)] = true
+		}
+	}
+	for c := range e.needed {
+		if nd := e.chosen(c); nd.kind == egOp && nd.op == OpSelect {
+			if _, ok := e.fusedSet(nd.kids[0]); ok {
+				classes[e.g.find(nd.kids[0])] = true
+			}
+		}
+	}
+	return classes
 }
 
 // extractionClaims returns the claims certifying the extraction e.best:

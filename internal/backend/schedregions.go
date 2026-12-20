@@ -33,14 +33,15 @@ type SchedRegion struct {
 }
 
 // SchedulingRegions compiles md through Emit's pipeline up to the list
-// scheduler and returns every region it would reorder, with its order.
-func SchedulingRegions(md core.ModuleData, o Options, engine *query.Engine) ([]SchedRegion, error) {
+// scheduler and returns every region it would reorder, with its order,
+// and the report of the compilation.
+func SchedulingRegions(md core.ModuleData, o Options, engine *query.Engine) ([]SchedRegion, Report, error) {
 	m, report, err := Lower(md, hash.Bytes(core.Encode(md)), o, engine)
 	if err != nil {
-		return nil, err
+		return nil, report, err
 	}
 	if err := lowerFromSSA(m, &report); err != nil {
-		return nil, err
+		return nil, report, err
 	}
 	limit := scheduleLimit(regFileOf(m))
 	var out []SchedRegion
@@ -75,5 +76,5 @@ func SchedulingRegions(md core.ModuleData, o Options, engine *query.Engine) ([]S
 			})
 		}
 	}
-	return out, nil
+	return out, report, nil
 }

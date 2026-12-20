@@ -63,6 +63,15 @@ func elfObject(t *target, u Unit) (*link.Object, error) {
 				Size: uint64(f.End - f.Start), Global: true, Type: link.STTFunc})
 		}
 	}
+	if t.freestanding && obj.Entry != "" {
+		// The runtime object sizes its arena by this absolute symbol of
+		// the program's object (runtime.go), however the objects link.
+		arena := u.Arena
+		if arena == 0 {
+			arena = DefaultArenaBytes
+		}
+		o.AddSymbol(link.Symbol{Name: arenaBytesSymbol, Section: link.Abs, Value: arena, Global: true})
+	}
 	dataSyms := map[string]int{}
 	if len(obj.Rodata) != 0 {
 		ro := o.AddSection(&link.Section{Name: ".rodata", Type: link.SHTProgBits, Flags: link.SHFAlloc,
@@ -211,16 +220,4 @@ func x86Property(cpu backend.Features) []byte {
 	desc = le.AppendUint32(desc, 1<<(level-1)) // BASELINE, V2, V3 or V4
 	desc = le.AppendUint32(desc, 0)
 	return note("GNU", 5, desc) // NT_GNU_PROPERTY_TYPE_0
-}
-
-// bpfObject is the ELF object the kernel's BPF loader takes: the program
-// in .text, its license and the manifest note.
-func bpfObject(u Unit) ([]byte, error) {
-	o := &link.Object{Name: "hilang.o", Machine: 247}
-	text := o.AddSection(&link.Section{Name: ".text", Type: link.SHTProgBits, Flags: link.SHFAlloc | link.SHFExec,
-		Data: append([]byte(nil), u.Object.Text...), Align: 8})
-	o.AddSection(&link.Section{Name: "license", Type: link.SHTProgBits, Flags: link.SHFAlloc, Data: []byte("MIT\x00"), Align: 1})
-	o.AddSection(&link.Section{Name: ".note.hilang.manifest", Type: link.SHTNote, Data: note("hilang", 1, u.Manifest), Align: 4})
-	o.AddSymbol(link.Symbol{Name: symbolName(u.Object.Entry, ""), Section: text, Size: uint64(len(u.Object.Text)), Global: true, Type: link.STTFunc})
-	return o.Write()
 }

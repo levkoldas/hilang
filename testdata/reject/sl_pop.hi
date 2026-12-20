@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-sl line=10 message="pop: the cell at x is not provably owned here (lseg(x,nil))"
 module example::sl_pop where
   @[open] import std::heap
 

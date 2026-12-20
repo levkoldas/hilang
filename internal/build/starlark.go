@@ -4,19 +4,26 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
+
+	"hilang/internal/pkgs"
 )
 
 //go:embed prelude/hi.bzl
 var preludeHi string
 
-// preludeModules are the embedded load() targets.
-var preludeModules = map[string]string{"@std//rules:hi.bzl": preludeHi}
+// stdRepo is the embedded repository of the rule prelude.
+const stdRepo = "std"
+
+// preludeModules are the files of the embedded @std repository.
+var preludeModules = map[string]string{"rules/hi.bzl": preludeHi}
 
 // Rule is one target declared in a BUILD file.
 type Rule struct {
@@ -32,6 +39,9 @@ type Rule struct {
 	CPU     string            `json:"cpu,omitempty"`
 	Opt     int               `json:"opt"`
 	Budgets map[string]string `json:"budgets,omitempty"`
+	// Link are the C objects and archives (.a) a binary links (hic
+	// --link): workspace paths, or outputs of the rule's deps.
+	Link []string `json:"link,omitempty"`
 }
 
 // Config is the evaluated BUILD file: its targets by name.
@@ -50,12 +60,15 @@ func (c *Config) Names() []string {
 	return names
 }
 
-// LoadConfig evaluates the BUILD file at path with Starlark. Its loads
-// resolve to the embedded prelude (@std//...) or to workspace files
-// ("//dir:file.bzl" from the workspace root, "file.bzl" beside the
-// loading file). Besides the rules, BUILD files may declare a generic
-// sandboxed command with action(name, srcs, outs, cmd, env).
-func LoadConfig(path string) (*Config, error) {
+// LoadConfig evaluates the BUILD file at path with Starlark. A load label
+// names a file of a repository: "@std//rules:hi.bzl" the embedded rule
+// prelude, "@name//dir:file.bzl" a file of package name, which the
+// loading repository's manifest must require (graph, nil without
+// packages); "//dir:file.bzl" a file from the root of the loading file's
+// own repository (the workspace for the BUILD file), and "file.bzl" one
+// beside the loading file. Besides the rules, BUILD files may declare a
+// generic sandboxed command with action(name, srcs, outs, cmd, env).
+func LoadConfig(path string, graph *pkgs.Graph) (*Config, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -101,56 +114,109 @@ func LoadConfig(path string) (*Config, error) {
 		globals starlark.StringDict
 		err     error
 	}
-	loaded := map[string]*entry{}
+	loaded := map[bzlFile]*entry{}
+	files := map[*starlark.Thread]bzlFile{}
 	opts := &syntax.FileOptions{}
-	var load func(thread *starlark.Thread, module string) (starlark.StringDict, error)
-	load = func(thread *starlark.Thread, module string) (starlark.StringDict, error) {
-		if e, ok := loaded[module]; ok {
+	var load func(thread *starlark.Thread, label string) (starlark.StringDict, error)
+	load = func(thread *starlark.Thread, label string) (starlark.StringDict, error) {
+		file, err := resolveLabel(files[thread], label, graph)
+		if err != nil {
+			return nil, err
+		}
+		if e, ok := loaded[file]; ok {
 			if e == nil {
-				return nil, fmt.Errorf("load cycle through %s", module)
+				return nil, fmt.Errorf("load cycle through %s", file)
 			}
 			return e.globals, e.err
 		}
-		loaded[module] = nil
+		loaded[file] = nil
 		var source string
 		predeclared := starlark.StringDict{}
-		if text, ok := preludeModules[module]; ok {
+		switch file.repo {
+		case stdRepo:
+			text, ok := preludeModules[file.rel]
+			if !ok {
+				return nil, fmt.Errorf("load %q: @std has no file %s", label, file.rel)
+			}
 			source = text
 			predeclared["_hi_rule"] = ruleBuiltin
-		} else {
-			file, err := modulePath(root, module)
+		case "":
+			full, err := workspacePath(root, filepath.FromSlash(file.rel))
 			if err != nil {
 				return nil, err
 			}
-			data, err := os.ReadFile(file)
+			data, err := os.ReadFile(full)
 			if err != nil {
 				return nil, err
 			}
 			source = string(data)
+		default:
+			data, ok := graph.Selected[file.repo].Files[file.rel]
+			if !ok {
+				return nil, fmt.Errorf("load %q: package %s has no file %s", label, file.repo, file.rel)
+			}
+			source = string(data)
 		}
-		child := &starlark.Thread{Name: module, Load: load}
-		globals, err := starlark.ExecFileOptions(opts, child, module, source, predeclared)
-		loaded[module] = &entry{globals, err}
+		child := &starlark.Thread{Name: file.String(), Load: load}
+		files[child] = file
+		globals, err := starlark.ExecFileOptions(opts, child, file.String(), source, predeclared)
+		loaded[file] = &entry{globals, err}
 		return globals, err
 	}
 	thread := &starlark.Thread{Name: path, Load: load}
+	files[thread] = bzlFile{rel: filepath.Base(path)}
 	if _, err := starlark.ExecFileOptions(opts, thread, path, src, starlark.StringDict{"action": actionBuiltin}); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
-// modulePath resolves a workspace load label.
-func modulePath(root, label string) (string, error) {
-	rel, ok := strings.CutPrefix(label, "//")
-	if !ok {
-		if strings.HasPrefix(label, "@") {
-			return "", fmt.Errorf("unknown repository in load %q", label)
+// bzlFile is a Starlark file: its repository ("" for the workspace, std
+// for the embedded prelude, else a package name) and its slash-separated
+// path from the repository root.
+type bzlFile struct {
+	repo, rel string
+}
+
+func (f bzlFile) String() string { return "@" + f.repo + "//" + f.rel }
+
+// resolveLabel is the file a load label in from names. Only the packages
+// from's repository requires are visible to it.
+func resolveLabel(from bzlFile, label string, graph *pkgs.Graph) (bzlFile, error) {
+	to := bzlFile{repo: from.repo}
+	var rel string
+	switch {
+	case strings.HasPrefix(label, "@"):
+		repo, rest, ok := strings.Cut(label[1:], "//")
+		if !ok {
+			return to, fmt.Errorf("load %q: want @repository//package:file", label)
 		}
-		rel = label
+		to.repo, rel = repo, rest
+	case strings.HasPrefix(label, "//"):
+		rel = label[2:]
+	default:
+		rel = path.Join(path.Dir(from.rel), strings.TrimPrefix(label, ":"))
 	}
-	rel = strings.Replace(rel, ":", "/", 1)
-	return workspacePath(root, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
+	rel = strings.TrimPrefix(strings.Replace(rel, ":", "/", 1), "/")
+	if !filepath.IsLocal(rel) {
+		return to, fmt.Errorf("load %q: path %s leaves its repository", label, rel)
+	}
+	to.rel = path.Clean(rel)
+	if to.repo == stdRepo || to.repo == from.repo {
+		return to, nil
+	}
+	var visible []string
+	switch {
+	case graph == nil:
+	case from.repo == "":
+		visible = graph.Root
+	case from.repo != stdRepo:
+		visible = graph.Selected[from.repo].Requires
+	}
+	if !slices.Contains(visible, to.repo) {
+		return to, fmt.Errorf("load %q: unknown repository @%s (no package %s is required by %s)", label, to.repo, to.repo, from)
+	}
+	return to, nil
 }
 
 func ruleFromKwargs(kind string, kwargs []starlark.Tuple) (*Rule, error) {
@@ -162,7 +228,7 @@ func ruleFromKwargs(kind string, kwargs []starlark.Tuple) (*Rule, error) {
 			allowed[k] = true
 		}
 	case "hi_binary", "hi_test":
-		for _, k := range []string{"srcs", "deps", "target", "cpu", "opt", "solver"} {
+		for _, k := range []string{"srcs", "deps", "target", "cpu", "opt", "solver", "link"} {
 			allowed[k] = true
 		}
 	case "action":
@@ -193,6 +259,8 @@ func ruleFromKwargs(kind string, kwargs []starlark.Tuple) (*Rule, error) {
 			r.Deps, err = strList(kind, key, kv[1])
 		case "outs":
 			r.Outs, err = strList(kind, key, kv[1])
+		case "link":
+			r.Link, err = strList(kind, key, kv[1])
 		case "cmd":
 			r.Cmd, err = strList(kind, key, kv[1])
 		case "env":

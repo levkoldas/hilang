@@ -25,7 +25,7 @@ type PolledRead struct {
 // input.
 var stdReaders = map[string]int{"std::io::readStdin": -1, "std::io::readAllStdin": -1}
 
-// PollReads is poll-vs-intr (IMPLEMENTATION.md §13.5): the choice between
+// PollReads is poll-vs-intr (implementation.md §13.5): the choice between
 // a read that sleeps in the kernel until data arrives (the interrupt
 // path, the default) and one that busy-polls. A function marked @[poll]
 // trades a core for latency: each of its reads — `perform Io.read(fd, n)`,
@@ -45,7 +45,7 @@ func PollReads(v *domains.View) (*core.ModuleData, []PolledRead, error) {
 	changed := map[string]bool{}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if !hasAttr(d, "poll") {
+		if !d.HasAttr("poll") {
 			continue
 		}
 		if d.Kind != "fn" || d.Body == nil {
@@ -178,13 +178,4 @@ func wrap(name string, value, body, t *core.Term) *core.Term {
 
 func ioPoll(fd *core.Term, span ir.Span) *core.Term {
 	return &core.Term{Kind: core.KPerform, Name: "Io.poll", Args: []*core.Term{fd}, Type: rewrite.Con("Unit"), Effect: pollRow, Span: span}
-}
-
-func hasAttr(d *core.Decl, name string) bool {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return true
-		}
-	}
-	return false
 }

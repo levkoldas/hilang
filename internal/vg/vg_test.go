@@ -62,9 +62,11 @@ func TestProveRejectsDifferentLoops(t *testing.T) {
 func TestProveCyclicOperandsRespectCommutativity(t *testing.T) {
 	var g Graph
 	x, y := g.Add(Node{Op: "param"}), g.Add(Node{Op: "param", Imm: 1})
+	// A stream from value through an uninterpreted step: its cycle passes
+	// the mu's next value, so it descends.
 	trace := func(value int32) int32 {
-		id := g.Placeholder("trace", 0, "")
-		g.Patch(id, []int32{id, value})
+		id := g.Placeholder("mu", 1, "")
+		g.Patch(id, []int32{value, g.Add(Node{Op: "trace", Kids: []int32{id}})})
 		return id
 	}
 	// The immediate labels are identical, so their IDs initially put
@@ -75,6 +77,14 @@ func TestProveCyclicOperandsRespectCommutativity(t *testing.T) {
 	}
 	if a, b := op("and", p, q), op("and", r, s); !Prove(&g, a, b, 1<<16) {
 		t.Fatal("equivalent cycles with swapped AND operands were not proved")
+	} else {
+		// Without normalization, which unions the equal streams first.
+		var pr prover
+		n := len(g.Nodes)
+		pr.load(g.Nodes[:n:n], 1<<16)
+		if !pr.bisimilar(a, b) {
+			t.Fatal("equivalent cycles with swapped AND operands not bisimilar")
+		}
 	}
 	if a, b := op("call", p, q), op("call", r, s); Prove(&g, a, b, 1<<16) {
 		t.Fatal("different call argument orders were proved equal")

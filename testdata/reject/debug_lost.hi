@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-debuginfo line=8 message="loop: binary instruction i1 has no source location"
 module reject::debug_lost where
   @[open] import std::debuginfo
 

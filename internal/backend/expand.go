@@ -81,83 +81,102 @@ func expandCalls(fn *Function, m *Module) (*Function, bool) {
 				}
 			}
 		}
-		inst := block.Insts[call]
 		prefix := block.Label + "/" + strconv.Itoa(call) + "/" + callee.Name + "/"
-		label := func(l string) string { return prefix + l }
+		labels := make([]string, len(callee.Blocks))
 		for ci := range callee.Blocks {
-			if used[label(callee.Blocks[ci].Label)] {
+			labels[ci] = prefix + callee.Blocks[ci].Label
+			if used[labels[ci]] {
 				return nil, false
 			}
 		}
 		cont := uniqueLabel(out, used, block.Label+"/"+strconv.Itoa(call)+"/cont")
-		for ci := range callee.Blocks {
-			used[label(callee.Blocks[ci].Label)] = true
+		for _, l := range labels {
+			used[l] = true
 		}
 		// The callee's registers move above every register in use.
 		base := next
 		next += maxVReg(callee) + 1
-		reg := func(v *Value) {
-			if v.Kind == VReg {
-				v.ID += base
-			}
-		}
-		var results []PhiArg
-		body := make([]Block, 0, len(callee.Blocks)+1)
-		for ci := range callee.Blocks {
-			src := &callee.Blocks[ci]
-			nb := Block{Label: label(src.Label), Insts: make([]Inst, 0, len(src.Insts)), Term: src.Term}
-			for _, in := range src.Insts {
-				in.Args = append([]Value(nil), in.Args...)
-				in.Phi = append([]PhiArg(nil), in.Phi...)
-				if in.Op == OpLoadParam {
-					arg := immediate(0)
-					if i := in.B.Imm; i < uint64(len(inst.Args)) {
-						arg = inst.Args[i]
-					}
-					reg(&in.Dst)
-					nb.Insts = append(nb.Insts, Inst{Op: OpMov, Dst: in.Dst, A: arg})
-					continue
-				}
-				reg(&in.Dst)
-				forEachUse(&in, reg)
-				for k := range in.Phi {
-					in.Phi[k].Pred = label(in.Phi[k].Pred)
-				}
-				nb.Insts = append(nb.Insts, in)
-			}
-			forEachTermUse(&nb.Term, reg)
-			switch nb.Term.Kind {
-			case TermBranch, TermIf:
-				nb.Term.Then = label(nb.Term.Then)
-				if nb.Term.Kind == TermIf {
-					nb.Term.Else = label(nb.Term.Else)
-				}
-			case TermReturn:
-				results = append(results, PhiArg{Pred: nb.Label, Value: nb.Term.Value})
-				nb.Term = Term{Kind: TermBranch, Then: cont}
-			}
-			body = append(body, nb)
-		}
-		// The continuation takes the call's result and the rest of the
-		// block, whose successors now come from it.
-		rest := Block{Label: cont, Term: block.Term}
-		if inst.Dst.Kind == VReg && len(results) > 0 {
-			rest.Insts = append(rest.Insts, Inst{Op: OpPhi, Dst: inst.Dst, Phi: results})
-		}
-		rest.Insts = append(rest.Insts, block.Insts[call+1:]...)
-		for _, s := range successorLabels(&block.Term) {
-			for si := range out.Blocks {
-				if out.Blocks[si].Label == s {
-					renamePhiPred(&out.Blocks[si], block.Label, cont)
-				}
-			}
-		}
-		block.Insts = block.Insts[:call]
-		block.Term = Term{Kind: TermBranch, Then: label(callee.Blocks[0].Label)}
-		tail := append(body, rest)
-		out.Blocks = append(out.Blocks[:bi+1], append(tail, out.Blocks[bi+1:]...)...)
+		spliceCall(out, bi, call, callee, labels, cont, base)
 	}
 	return out, true
+}
+
+// spliceCall replaces the call out.Blocks[bi].Insts[call] by callee's
+// body, the reference semantics of a call: the block is split at the
+// call; callee's blocks follow, block ci labelled labels[ci], with every
+// register moved up by base; its parameter loads become copies of the
+// call's arguments (0 for a missing one); its returns branch to the
+// continuation cont, whose phi is the call's result; its exits stay
+// exits. The caller checks that the labels and registers are fresh and
+// that callee's entry is no branch target.
+func spliceCall(out *Function, bi, call int, callee *Function, labels []string, cont string, base int) {
+	block := &out.Blocks[bi]
+	inst := block.Insts[call]
+	index := make(map[string]string, len(callee.Blocks))
+	for ci := range callee.Blocks {
+		index[callee.Blocks[ci].Label] = labels[ci]
+	}
+	label := func(l string) string { return index[l] }
+	reg := func(v *Value) {
+		if v.Kind == VReg {
+			v.ID += base
+		}
+	}
+	var results []PhiArg
+	body := make([]Block, 0, len(callee.Blocks)+1)
+	for ci := range callee.Blocks {
+		src := &callee.Blocks[ci]
+		nb := Block{Label: labels[ci], Insts: make([]Inst, 0, len(src.Insts)), Term: src.Term}
+		for _, in := range src.Insts {
+			in.Args = append([]Value(nil), in.Args...)
+			in.Phi = append([]PhiArg(nil), in.Phi...)
+			if in.Op == OpLoadParam {
+				arg := immediate(0)
+				if i := in.B.Imm; i < uint64(len(inst.Args)) {
+					arg = inst.Args[i]
+				}
+				reg(&in.Dst)
+				nb.Insts = append(nb.Insts, Inst{Op: OpMov, Dst: in.Dst, A: arg})
+				continue
+			}
+			reg(&in.Dst)
+			forEachUse(&in, reg)
+			for k := range in.Phi {
+				in.Phi[k].Pred = label(in.Phi[k].Pred)
+			}
+			nb.Insts = append(nb.Insts, in)
+		}
+		forEachTermUse(&nb.Term, reg)
+		switch nb.Term.Kind {
+		case TermBranch, TermIf:
+			nb.Term.Then = label(nb.Term.Then)
+			if nb.Term.Kind == TermIf {
+				nb.Term.Else = label(nb.Term.Else)
+			}
+		case TermReturn:
+			results = append(results, PhiArg{Pred: nb.Label, Value: nb.Term.Value})
+			nb.Term = Term{Kind: TermBranch, Then: cont}
+		}
+		body = append(body, nb)
+	}
+	// The continuation takes the call's result and the rest of the
+	// block, whose successors now come from it.
+	rest := Block{Label: cont, Term: block.Term}
+	if inst.Dst.Kind == VReg && len(results) > 0 {
+		rest.Insts = append(rest.Insts, Inst{Op: OpPhi, Dst: inst.Dst, Phi: results})
+	}
+	rest.Insts = append(rest.Insts, block.Insts[call+1:]...)
+	for _, s := range successorLabels(&block.Term) {
+		for si := range out.Blocks {
+			if out.Blocks[si].Label == s {
+				renamePhiPred(&out.Blocks[si], block.Label, cont)
+			}
+		}
+	}
+	block.Insts = block.Insts[:call]
+	block.Term = Term{Kind: TermBranch, Then: labels[0]}
+	tail := append(body, rest)
+	out.Blocks = append(out.Blocks[:bi+1], append(tail, out.Blocks[bi+1:]...)...)
 }
 
 // accumulation is an operation by which a tail call's result may be
@@ -185,13 +204,120 @@ func accumulation(op Opcode) (identity uint64, ok bool) {
 // speculatable instructions and `ret r`, r used nowhere else; or, with
 // one accumulation ⊕ for the whole function, followed by `u = r ⊕ o`
 // and `ret u`; the return may also come after jumps through blocks of
-// only phis, each passing the value on (the return a join shares). Then f(x) = o ⊕ f(y) unfolds to o₀ ⊕ o₁ ⊕ … ⊕ b, which
+// only phis, each passing the value on by a phi or, having none for it,
+// as itself (the return a join shares). Then f(x) = o ⊕ f(y) unfolds to o₀ ⊕ o₁ ⊕ … ⊕ b, which
 // associativity and the identity e turn into a loop carrying
 // acc = e ⊕ o₀ ⊕ …: the header carries acc too, an accumulating call
 // passes acc ⊕ o, a plain one acc, and every other return returns
 // acc ⊕ its value (exits stay exits). An entry block that is a branch
-// target, or a parameter load outside it, keeps the calls.
+// target, or a parameter load outside it, keeps the calls. A return
+// reached by jumps is first copied into the jumping blocks
+// (returnsCopied), so a call whose result a shared return block
+// combines is in tail position as when the CFG duplicated the return.
 func tailCallsAsLoops(fn *Function) *Function {
+	if dup := returnsCopied(fn); dup != fn {
+		if out := tailCallsIn(dup); out != dup {
+			return out
+		}
+		return fn
+	}
+	return tailCallsIn(fn)
+}
+
+// returnsCopied returns fn with every return block other than the
+// entry copied into each predecessor that jumps to it, repeatedly: the
+// copy's phis read that predecessor's operands and its definitions take
+// fresh registers. It returns fn itself when fn calls itself nowhere or
+// has no such return, and when the copies would pass expandLimit
+// instructions. Each path runs the same instructions to the same
+// return, so the outcome is fn's.
+func returnsCopied(fn *Function) *Function {
+	self := false
+	for bi := range fn.Blocks {
+		for ii := range fn.Blocks[bi].Insts {
+			if in := &fn.Blocks[bi].Insts[ii]; in.Op == OpCall && in.Target == fn.Name {
+				self = true
+			}
+		}
+	}
+	if !self {
+		return fn
+	}
+	var out *Function
+	next := 0
+	size := instCount(fn)
+	for changed := true; changed; {
+		changed = false
+		cur := fn
+		if out != nil {
+			cur = out
+		}
+		for ji := 1; ji < len(cur.Blocks); ji++ {
+			j := &cur.Blocks[ji]
+			if j.Term.Kind != TermReturn {
+				continue
+			}
+			copyable := true
+			for ii := range j.Insts {
+				if in := &j.Insts[ii]; in.Op == OpLoadParam || in.Dst.Kind != VReg && in.Dst.Kind != NoValue {
+					copyable = false
+				}
+			}
+			if !copyable {
+				continue
+			}
+			for pi := range cur.Blocks {
+				p := &cur.Blocks[pi]
+				if pi == ji || p.Term.Kind != TermBranch || p.Term.Then != j.Label {
+					continue
+				}
+				if size += len(j.Insts); size > expandLimit {
+					return fn
+				}
+				if out == nil {
+					out = cloneFunction(fn)
+					next = maxVReg(out) + 1
+					cur = out
+					j, p = &cur.Blocks[ji], &cur.Blocks[pi]
+				}
+				subst := map[int]Value{}
+				rename := func(v *Value) {
+					if r, ok := subst[v.ID]; ok && v.Kind == VReg {
+						*v = r
+					}
+				}
+				for ii := range j.Insts {
+					in := j.Insts[ii]
+					if in.Op == OpPhi {
+						arg, _ := phiInput(&in, p.Label)
+						subst[in.Dst.ID] = arg
+						continue
+					}
+					in.Args = append([]Value(nil), in.Args...)
+					in.Phi = nil
+					forEachUse(&in, rename)
+					if in.Dst.Kind == VReg {
+						subst[in.Dst.ID] = regValue(next)
+						in.Dst = regValue(next)
+						next++
+					}
+					p.Insts = append(p.Insts, in)
+				}
+				p.Term = j.Term
+				forEachTermUse(&p.Term, rename)
+				dropPhiPred(j, p.Label)
+				changed = true
+			}
+		}
+	}
+	if out == nil {
+		return fn
+	}
+	return out
+}
+
+// tailCallsIn is tailCallsAsLoops on fn as it is.
+func tailCallsIn(fn *Function) *Function {
 	if len(fn.Blocks) == 0 {
 		return fn
 	}
@@ -201,8 +327,9 @@ func tailCallsAsLoops(fn *Function) *Function {
 		index[fn.Blocks[bi].Label] = bi
 	}
 	// returned reports whether v, used only there, is returned from
-	// block bi: by its return, or passed on by the one phi of a jump
-	// target of only phis that is returned in turn.
+	// block bi: by its return, or after a jump to a block of only phis,
+	// passed on by the phi taking it from bi or, when none does, as
+	// itself, and returned in turn.
 	var returned func(bi int, v Value, depth int) bool
 	returned = func(bi int, v Value, depth int) bool {
 		b := &fn.Blocks[bi]
@@ -227,7 +354,10 @@ func tailCallsAsLoops(fn *Function) *Function {
 					passed = inst
 				}
 			}
-			return passed != nil && returned(j, passed.Dst, depth+1)
+			if passed == nil {
+				return returned(j, v, depth+1)
+			}
+			return returned(j, passed.Dst, depth+1)
 		}
 		return false
 	}
@@ -317,25 +447,47 @@ func tailCallsAsLoops(fn *Function) *Function {
 	}
 	// One phi per parameter (and the accumulator), in the original
 	// entry block (now the loop header); the new entry loads the
-	// parameters.
+	// parameters. A parameter every site passes on unchanged is the
+	// loaded parameter itself, as a pass that eliminates the tail calls
+	// leaves it once it drops the trivial phi.
+	header := &out.Blocks[0]
+	paramReg := make([]Value, len(out.Params))
+	for ii := range header.Insts {
+		if inst := &header.Insts[ii]; inst.Op == OpLoadParam && inst.B.Imm < uint64(len(paramReg)) {
+			paramReg[inst.B.Imm] = inst.Dst
+		}
+	}
+	invariant := make([]bool, len(out.Params))
+	for i := range invariant {
+		invariant[i] = paramReg[i].Kind == VReg
+		for _, s := range sites {
+			args := out.Blocks[s.block].Insts[s.call].Args
+			if i >= len(args) || args[i] != paramReg[i] {
+				invariant[i] = false
+			}
+		}
+	}
 	pre := Block{Label: start, Term: Term{Kind: TermBranch, Then: entry}}
+	loaded := make([]Value, len(out.Params))
 	phis := make([]Inst, len(out.Params))
 	for i := range phis {
-		p := fresh()
-		pre.Insts = append(pre.Insts, Inst{Op: OpLoadParam, Dst: p, B: immediate(uint64(i))})
-		phis[i] = Inst{Op: OpPhi, Dst: fresh(), Phi: []PhiArg{{Pred: start, Value: p}}}
+		loaded[i] = fresh()
+		pre.Insts = append(pre.Insts, Inst{Op: OpLoadParam, Dst: loaded[i], B: immediate(uint64(i))})
+		phis[i] = Inst{Op: OpPhi, Dst: fresh(), Phi: []PhiArg{{Pred: start, Value: loaded[i]}}}
 	}
 	var accPhi Inst
 	if acc != OpMov {
 		e, _ := accumulation(acc)
 		accPhi = Inst{Op: OpPhi, Dst: fresh(), Phi: []PhiArg{{Pred: start, Value: immediate(e)}}}
 	}
-	header := &out.Blocks[0]
 	for ii := range header.Insts {
 		if inst := &header.Insts[ii]; inst.Op == OpLoadParam {
 			v := immediate(0)
 			if i := inst.B.Imm; i < uint64(len(phis)) {
 				v = phis[i].Dst
+				if invariant[i] {
+					v = loaded[i]
+				}
 			}
 			*inst = Inst{Op: OpMov, Dst: inst.Dst, A: v}
 		}
@@ -346,6 +498,9 @@ func tailCallsAsLoops(fn *Function) *Function {
 		b := &out.Blocks[s.block]
 		args := b.Insts[s.call].Args
 		for i := range phis {
+			if invariant[i] {
+				continue
+			}
 			v := immediate(0)
 			if i < len(args) {
 				v = args[i]
@@ -389,7 +544,13 @@ func tailCallsAsLoops(fn *Function) *Function {
 		}
 		phis = append(phis, accPhi)
 	}
-	header.Insts = append(phis, header.Insts...)
+	var kept []Inst
+	for i, phi := range phis {
+		if i >= len(invariant) || !invariant[i] {
+			kept = append(kept, phi)
+		}
+	}
+	header.Insts = append(kept, header.Insts...)
 	out.Blocks = append([]Block{pre}, out.Blocks...)
 	return out
 }

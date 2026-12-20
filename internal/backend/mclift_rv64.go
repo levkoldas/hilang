@@ -22,14 +22,22 @@ type riscvLifter struct {
 	// restore is the epilogue's register reloads (ld/fld words), the
 	// mirror of the prologue's saves.
 	restore []uint32
-	temp    int
+	// linkSaved: the prologue saved ra, which the epilogue before every
+	// return reloads; linked: the block being lifted overwrote ra (a call
+	// that returns, a write).
+	linkSaved, linked bool
+	temp              int
 	liftOutput
 	// Per-block facts, each dropped when its register is written:
 	// konst known constants, set the operands of a register holding the
 	// 0/1 of a comparison, xor the operands of an xor (which seqz/snez
 	// turn into an equality), scaled the index of a register holding
 	// index<<3, addr the base and index of a register holding
-	// base + 8·index (an element address).
+	// base + 8·index (an element address). addr and sum are kept only
+	// for the scratch registers (riscvAddrScratch), where the encoder
+	// computes the address of an indexed access; an add into an
+	// allocated register is the MIR's own, and a load through it the
+	// MIR's load at offset 0.
 	konst  map[int]uint64
 	set    map[int]riscvSet
 	xor    map[int][2]Value
@@ -46,11 +54,25 @@ type riscvLifter struct {
 	// comparison's 0/1), masked one holding mask & (t ^ f).
 	mask   map[int]riscvSet
 	masked map[int]riscvMasked
+	// feq is a register holding feq.d of the operands (which xori 1
+	// turns into OpFNe).
+	feq map[int][2]Value
+	// out is the outgoing area's words ([sp + 8k] below the spill
+	// slots) stored in this block.
+	out outgoingArea
+	// tail is what the frame teardown before a tail jump left its
+	// callee, unwound whether this block's epilogue ran.
+	tail    *liftTail
+	unwound bool
 	// arena: the entry mapped the arena before its first lifted block
 	// (at bodyAt), which then starts by defining the registers mapArena
 	// leaves.
 	arena  bool
 	bodyAt int
+	// vectors are the RVV loops of fm.Vectors' programs and vectorInsts
+	// their OpVectors (matchVector), made on first use.
+	vectors     [][]uint32
+	vectorInsts []Inst
 }
 
 // riscvMasked is a register holding mask(pred) & (t ^ f), f read from
@@ -87,18 +109,47 @@ func rvF7(w uint32) uint32  { return w >> 25 }
 func rvImmI(w uint32) int64 { return int64(int32(w) >> 20) }
 func rvImmS(w uint32) int64 { return int64(int32(w)>>25)<<5 | int64(w>>7&31) }
 
-// rvSPAdjust recognizes addi sp, sp, imm and returns imm.
-func rvSPAdjust(w uint32) (int64, bool) {
-	if w&0x7f != riscvOpOpImm || rvF3(w) != riscvF3ADD || rvRd(w) != riscvSP || rvRs1(w) != riscvSP {
-		return 0, false
+// rvSPSum recognizes rd = sp + delta: addi rd, sp, delta, or a loadImm of
+// t0 (encode_riscv_isa.go) then add (or sub, which negates delta) rd,
+// sp, t0. t0 is t0's value before insts, nil when unknown. It returns
+// the words taken and delta.
+func rvSPSum(insts []machineInst, rd int, t0 *uint64) (int, int64, bool) {
+	if len(insts) == 0 {
+		return 0, 0, false
 	}
-	return rvImmI(w), true
+	if w := insts[0].rv.Enc; w&0x7f == riscvOpOpImm && rvF3(w) == riscvF3ADD && rvRd(w) == rd && rvRs1(w) == riscvSP {
+		return 1, rvImmI(w), true
+	}
+	konst := map[int]uint64{}
+	if t0 != nil {
+		konst[riscvT0] = *t0
+	}
+	for n := range insts {
+		w := insts[n].rv.Enc
+		if w&0x7f == riscvOpOP && rvF3(w) == riscvF3ADD && (rvF7(w) == 0 || rvF7(w) == riscvF7SUB) &&
+			rvRd(w) == rd && rvRs1(w) == riscvSP && rvRs2(w) == riscvT0 {
+			v, ok := konst[riscvT0]
+			if !ok {
+				return 0, 0, false
+			}
+			if rvF7(w) == riscvF7SUB {
+				return n + 1, -int64(v), true
+			}
+			return n + 1, int64(v), true
+		}
+		v, ok := riscvConst(w, konst)
+		if !ok || rvRd(w) != riscvT0 {
+			return 0, 0, false
+		}
+		konst[riscvT0] = v
+	}
+	return 0, 0, false
 }
 
 func liftRiscv64(insts []machineInst, fm FuncMap, starts map[int]*FuncMap, rf *regFile) (*Function, error) {
 	l := &riscvLifter{fm: fm, rf: rf, byStart: starts, temp: liftTemp0}
 	if !fm.Entry {
-		l.locs = rf.argLocs(nil, fm.Sig.Params)
+		l.locs = rf.argLocs(nil, fm.Sig)
 	}
 	if fm.Entry {
 		// The stack guard and the arena's mapping are fixed,
@@ -116,14 +167,9 @@ func liftRiscv64(insts []machineInst, fm FuncMap, starts map[int]*FuncMap, rf *r
 	}
 	body := 0
 	// The frame: addi sp, sp, -frame, or li t0, frame; sub sp, sp, t0.
-	if body < len(insts) {
-		if imm, ok := rvSPAdjust(insts[body].rv.Enc); ok && imm < 0 {
-			l.frame = -imm
-			body++
-		} else if n, frame, ok := l.bigSPAdjust(insts[body:], riscvF7SUB); ok {
-			l.frame = frame
-			body += n
-		}
+	if n, delta, ok := rvSPSum(insts, riscvSP, nil); ok && delta < 0 {
+		l.frame = -delta
+		body += n
 	}
 	// Saves: sd/fsd of callee-saved registers (and ra) at consecutive
 	// offsets from sp upwards, ending where the spill slots start.
@@ -150,6 +196,7 @@ func liftRiscv64(insts []machineInst, fm FuncMap, starts map[int]*FuncMap, rf *r
 		if r >= riscvF0 {
 			load = riscvOpLoadFP
 		}
+		l.linkSaved = l.linkSaved || r == riscvRA
 		l.restore = append(l.restore, uint32(off)<<20|riscvSP<<15|rvF3(w)<<12|uint32(r&31)<<7|load)
 		next = off + 8
 		body++
@@ -157,22 +204,25 @@ func liftRiscv64(insts []machineInst, fm FuncMap, starts map[int]*FuncMap, rf *r
 	if next >= 0 && next != int64(fm.SlotBase) {
 		return nil, fmt.Errorf("saved registers end at sp+%d, spill slots start at sp+%d", next, fm.SlotBase)
 	}
+	if body < len(insts) {
+		l.bodyAt = insts[body].at
+	}
+	insts = l.collapseBuiltins(insts, body)
 	ends := func(mi *machineInst) bool {
+		// ret, an indirect tail jump and the jalr of a tail-jump pair
+		// are jalr zero; the pair's auipc does not end the block.
 		w := mi.rv.Enc
-		return w == riscvRet || w == riscvEcall || mi.hasTo && !mi.call
+		return w&0x7fff == riscvOpJALR || w == riscvEcall || mi.hasTo && !mi.call && w&0x7f != riscvOpAUIPC
 	}
 	leaders, err := machineBlocks(insts, fm, ends)
 	if err != nil {
 		return nil, err
 	}
-	if body < len(insts) {
-		l.bodyAt = insts[body].at
-	}
 	blocks, errs, err := liftedBlocks(insts, leaders, body, &l.liftOutput, l.block)
 	if err != nil {
 		return nil, err
 	}
-	return liftedFunction(fm, l.locs, blocks, errs)
+	return liftedFunction(fm, l.locs, blocks, errs, &l.liftOutput)
 }
 
 // riscvWordsAt reports whether insts start with the instruction bytes
@@ -196,26 +246,6 @@ var riscvArenaBytes = sync.OnceValue(func() []byte {
 	e.mapArena()
 	return e.code
 })
-
-// bigSPAdjust recognizes a frame too large for addi: loadImm(t0, frame)
-// then sub (funct7 riscvF7SUB) or add sp, sp, t0. It returns the words
-// taken and the frame.
-func (l *riscvLifter) bigSPAdjust(insts []machineInst, funct7 uint32) (int, int64, bool) {
-	konst := map[int]uint64{}
-	for n := range insts {
-		w := insts[n].rv.Enc
-		if w&0x7f == riscvOpOP && rvF3(w) == riscvF3ADD && rvF7(w) == funct7 && rvRd(w) == riscvSP && rvRs1(w) == riscvSP && rvRs2(w) == riscvT0 {
-			v, ok := konst[riscvT0]
-			return n + 1, int64(v), ok && int64(v) > 0
-		}
-		v, ok := riscvConst(w, konst)
-		if !ok || rvRd(w) != riscvT0 {
-			return 0, 0, false
-		}
-		konst[riscvT0] = v
-	}
-	return 0, 0, false
-}
 
 // riscvConst evaluates one step of encode_riscv_isa.go's loadImm (li,
 // lui, addiw, slli, addi on a known constant): the value w writes, when
@@ -268,6 +298,7 @@ func (l *riscvLifter) copyOf(v Value) Value {
 // define emits in writing register r (x0 discards it) and drops the
 // facts about r.
 func (l *riscvLifter) define(r int, in Inst) {
+	l.linked = l.linked || r == riscvRA
 	l.forget(r)
 	if r == riscvZero {
 		return
@@ -287,6 +318,7 @@ func (l *riscvLifter) forget(r int) {
 	delete(l.czero, r)
 	delete(l.mask, r)
 	delete(l.masked, r)
+	delete(l.feq, r)
 	for k, f := range l.czero {
 		if f.reg == r {
 			delete(l.czero, k)
@@ -300,6 +332,8 @@ func (l *riscvLifter) resetFacts() {
 	l.scaled, l.addr, l.czero = map[int]Value{}, map[int][2]Value{}, map[int]riscvCzero{}
 	l.sum = map[int][2]Value{}
 	l.mask, l.masked = map[int]riscvSet{}, map[int]riscvMasked{}
+	l.feq = map[int][2]Value{}
+	l.out = outgoingArea{}
 }
 
 // setOf defines rd as Cmp(a, b) and remembers it.
@@ -310,6 +344,17 @@ func (l *riscvLifter) setOf(rd int, cmp Cond, a, b Value) {
 	if rd != riscvZero {
 		l.set[rd] = riscvSet{cmp, a, b}
 	}
+}
+
+// storeOutgoing lifts a store of v at sp + off when off addresses word
+// off/8 of the outgoing area (below the spill slots): a stack argument
+// of the next call.
+func (l *riscvLifter) storeOutgoing(off int64, v Value) bool {
+	if off < 0 || off >= int64(l.fm.SlotBase) || off%8 != 0 {
+		return false
+	}
+	l.out[int(off/8)] = l.copyOf(v)
+	return true
 }
 
 // spOffset maps [sp + off] to a spill slot, or above the frame to an
@@ -329,6 +374,10 @@ func (l *riscvLifter) spOffset(off int64) (Value, error) {
 	return Value{Kind: StackSlot, ID: int(slot)}, nil
 }
 
+// riscvAddrScratch reports whether r is a scratch register the encoder
+// computes indexed addresses in (t0–t2), never an allocated one.
+func riscvAddrScratch(r int) bool { return r >= riscvT0 && r <= riscvT2 }
+
 // element is the block and word index a doubleword access at base
 // register r plus off reads: an element address computed in r, else r
 // itself with off/8.
@@ -342,9 +391,51 @@ func (l *riscvLifter) element(r int, off int64) ([2]Value, error) {
 	return [2]Value{l.reg(r), immediate(uint64(off / 8))}, nil
 }
 
-// epilogue checks rest (from the first register reload or the sp
-// adjustment on) is the epilogue and returns how many instructions
-// precede its ret.
+// t0 is register t0's known value, nil when unknown.
+func (l *riscvLifter) t0() *uint64 {
+	if v, ok := l.konst[riscvT0]; ok {
+		return &v
+	}
+	return nil
+}
+
+// epilogueAt reports whether insts start a frame teardown that is no
+// register reload: the freeing of the frame or, before a tail jump, the
+// callee's stack pointer computed into t0 for the stack-word copies.
+func (l *riscvLifter) epilogueAt(insts []machineInst) bool {
+	if n, delta, ok := rvSPSum(insts, riscvSP, l.t0()); ok && n == 1 && delta > 0 {
+		return true
+	}
+	n, _, ok := rvTailBase(insts, l.t0())
+	return ok && n == 1
+}
+
+// rvTailBase recognizes t0 = sp + shift followed by the first stack-word
+// copy's ld t2, 8j(sp) (encoder tailCall); t0 is t0's value before insts
+// when known. It returns the words taken and shift.
+func rvTailBase(insts []machineInst, t0 *uint64) (int, int64, bool) {
+	n, delta, ok := rvSPSum(insts, riscvT0, t0)
+	if !ok || n >= len(insts) || insts[n].rv.Enc&0xfffff != riscvIType(0, riscvSP, riscvF3LD, riscvT2, riscvOpLoad) {
+		return 0, 0, false
+	}
+	return n, delta, true
+}
+
+// indirectTail reports whether mi is an indirect tail jump, jalr zero,
+// 0(t1) (encoder tailCall).
+func (l *riscvLifter) indirectTail(mi *machineInst) bool {
+	return mi.rv.Enc == riscvIType(0, riscvT1, 0, riscvZero, riscvOpJALR) && l.fm.Indirect[mi.at] != ""
+}
+
+// epilogue checks rest (from the first register reload or the frame
+// teardown on) is the epilogue and returns how many instructions precede
+// its ret or tail jump: the reloads of the saved registers, then before a
+// tail jump the callee's stack words moved up from the outgoing area to
+// its sp (t0 = sp + shift, then ld t2, 8j(sp); sd t2, 8j(t0) for j from
+// words−1 down to 0), then sp raised. A ret frees the frame and the stack
+// parameters (callee-pops); a tail jump frees shift bytes, which leaves
+// the callee room for frame + popped − shift bytes of stack parameters
+// (liftTail).
 func (l *riscvLifter) epilogue(rest []machineInst) (int, error) {
 	i := 0
 	for _, w := range l.restore {
@@ -353,20 +444,74 @@ func (l *riscvLifter) epilogue(rest []machineInst) (int, error) {
 		}
 		i++
 	}
-	var freed int64
-	if i < len(rest) {
-		if imm, ok := rvSPAdjust(rest[i].rv.Enc); ok && imm > 0 {
-			freed = imm
-			i++
-		} else if n, frame, ok := l.bigSPAdjust(rest[i:], 0); ok {
-			freed = frame
-			i += n
+	// The reloads write callee-saved registers only: t0 keeps its value.
+	t0 := l.t0()
+	shift, based := int64(0), false
+	if n, delta, ok := rvTailBase(rest[i:], t0); ok {
+		shift, based, t0 = delta, true, nil
+		i += n
+	}
+	ldT2 := riscvIType(0, riscvSP, riscvF3LD, riscvT2, riscvOpLoad)
+	words, copies := 0, 0
+	for based && i+1 < len(rest) && rest[i].rv.Enc&0xfffff == ldT2 {
+		j := rvImmI(rest[i].rv.Enc)
+		if copies == 0 && j >= 0 && j%8 == 0 {
+			words = int(j/8) + 1
 		}
+		if j != int64(8*(words-1-copies)) || rest[i+1].rv.Enc != riscvSType(uint32(j), riscvT2, riscvT0, riscvF3SD, riscvOpStore) {
+			return 0, fmt.Errorf("tail call copies %#08x to %#08x", rest[i].rv.Enc, rest[i+1].rv.Enc)
+		}
+		copies++
+		i += 2
 	}
-	if freed != l.frame || i >= len(rest) || rest[i].rv.Enc != riscvRet {
-		return 0, fmt.Errorf("epilogue frees %d of %d bytes", freed, l.frame)
+	if copies != words || based && words == 0 {
+		return 0, fmt.Errorf("tail call copies %d of %d stack words", copies, words)
 	}
+	var freed int64
+	if n, delta, ok := rvSPSum(rest[i:], riscvSP, t0); ok && delta > 0 {
+		freed = delta
+		i += n
+	}
+	pops := int64(8 * l.rf.popped(l.fm.Sig))
+	switch {
+	case i >= len(rest):
+		return 0, fmt.Errorf("epilogue not followed by a return")
+	case rest[i].rv.Enc == riscvRet:
+		if based || freed != l.frame+pops {
+			return 0, fmt.Errorf("return frees %d of %d bytes", freed, l.frame+pops)
+		}
+	case rest[i].hasTo && rest[i].jump && rest[i].rv.Enc&0x7f == riscvOpAUIPC && rvRd(rest[i].rv.Enc) == riscvT1 || l.indirectTail(&rest[i]):
+		// Each word moves up by shift, from the top down: no copy
+		// overwrites a word still to be read.
+		room := l.frame + pops - freed
+		if based && shift != freed || freed <= 0 || room < 0 || room%16 != 0 {
+			return 0, fmt.Errorf("tail call frees %d of %d bytes", freed, l.frame+pops)
+		}
+		l.tail = &liftTail{words: words, pops: room, out: l.out}
+	default:
+		return 0, fmt.Errorf("epilogue not followed by a return")
+	}
+	l.unwound = true
 	return i, nil
+}
+
+// repush checks that the call at insts[k], to a function of signature
+// sig, is followed by sp lowered by 8·popped(sig) when the callee pops
+// stack words: the frame is the same again. It returns the index of the
+// last instruction it covers.
+func (l *riscvLifter) repush(insts []machineInst, k int, sig Signature) (int, error) {
+	pops := int64(8 * l.rf.popped(sig))
+	if pops == 0 {
+		return k, nil
+	}
+	n, delta, ok := rvSPSum(insts[k+1:], riscvSP, nil)
+	if !ok || delta != -pops {
+		return k, fmt.Errorf("a call popping %d bytes not followed by sp lowered by %d", pops, pops)
+	}
+	if n > 1 {
+		l.define(riscvT0, riscvUnknown(riscvT0)) // li t0, pops
+	}
+	return k + n, nil
 }
 
 // isHalt reports whether mi is freestanding code's call of hi_halt.
@@ -375,9 +520,23 @@ func (l *riscvLifter) isHalt(mi *machineInst) bool {
 	return ok && mi.call && ext.Symbol == rtHalt
 }
 
-// block emits one basic block's instructions and returns its terminator.
+// block emits one basic block's instructions (blockBody) and returns its
+// terminator. A return or tail jump enters the caller through ra, so
+// outside the entry, which never returns, a block that overwrote ra must
+// end in an exit unless the prologue saved ra (the epilogue before every
+// return reloads it).
 func (l *riscvLifter) block(insts []machineInst, next string) (Term, error) {
+	l.linked = false
+	term, err := l.blockBody(insts, next)
+	if err == nil && l.linked && !l.linkSaved && !l.fm.Entry && term.Kind != TermExit {
+		return Term{}, fmt.Errorf("ra is overwritten without the prologue saving it: the return address is lost")
+	}
+	return term, err
+}
+
+func (l *riscvLifter) blockBody(insts []machineInst, next string) (Term, error) {
 	l.resetFacts()
+	l.tail, l.unwound = nil, false
 	if l.arena && len(insts) > 0 && insts[0].at == l.bodyAt {
 		for _, r := range []int{riscvT0, riscvA0, riscvA1, riscvA2, riscvA3, riscvA3 + 1, riscvA3 + 2, riscvA7, riscvS10, riscvS11} {
 			// An unknown value: a register no code defines, read once.
@@ -387,11 +546,21 @@ func (l *riscvLifter) block(insts []machineInst, next string) (Term, error) {
 	for k := 0; k < len(insts); k++ {
 		mi := &insts[k]
 		w := mi.rv.Enc
-		_, spFree := rvSPAdjust(w)
+		word := func(i int) uint32 {
+			if k+i < len(insts) && insts[k+i].builtin == nil {
+				return insts[k+i].rv.Enc
+			}
+			return 0
+		}
 		switch {
+		case mi.builtin != nil:
+			if err := l.builtin(mi.builtin); err != nil {
+				return Term{}, err
+			}
+			continue
 		case w == riscvNop || isRISCVPrefetchR(w):
 			continue // prefetch.r is OpPrefetch: a hint, no value
-		case len(l.restore) > 0 && w == l.restore[0] || spFree && l.frame > 0:
+		case len(l.restore) > 0 && w == l.restore[0] || l.epilogueAt(insts[k:]):
 			n, err := l.epilogue(insts[k:])
 			if err != nil {
 				return Term{}, err
@@ -399,20 +568,155 @@ func (l *riscvLifter) block(insts []machineInst, next string) (Term, error) {
 			k += n - 1
 			continue
 		case w == riscvRet:
-			return Term{Kind: TermReturn, Value: regValue(l.rf.resultColor(l.fm.Sig.Result))}, nil
-		case w == riscvEcall:
-			if v, ok := l.konst[riscvA7]; !ok || v != genericExitGroup {
-				return Term{}, fmt.Errorf("unsupported ecall")
+			if !l.unwound && (l.frame > 0 || len(l.restore) > 0 || l.rf.popped(l.fm.Sig) > 0) {
+				return Term{}, fmt.Errorf("return without freeing the frame")
 			}
-			return Term{Kind: TermExit, Value: l.reg(riscvA0)}, nil
+			return Term{Kind: TermReturn, Value: regValue(l.rf.resultColor(l.fm.Sig))}, nil
+		case mi.hasTo && mi.jump && w&0x7f == riscvOpAUIPC && rvRd(w) == riscvT0:
+			if k+2 != len(insts) || word(1)&0xfffff != riscvIType(0, riscvT0, 0, riscvZero, riscvOpJALR) || mi.target < l.fm.Start || mi.target >= l.fm.End {
+				return Term{}, fmt.Errorf("invalid local long jump at %#x", mi.at)
+			}
+			l.define(riscvT0, Inst{Op: OpMov, A: regValue(liftUnknown + riscvT0)})
+			return Term{Kind: TermBranch, Then: liftLabel(mi.target)}, nil
+		case mi.hasTo && mi.jump && w&0x7f == riscvOpAUIPC:
+			// A tail jump (auipc t1 + jalr zero): the callee returns to
+			// this function's caller.
+			if l.tail == nil {
+				l.tail = keptFrameTail(len(l.restore) > 0, l.frame, int64(8*l.rf.popped(l.fm.Sig)), l.out)
+			}
+			if l.tail == nil {
+				return Term{}, fmt.Errorf("tail jump without freeing the frame")
+			}
+			sig, err := l.call(mi, l.tail.stack())
+			if err != nil {
+				return Term{}, err
+			}
+			if err := l.tail.check(l.rf, sig); err != nil {
+				return Term{}, err
+			}
+			l.tailJump()
+			return Term{Kind: TermReturn, Value: regValue(l.rf.resultColor(l.fm.Sig))}, nil
+		case l.indirectTail(mi):
+			// An indirect tail jump (jalr zero, 0(t1)).
+			if l.tail == nil {
+				l.tail = keptFrameTail(len(l.restore) > 0, l.frame, int64(8*l.rf.popped(l.fm.Sig)), l.out)
+			}
+			if l.tail == nil {
+				return Term{}, fmt.Errorf("tail jump without freeing the frame")
+			}
+			sig, err := l.callIndirect(l.reg(riscvT1), l.fm.Indirect[mi.at], l.tail.stack())
+			if err != nil {
+				return Term{}, err
+			}
+			if err := l.tail.check(l.rf, sig); err != nil {
+				return Term{}, err
+			}
+			l.tailJump()
+			return Term{Kind: TermReturn, Value: regValue(l.rf.resultColor(l.fm.Sig))}, nil
+		case w == riscvEcall:
+			number, ok := l.konst[riscvA7]
+			if !ok {
+				return Term{}, fmt.Errorf("ecall with an unknown number")
+			}
+			if number == genericExitGroup {
+				return Term{Kind: TermExit, Value: l.reg(riscvA0)}, nil
+			}
+			kind, args, err := liftLinuxSyscall(RISCV64, number, func(i int) Value { return l.reg(riscvA0 + i) },
+				func(i int) (uint64, bool) { v, ok := l.konst[riscvA0+i]; return v, ok })
+			if err != nil {
+				return Term{}, err
+			}
+			l.emit(Inst{Op: OpSys, Dst: regValue(riscvA0), Target: kind, Args: args})
+			l.resetFacts()
+			continue
+		case w == riscvFenceRWRW && word(1) == riscvIType(0, riscvT0, riscvF3LD, riscvT1, riscvOpLoad) && word(2) == riscvFenceRRW:
+			// The seq_cst load of atomic get: fence rw, rw; ld t1, (t0);
+			// fence r, rw.
+			if err := l.atomic(riscvT1, atomicGet); err != nil {
+				return Term{}, err
+			}
+			k += 2
+			continue
+		case w == riscvFenceRWW && word(1) == riscvSType(0, riscvT1, riscvT0, riscvF3SD, riscvOpStore) && word(2) == riscvFenceRWRW:
+			// The seq_cst store of atomic set: fence rw, w; sd t1, (t0);
+			// fence rw, rw.
+			if err := l.atomic(riscvZero, atomicSet, l.reg(riscvT1)); err != nil {
+				return Term{}, err
+			}
+			k += 2
+			continue
+		case w == riscvFenceRWRW:
+			l.emit(Inst{Op: OpFence})
+			continue
+		case w == riscvFenceIORW: // orders device accesses too
+			l.emit(Inst{Op: OpFence, Target: fenceIO})
+			continue
+		case w&0x7f == riscvOpAUIPC && (l.fm.Data[mi.at] != "" || l.fm.Funcs[mi.at] != "") &&
+			word(1)&0xfffff == riscvIType(0, uint32(rvRd(w)), riscvF3ADD, uint32(rvRd(w)), riscvOpOpImm):
+			// auipc rd, %pcrel_hi(sym); addi rd, rd, %pcrel_lo: the
+			// encoder's OpDataAddr or OpFuncAddr.
+			in := Inst{Op: OpDataAddr, Target: l.fm.Data[mi.at]}
+			if in.Target == "" {
+				in = Inst{Op: OpFuncAddr, Target: l.fm.Funcs[mi.at]}
+			}
+			l.define(rvRd(w), in)
+			k++
+			continue
+		case w&0x707f == riscvOpJALR && rvRd(w) == riscvRA && w>>20 == 0 && l.fm.Indirect[mi.at] != "":
+			l.linked = true
+			sig, err := l.callIndirect(l.reg(rvRs1(w)), l.fm.Indirect[mi.at], l.out.word)
+			if err != nil {
+				return Term{}, err
+			}
+			if k, err = l.repush(insts, k, sig); err != nil {
+				return Term{}, err
+			}
+			continue
+		case l.fm.MMIO[mi.at]:
+			if err := l.device(w); err != nil {
+				return Term{}, err
+			}
+			continue
+		case w&0xfff07fff == riscvFPType(0x61, 2, 0, riscvRoundRTZ, riscvT0) && word(1) == riscvFPType(0x51, uint32(rvRs1(w)), uint32(rvRs1(w)), 2, riscvT1) &&
+			word(2) == riscvRType(riscvF7SUB, riscvT1, riscvZero, riscvF3ADD, riscvT1, riscvOpOP) &&
+			word(3)&0xfffff07f == riscvRType(0, riscvT1, riscvT0, riscvF3AND, 0, riscvOpOP):
+			// OpFloatToInt: fcvt.l.d t0, f, rtz saturates but makes NaN
+			// MaxInt; feq.d t1, f, f is 0 only for NaN, and its negation
+			// masks the result to 0 there.
+			rd := rvRd(word(3))
+			l.define(rd, Inst{Op: OpFloatToInt, A: regValue(riscvF0 + rvRs1(w))})
+			for _, r := range [...]int{riscvT0, riscvT1} {
+				if r != rd {
+					l.define(r, riscvUnknown(r))
+				}
+			}
+			k += 3
+			continue
+		case l.fm.Heap && rvRd(w) == riscvS11 && rvWritesRd(w):
+			// A write of s11, the arena pointer, in an allocating module:
+			// the heap reset once its value is complete.
+			if err := l.inst(w); err != nil {
+				return Term{}, err
+			}
+			if n := word(1); n == 0 || rvRd(n) != riscvS11 || !rvWritesRd(n) {
+				l.emit(Inst{Op: OpHeapReset, A: l.reg(riscvS11)})
+			}
+			continue
+		}
+		switch {
 		case l.isHalt(mi):
 			return Term{Kind: TermExit, Value: l.reg(riscvA0)}, nil
 		case mi.call:
-			if err := l.call(mi); err != nil {
+			l.linked = true
+			sig, err := l.call(mi, l.out.word)
+			if err != nil {
 				return Term{}, err
 			}
 			if k+1 < len(insts) && insts[k+1].rv.Enc&0x7f == riscvOpJALR && w&0x7f == riscvOpAUIPC {
 				k++ // the jalr of the auipc + jalr pair
+			}
+			if k, err = l.repush(insts, k, sig); err != nil {
+				return Term{}, err
 			}
 		case mi.hasTo && mi.jump:
 			if mi.target < l.fm.Start || mi.target >= l.fm.End {
@@ -449,9 +753,11 @@ func (l *riscvLifter) branch(mi *machineInst, next string) (Term, error) {
 		Then: liftLabel(mi.target), Else: next}, nil
 }
 
-// call lifts auipc ra + jalr ra (or a jal ra) to a function start or to
-// a function of another object.
-func (l *riscvLifter) call(mi *machineInst) error {
+// call lifts auipc ra + jalr ra (or a jal ra, or a tail auipc t1 + jalr
+// zero) to a function start or to a function of another object: the
+// callee reads its stack words from stack. It returns the callee's
+// signature.
+func (l *riscvLifter) call(mi *machineInst, stack func(int) (Value, bool)) (Signature, error) {
 	var name string
 	var sig Signature
 	if ext, ok := externCall(RISCV64, l.fm, mi); ok {
@@ -459,20 +765,20 @@ func (l *riscvLifter) call(mi *machineInst) error {
 	} else if callee, ok := l.byStart[mi.target]; ok {
 		name, sig = callee.Name, callee.Sig
 	} else {
-		return fmt.Errorf("call to %#x", mi.target)
+		return Signature{}, fmt.Errorf("call to %#x", mi.target)
 	}
-	args, err := liftCallArgs(l.rf, name, sig)
+	args, err := liftCallArgs(l.rf, name, sig, stack)
 	if err != nil {
-		return err
+		return Signature{}, err
 	}
 	if name == rtWrite {
 		// Freestanding code's write (freestanding.go).
 		l.emit(Inst{Op: OpSys, Dst: regValue(riscvA0), Target: sysWrite, Args: args})
 	} else {
-		l.emit(Inst{Op: OpCall, Dst: regValue(l.rf.resultColor(sig.Result)), Target: name, Args: args})
+		l.emit(Inst{Op: OpCall, Dst: regValue(l.rf.resultColor(sig)), Target: name, Args: args})
 	}
 	l.resetFacts()
-	return nil
+	return sig, nil
 }
 
 // maskOf reports whether one of registers a and b holds a mask and the
@@ -528,6 +834,9 @@ func (l *riscvLifter) inst(w uint32) error {
 	case riscvOpOpImm:
 		imm := rvImmI(w)
 		switch f3 := rvF3(w); {
+		case f3 == riscvF3ADD && imm == 0 && l.fm.Heap && rs1 == riscvS11:
+			// mv rd, s11 in an allocating module: the heap mark.
+			l.define(rd, Inst{Op: OpHeapMark})
 		case f3 == riscvF3ADD && imm == 0: // mv
 			a := l.reg(rs1)
 			fact, isSet := l.set[rs1]
@@ -545,6 +854,10 @@ func (l *riscvLifter) inst(w uint32) error {
 			case isAddr:
 				l.addr[rd] = addr
 			}
+		case f3 == riscvF3XOR && imm == 1 && l.feq[rs1] != [2]Value{}:
+			// feq.d's 0/1 inverted: IEEE's ne, true on unordered.
+			f := l.feq[rs1]
+			l.define(rd, Inst{Op: OpFNe, A: f[0], B: f[1]})
 		case f3 == riscvF3XOR && imm == 1 && l.set[rs1] != riscvSet{}:
 			// Inverting a comparison's 0/1.
 			fact := l.set[rs1]
@@ -572,6 +885,11 @@ func (l *riscvLifter) inst(w uint32) error {
 			if imm&63 == 3 && rd != riscvZero {
 				l.scaled[rd] = a
 			}
+		case f3 == riscvF3SRL && w>>26 == 0: // srli: (x >>s s) & (2^64−1 >>u s)
+			s := uint64(imm & 63)
+			t := l.newTemp()
+			l.emit(Inst{Op: OpSar, Dst: t, A: l.reg(rs1), B: immediate(s)})
+			l.define(rd, Inst{Op: OpAnd, A: t, B: immediate(^uint64(0) >> s)})
 		case f3 == riscvF3SRA && w>>26 == riscvF7SRA>>1: // srai
 			l.define(rd, Inst{Op: OpSar, A: l.reg(rs1), B: immediate(uint64(imm & 63))})
 		case f3 == riscvF3SLL && w>>20 == 0x600:
@@ -640,7 +958,7 @@ func (l *riscvLifter) inst(w uint32) error {
 				base, index = l.copyOf(l.reg(rs2)), l.scaled[rs1]
 			}
 			l.define(rd, Inst{Op: OpAdd, A: l.reg(rs1), B: l.reg(rs2)})
-			if rd != riscvZero {
+			if riscvAddrScratch(rd) {
 				l.addr[rd] = [2]Value{base, index}
 			}
 		case f7 == riscvF7Zicond && (f3 == riscvF3CzEqz || f3 == riscvF3CzNez):
@@ -670,14 +988,18 @@ func (l *riscvLifter) inst(w uint32) error {
 			t := l.newTemp()
 			l.emit(Inst{Op: OpShl, Dst: t, A: index, B: immediate(3)})
 			l.define(rd, Inst{Op: OpAdd, A: base, B: t})
-			if rd != riscvZero {
+			if riscvAddrScratch(rd) {
 				l.addr[rd] = [2]Value{base, index}
 			}
 		case f7 == 0 && f3 == riscvF3ADD:
 			a, b := l.copyOf(l.reg(rs1)), l.copyOf(l.reg(rs2))
 			l.define(rd, Inst{Op: OpAdd, A: a, B: b})
-			if rd != riscvZero {
+			if riscvAddrScratch(rd) {
 				l.sum[rd] = [2]Value{a, b}
+				// base + 8·k for a constant k: an element address.
+				if b.Kind == Immediate && int64(b.Imm)%8 == 0 {
+					l.addr[rd] = [2]Value{a, immediate(uint64(int64(b.Imm) / 8))}
+				}
 			}
 		default:
 			op, ok := riscvOps[f7<<3|f3]
@@ -722,14 +1044,22 @@ func (l *riscvLifter) inst(w uint32) error {
 		}
 		off := rvImmS(w)
 		if rs1 == riscvSP {
+			if l.storeOutgoing(off, l.reg(rs2)) {
+				return nil
+			}
 			loc, err := l.spOffset(off)
 			if err != nil {
 				return err
 			}
-			if loc.Kind != StackSlot {
+			switch {
+			case loc.Kind != StackSlot:
 				return fmt.Errorf("store to an incoming parameter")
+			case l.fm.Heap && rs2 == riscvS11:
+				// The arena pointer to a spill slot: the heap mark.
+				l.emit(Inst{Op: OpHeapMark, Dst: loc})
+			default:
+				l.emit(Inst{Op: OpMov, Dst: loc, A: l.reg(rs2)})
 			}
-			l.emit(Inst{Op: OpMov, Dst: loc, A: l.reg(rs2)})
 			return nil
 		}
 		at, err := l.element(rs1, off)
@@ -738,6 +1068,91 @@ func (l *riscvLifter) inst(w uint32) error {
 		}
 		l.emit(Inst{Op: OpStore, A: at[0], B: at[1], C: l.reg(rs2)})
 		return nil
+	case riscvOpLoadFP, riscvOpStoreFP:
+		return l.fpMemory(w)
+	case riscvOpFP:
+		return l.fp(w)
+	case riscvAMO:
+		// amoadd.d.aqrl rd, rs2, (t0): the atomic fetch-and-add.
+		if w != riscvRType(riscvAqRl, uint32(rs2), riscvT0, riscvF3D, uint32(rd), riscvAMO) {
+			return fmt.Errorf("unsupported atomic %#08x", w)
+		}
+		return l.atomic(rd, atomicAdd, l.reg(rs2))
 	}
 	return fmt.Errorf("unsupported instruction %#08x", w)
+}
+
+// fpMemory lifts fld and fsd: a spill slot at sp, else an element.
+func (l *riscvLifter) fpMemory(w uint32) error {
+	if rvF3(w) != riscvF3D {
+		return fmt.Errorf("unsupported floating-point access %#08x", w)
+	}
+	store := w&0x7f == riscvOpStoreFP
+	rs1 := rvRs1(w)
+	f, off := regValue(riscvF0+rvRd(w)), rvImmI(w)
+	if store {
+		f, off = regValue(riscvF0+rvRs2(w)), rvImmS(w)
+	}
+	if rs1 == riscvSP {
+		if store && l.storeOutgoing(off, f) {
+			return nil
+		}
+		loc, err := l.spOffset(off)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !store:
+			l.define(f.ID, Inst{Op: OpMov, A: loc})
+		case loc.Kind != StackSlot:
+			return fmt.Errorf("store to an incoming parameter")
+		default:
+			l.emit(Inst{Op: OpMov, Dst: loc, A: f})
+		}
+		return nil
+	}
+	at, err := l.element(rs1, off)
+	if err != nil {
+		return err
+	}
+	if store {
+		l.emit(Inst{Op: OpStore, A: at[0], B: at[1], C: f})
+		return nil
+	}
+	l.define(f.ID, Inst{Op: OpLoad, A: at[0], B: at[1]})
+	return nil
+}
+
+// fp lifts the D extension's moves, arithmetic (rounding to nearest,
+// ties to even, as MIR's binary64 operations), comparisons and the
+// conversion from an integer.
+func (l *riscvLifter) fp(w uint32) error {
+	rd, rs1, rs2 := rvRd(w), rvRs1(w), rvRs2(w)
+	f := func(r int) Value { return regValue(riscvF0 + r) }
+	f7, f3 := rvF7(w), rvF3(w)
+	switch {
+	case f7 == 0x79 && rs2 == 0 && f3 == 0: // fmv.d.x
+		l.define(riscvF0+rd, Inst{Op: OpMov, A: l.reg(rs1)})
+	case f7 == 0x71 && rs2 == 0 && f3 == 0: // fmv.x.d
+		l.define(rd, Inst{Op: OpMov, A: f(rs1)})
+	case f7 == 0x11 && f3 == 0 && rs1 == rs2: // fmv.d (fsgnj.d)
+		l.define(riscvF0+rd, Inst{Op: OpMov, A: f(rs1)})
+	case (f7 == 0x01 || f7 == 0x05 || f7 == 0x09 || f7 == 0x0d) && f3 == riscvRoundRNE:
+		op := map[uint32]Opcode{0x01: OpFAdd, 0x05: OpFSub, 0x09: OpFMul, 0x0d: OpFDiv}[f7]
+		l.define(riscvF0+rd, Inst{Op: op, A: f(rs1), B: f(rs2)})
+	case f7 == 0x2d && rs2 == 0 && f3 == riscvRoundRNE: // fsqrt.d
+		l.define(riscvF0+rd, Inst{Op: OpFSqrt, A: f(rs1)})
+	case f7 == 0x51 && f3 <= 2: // fle.d, flt.d, feq.d: false on unordered operands
+		op := [...]Opcode{OpFLe, OpFLt, OpFEq}[f3]
+		a, b := l.copyOf(f(rs1)), l.copyOf(f(rs2))
+		l.define(rd, Inst{Op: op, A: a, B: b})
+		if op == OpFEq && rd != riscvZero {
+			l.feq[rd] = [2]Value{a, b}
+		}
+	case f7 == 0x69 && rs2 == 2 && f3 == riscvRoundRNE: // fcvt.d.l
+		l.define(riscvF0+rd, Inst{Op: OpIntToFloat, A: l.reg(rs1)})
+	default:
+		return fmt.Errorf("unsupported floating-point instruction %#08x", w)
+	}
+	return nil
 }

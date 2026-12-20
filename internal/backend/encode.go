@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 )
 
@@ -43,6 +44,10 @@ func x86CondCode(c Cond) byte {
 		return 0xe
 	case CondGt:
 		return 0xf
+	case CondTestZ:
+		return 0x4
+	case CondTestNZ:
+		return 0x5
 	}
 	return 0x5
 }
@@ -91,11 +96,17 @@ type x86Fragment struct {
 }
 
 // x86Patch is a rel32 field at byte at: a call or jump to function target,
-// or (data) the rip-relative displacement of the constant target.
+// (data) the rip-relative displacement of the constant target, or (addr)
+// that of function target's code (OpFuncAddr). An indirect or device
+// patch is no field: the instruction at byte at is an OpCallIndirect's
+// call, with signature target, or a device access (FuncMap.MMIO).
 type x86Patch struct {
-	at     int
-	target string
-	data   bool
+	at       int
+	target   string
+	data     bool
+	addr     bool
+	indirect bool
+	device   bool
 }
 
 type x86FuncCode struct {
@@ -127,6 +138,26 @@ type FuncMap struct {
 	Heap        bool
 	Data        map[int]string
 	Calls       map[int]ExternCall
+	// Funcs maps the field of each function address the code takes
+	// (OpFuncAddr) to the function, Indirect the start of each indirect
+	// call (OpCallIndirect) to its signature text.
+	Funcs    map[int]string
+	Indirect map[int]string
+	// MMIO marks the start of each device access instruction (OpMMIORead,
+	// OpMMIOWrite and an OpFence ordering them): on some targets the
+	// same load, store or fence as ordinary memory's, which the lifters
+	// read as the device operation where it is marked. Either reading is
+	// the instruction's semantics, and the lifted operation is proved
+	// equal to the MIR's, so a wrong mark only fails the proof.
+	MMIO map[int]bool
+	// Vectors are the function's OpVector instructions (validateMachine
+	// sets them from its MIR): the candidates whose encodings the
+	// lifters' vector axioms match exactly.
+	Vectors []Inst
+	// bpf lists an eBPF function's std::bpf runtime calls in code order
+	// (encodeBPFModule): the candidates whose expansions the eBPF
+	// lifter's helper axioms match exactly (mclift_bpf.go).
+	bpf *bpfLiftContext
 }
 
 // ExternCall is a call to a function another object defines.
@@ -173,7 +204,8 @@ func EncodeObject(m *Module) (*Object, error) {
 	case RISCV64:
 		obj.Text, obj.Funcs, obj.Relocs, obj.Debug, obj.Lines, err = encodeRiscv64Module(m)
 	case BPF:
-		obj.Text, obj.Funcs, err = encodeBPFModule(m)
+		obj.BPF = m.BPF
+		obj.Text, obj.Funcs, obj.Relocs, obj.Debug, obj.Lines, err = encodeBPFModule(m)
 	case WASM32:
 		obj.Text, err = encodeWasmModule(m, false)
 	case WASM64:
@@ -238,6 +270,14 @@ func encodeX86Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []Line
 		base := starts[f.name]
 		for _, p := range f.patches {
 			at := base + p.at
+			if p.indirect {
+				maps[fi].markIndirect(at, p.target)
+				continue
+			}
+			if p.device {
+				maps[fi].markMMIO(at)
+				continue
+			}
 			if p.data {
 				if !m.linkData(p.target) {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: %s: unknown constant %q", f.name, p.target)
@@ -251,13 +291,23 @@ func encodeX86Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []Line
 				maps[fi].Data[at] = p.target
 				continue
 			}
+			if p.addr {
+				if maps[fi].Funcs == nil {
+					maps[fi].Funcs = map[int]string{}
+				}
+				maps[fi].Funcs[at] = p.target
+			}
 			target, ok := starts[p.target]
 			if !ok {
 				sig, ok := m.External[p.target]
 				if !ok {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: %s: call to unknown function %q", f.name, p.target)
 				}
-				relocs = append(relocs, Reloc{Offset: at, Kind: RelocX86PLT32, Symbol: p.target, Addend: -4})
+				if p.addr {
+					relocs = append(relocs, Reloc{Offset: at, Kind: RelocX86PC32, Symbol: sig.linkSymbol(p.target), Addend: -4})
+					continue
+				}
+				relocs = append(relocs, Reloc{Offset: at, Kind: RelocX86PLT32, Symbol: sig.linkSymbol(p.target), Addend: -4})
 				if maps[fi].Calls == nil {
 					maps[fi].Calls = map[int]ExternCall{}
 				}
@@ -283,6 +333,7 @@ type x86Encoder struct {
 	// arena's start (R13 points at it).
 	profileBytes int
 	freestanding bool // no operating system (sys.go)
+	threadAreas  bool // spawn gives the child a TLS area (concurrency.go)
 	// flush: the function's exits write the pending output first.
 	flush bool
 	// landingPad: the function is exported, so foreign code may branch to
@@ -291,10 +342,14 @@ type x86Encoder struct {
 	sigs       map[string]Signature // every callee's calling convention
 	saved      []int                // callee-saved registers pushed by the prologue
 	frame      int                  // bytes reserved below the pushes
-	slotBase   int32                // displacement of spill slot 0 from rsp
-	code       []byte
-	calls      []x86Patch
-	nextLabel  string
+	// popBytes are the stack parameters the function pops on return
+	// (regFile.popped): its CFA is rsp + 8 + popBytes at entry, the
+	// caller's rsp once it has returned.
+	popBytes  int
+	slotBase  int32 // displacement of spill slot 0 from rsp
+	code      []byte
+	calls     []x86Patch
+	nextLabel string
 	// frags holds the finished fragments of the function and frag the
 	// one being emitted; a checked operation ends a fragment with its jo.
 	frags        []x86Fragment
@@ -303,10 +358,46 @@ type x86Encoder struct {
 	dbg          x86Debug
 }
 
+// tailJump reports whether b ends in a tail call (TailCall) fn makes as a
+// jump: every one but a call of C code, or by a function C calls, whose
+// arena handover runs around the call, and the entry's, which never
+// returns.
+func tailJump(fn *Function, isEntry bool, sigs map[string]Signature, b *Block) bool {
+	t := TailCall(b)
+	if t == nil || isEntry || fn.C != nil {
+		return false
+	}
+	sig, _ := callSig(sigs, t)
+	return sig.C == nil
+}
+
+// overwritesLink reports whether fn makes a call that returns into it,
+// overwriting the link register (AArch64 x30, RISC-V ra) its own return
+// needs: every call but a tail jump, which leaves the register to the
+// callee, and in freestanding code the startup object's write
+// (freestanding.go). The calls of the trap exits (output flush, halt)
+// never return.
+func overwritesLink(fn *Function, isEntry, freestanding bool, sigs map[string]Signature) bool {
+	for bi := range fn.Blocks {
+		b := &fn.Blocks[bi]
+		for ii := range b.Insts {
+			switch op := b.Insts[ii].Op; {
+			case isCall(op):
+				if ii != len(b.Insts)-1 || !tailJump(fn, isEntry, sigs, b) {
+					return true
+				}
+			case op == OpSys && freestanding:
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func functionHasCalls(fn *Function) bool {
 	for _, b := range fn.Blocks {
 		for _, inst := range b.Insts {
-			if inst.Op == OpCall || inst.Op == OpSpawn || inst.Op == OpJoin {
+			if isCall(inst.Op) || inst.Op == OpSpawn || inst.Op == OpJoin {
 				return true // no red zone: these push or call
 			}
 		}
@@ -315,13 +406,18 @@ func functionHasCalls(fn *Function) bool {
 }
 
 // outgoingBytes is the outgoing stack-argument area fn's calls need: the
-// most stack words any callee's signature takes (regFile.argLocs).
+// most stack words any callee's signature takes (regFile.argLocs), the
+// even count a HILANG callee pops (regFile.popped) included, so a tail
+// call's stack arguments fit below the frame's top.
 func outgoingBytes(fn *Function, rf *regFile, sigs map[string]Signature) int {
 	n := 0
 	for _, b := range fn.Blocks {
 		for _, inst := range b.Insts {
-			if inst.Op == OpCall {
-				n = max(n, rf.stackArgs(sigs[inst.Target].Params))
+			if !isCall(inst.Op) {
+				continue
+			}
+			if sig, ok := callSig(sigs, &inst); ok {
+				n = max(n, rf.stackArgs(sig), rf.popped(sig))
 			}
 		}
 	}
@@ -354,8 +450,14 @@ func frameFor(fn *Function, sigs map[string]Signature) int {
 
 func encodeX86Function(fn *Function, isEntry bool, env moduleEnv) (x86FuncCode, error) {
 	e := &x86Encoder{fn: fn, isEntry: isEntry, cpu: env.cpu, heap: env.heap, profileBytes: env.profileBytes,
-		freestanding: env.freestanding, sigs: env.sigs, landingPad: env.cpu.Has(FeatureIBT) && env.exports[fn.Name],
-		flush: env.flush && !isRuntimeFunction(fn.Name)}
+		freestanding: env.freestanding, sigs: env.sigs, landingPad: env.cpu.Has(FeatureIBT) && env.indirect[fn.Name],
+		flush: env.flush && !isRuntimeFunction(fn.Name), threadAreas: env.threadAreas}
+	if !isEntry {
+		e.popBytes = 8 * x86RegFile.popped(fn.Signature())
+		if e.popBytes > 0xffff {
+			return x86FuncCode{}, fmt.Errorf("backend: %s: %d bytes of stack parameters exceed what ret pops (65535)", fn.Name, e.popBytes)
+		}
+	}
 	spill := spillBytes(fn)
 	calls := functionHasCalls(fn)
 	if !isEntry {
@@ -374,6 +476,15 @@ func encodeX86Function(fn *Function, isEntry bool, env moduleEnv) (x86FuncCode, 
 		for _, r := range []int{x86RBX, x86RBP, x86R12, x86R13, x86R14, x86R15} {
 			if used&(1<<uint(r)) != 0 {
 				e.saved = append(e.saved, r)
+			}
+		}
+		if fn.C != nil {
+			// C's caller keeps its values in the registers HILANG
+			// reserves for the arena (cabi_x86.go).
+			for _, r := range e.arenaRegs() {
+				if !slices.Contains(e.saved, r) {
+					e.saved = append(e.saved, r)
+				}
 			}
 		}
 	}
@@ -429,14 +540,18 @@ func encodeX86Function(fn *Function, isEntry bool, env moduleEnv) (x86FuncCode, 
 		}
 		blockFrag[bi] = len(e.frags)
 		e.frag = x86Fragment{label: blk.Label}
-		for _, p := range c.pred[bi] {
-			// A block reached by a backward branch inside a loop starts a hot
-			// loop iteration: align it for the decoder.
-			if p >= bi && c.loopOf[bi] >= 0 && !blk.Cold {
-				e.frag.align = true
+		// A block a back edge of its loop reaches by a backward branch starts
+		// a hot loop iteration: align it for the decoder, unless a block of
+		// the loop falls through into it, which would execute the padding
+		// every iteration.
+		if l := c.loopOf[bi]; l >= 0 && !blk.Cold && !(bi > 0 && c.inLoop(l, bi-1) && slices.Contains(c.pred[bi], bi-1)) {
+			for _, p := range c.pred[bi] {
+				if p >= bi && c.inLoop(l, p) {
+					e.frag.align = true
+				}
 			}
 		}
-		tail := !isEntry && e.isTailCall(blk)
+		tail := tailJump(e.fn, e.isEntry, e.sigs, blk)
 		for ii := 0; ii < len(blk.Insts); ii++ {
 			inst := &blk.Insts[ii]
 			if bi == 0 && inst.Op == OpLoadParam {
@@ -627,7 +742,8 @@ func relaxAndLink(frags []x86Fragment) ([]byte, []x86Patch, []int, error) {
 		fragStarts[i] = base
 		out = append(out, f.body...)
 		for _, p := range f.calls {
-			patches = append(patches, x86Patch{at: base + p.at, target: p.target, data: p.data})
+			p.at += base
+			patches = append(patches, p)
 		}
 		for j := range f.jumps {
 			jp := &f.jumps[j]
@@ -863,11 +979,22 @@ const (
 
 // lea emits dst = base + index*scale + disp for register operands.
 func (e *x86Encoder) lea(dst, base, index int, scale byte, disp int32) {
+	e.memInst(0x8d, dst, base, index, scale, disp)
+}
+
+// memInst emits a 64-bit instruction with one opcode byte op (after a
+// 0x0f escape when op > 0xff) whose ModRM reg field is reg and whose
+// memory operand is [base + scale·index + disp] (no index when index < 0).
+func (e *x86Encoder) memInst(op uint16, reg, base, index int, scale byte, disp int32) {
 	rexIndex := 0
 	if index >= 0 {
 		rexIndex = index
 	}
-	e.emit(rexByte(true, dst, rexIndex, base), 0x8d)
+	e.emit(rexByte(true, reg, rexIndex, base))
+	if op > 0xff {
+		e.emit(byte(op >> 8))
+	}
+	e.emit(byte(op))
 	mod := byte(0x80)
 	switch {
 	case disp == 0 && base&7 != x86RBP:
@@ -876,13 +1003,13 @@ func (e *x86Encoder) lea(dst, base, index int, scale byte, disp int32) {
 		mod = 0x40
 	}
 	if index < 0 && base&7 != x86RSP {
-		e.emit(mod | byte(dst&7)<<3 | byte(base&7))
+		e.emit(mod | byte(reg&7)<<3 | byte(base&7))
 	} else {
 		idx := byte(4) // no index
 		if index >= 0 {
 			idx = byte(index & 7)
 		}
-		e.emit(mod|byte(dst&7)<<3|4, scaleBits(scale)<<6|idx<<3|byte(base&7))
+		e.emit(mod|byte(reg&7)<<3|4, scaleBits(scale)<<6|idx<<3|byte(base&7))
 	}
 	switch mod {
 	case 0x40:
@@ -919,9 +1046,32 @@ func (e *x86Encoder) compare(a, b x86Operand) {
 	e.alu(aluCmp, a, b)
 }
 
+// testBits emits `test a, b`: the flags of a & b, which it does not
+// write. a must not be an immediate.
+func (e *x86Encoder) testBits(a, b x86Operand) {
+	switch {
+	case b.kind == x86Imm && fitsInt32(b.imm):
+		e.rm(true, []byte{0xf7}, 0, a)
+		e.emit32(uint32(b.imm))
+	case b.kind == x86Reg:
+		e.rm(true, []byte{0x85}, b.reg, a)
+	case a.kind == x86Reg && b.kind == x86Mem:
+		e.rm(true, []byte{0x85}, a.reg, b)
+	default:
+		e.rm(true, []byte{0x85}, e.inReg(b, x86R11), a)
+	}
+}
+
 // --- instructions -----------------------------------------------------------
 
 func (e *x86Encoder) prologue() error {
+	p := int64(e.popBytes)
+	if p > 0 {
+		// The CFA is the caller's rsp after the return, which pops the
+		// stack parameters: the return address lies p below it.
+		e.cfi(CFIDefCFAOffset, 0, 8+p)
+		e.cfi(CFIOffset, x86DwarfRA, -(8 + p))
+	}
 	if e.landingPad {
 		e.emit(x86Endbr64...)
 	}
@@ -931,15 +1081,18 @@ func (e *x86Encoder) prologue() error {
 		}
 		e.emit(0x50 | byte(r&7))
 		if !e.isEntry {
-			e.cfi(CFIDefCFAOffset, 0, int64(16+8*i))
-			e.cfi(CFIOffset, x86DwarfReg[r], -int64(16+8*i))
+			e.cfi(CFIDefCFAOffset, 0, int64(16+8*i)+p)
+			e.cfi(CFIOffset, x86DwarfReg[r], -int64(16+8*i)-p)
 		}
 	}
 	if e.frame > 0 {
 		e.alu(aluSub, xreg(x86RSP), ximm(uint64(e.frame)))
 		if !e.isEntry {
-			e.cfi(CFIDefCFAOffset, 0, int64(8+8*len(e.saved)+e.frame))
+			e.cfi(CFIDefCFAOffset, 0, e.cfaOffset())
 		}
+	}
+	if e.fn.C != nil {
+		e.cEnter()
 	}
 	if e.isEntry && !e.freestanding {
 		e.installStackGuard()
@@ -956,7 +1109,7 @@ func (e *x86Encoder) prologue() error {
 	// all move to their allocated locations as one parallel copy.
 	var moves []x86Move
 	var buf [16]int
-	locs := x86RegFile.argLocs(buf[:0], e.fn.Params)
+	locs := x86RegFile.argLocs(buf[:0], e.fn.Signature())
 	for _, inst := range e.fn.Blocks[0].Insts {
 		if inst.Op != OpLoadParam {
 			break
@@ -979,14 +1132,18 @@ func (e *x86Encoder) prologue() error {
 
 func (e *x86Encoder) epilogue() {
 	e.dbg.epilogues = append(e.dbg.epilogues, e.mark())
+	if e.fn.C != nil {
+		e.cLeave()
+	}
 	unwound := !e.isEntry && (e.frame > 0 || len(e.saved) > 0)
 	if unwound {
 		e.cfi(CFIRemember, 0, 0)
 	}
+	p := int64(e.popBytes)
 	if e.frame > 0 {
 		e.alu(aluAdd, xreg(x86RSP), ximm(uint64(e.frame)))
 		if unwound {
-			e.cfi(CFIDefCFAOffset, 0, int64(8+8*len(e.saved)))
+			e.cfi(CFIDefCFAOffset, 0, int64(8+8*len(e.saved))+p)
 		}
 	}
 	for i := len(e.saved) - 1; i >= 0; i-- {
@@ -996,7 +1153,7 @@ func (e *x86Encoder) epilogue() {
 		}
 		e.emit(0x58 | byte(r&7))
 		if unwound {
-			e.cfi(CFIDefCFAOffset, 0, int64(8+8*i))
+			e.cfi(CFIDefCFAOffset, 0, int64(8+8*i)+p)
 		}
 	}
 }
@@ -1006,6 +1163,37 @@ func (e *x86Encoder) epilogue() {
 func (e *x86Encoder) leave() {
 	if !e.isEntry && (e.frame > 0 || len(e.saved) > 0) {
 		e.cfi(CFIRestoreState, 0, 0)
+	}
+}
+
+// cfaOffset is the CFA's distance above rsp in the function's body.
+func (e *x86Encoder) cfaOffset() int64 {
+	return int64(8 + 8*len(e.saved) + e.frame + e.popBytes)
+}
+
+// ret returns, popping the function's stack parameters.
+func (e *x86Encoder) ret() {
+	if e.popBytes == 0 {
+		e.emit(0xc3)
+		return
+	}
+	e.emit(0xc2) // ret imm16
+	e.code = binary.LittleEndian.AppendUint16(e.code, uint16(e.popBytes))
+}
+
+// popped re-reserves the outgoing stack words a callee of signature sig
+// popped on its return: the frame keeps its size between calls.
+func (e *x86Encoder) popped(sig Signature) {
+	pops := 8 * x86RegFile.popped(sig)
+	if pops == 0 {
+		return
+	}
+	if !e.isEntry {
+		e.cfi(CFIDefCFAOffset, 0, e.cfaOffset()-int64(pops))
+	}
+	e.alu(aluSub, xreg(x86RSP), ximm(uint64(pops)))
+	if !e.isEntry {
+		e.cfi(CFIDefCFAOffset, 0, e.cfaOffset())
 	}
 }
 
@@ -1142,16 +1330,18 @@ func (e *x86Encoder) instruction(inst *Inst) error {
 	case OpAlloc:
 		return e.alloc(dst, a)
 	case OpLoad:
-		if err := e.memAddr(a, b); err != nil {
+		base, index, disp, err := e.element(a, b)
+		if err != nil {
 			return err
 		}
 		switch dst.kind {
 		case x86Reg:
-			e.loadR10(dst.reg)
+			e.memInst(0x8b, dst.reg, base, index, 8, disp) // mov r, [elem]
 		case x86XMM:
-			e.emit(0x66, rexByte(true, dst.reg, 0, x86R10), 0x0f, 0x6e, byte(dst.reg&7)<<3|byte(x86R10&7)) // movq xmm, [r10]
+			e.emit(0x66)
+			e.memInst(0x0f6e, dst.reg, base, index, 8, disp) // movq xmm, [elem]
 		default:
-			e.loadR10(x86R11)
+			e.memInst(0x8b, x86R11, base, index, 8, disp)
 			e.move(dst, xreg(x86R11))
 		}
 	case OpStore:
@@ -1159,10 +1349,28 @@ func (e *x86Encoder) instruction(inst *Inst) error {
 		if err != nil {
 			return err
 		}
-		if err := e.memAddr(a, b); err != nil {
+		if b.kind == x86Mem {
+			// The index and a non-register value would both need R11.
+			if err := e.memAddr(a, b); err != nil {
+				return err
+			}
+			e.storeR10(c)
+			break
+		}
+		base, index, disp, err := e.element(a, b)
+		if err != nil {
 			return err
 		}
-		e.storeR10(c)
+		switch {
+		case c.kind == x86XMM:
+			e.emit(0x66)
+			e.memInst(0x0f7e, c.reg, base, index, 8, disp) // movq [elem], xmm
+		case c.kind == x86Imm && fitsInt32(c.imm):
+			e.memInst(0xc7, 0, base, index, 8, disp) // mov qword [elem], imm32
+			e.emit32(uint32(c.imm))
+		default:
+			e.memInst(0x89, e.inReg(c, x86R11), base, index, 8, disp) // mov [elem], r
+		}
 	case OpStoreByte:
 		c, err := e.operand(inst.C)
 		if err != nil {
@@ -1198,7 +1406,22 @@ func (e *x86Encoder) instruction(inst *Inst) error {
 	case OpJoin:
 		return e.join(inst, dst)
 	case OpFence:
-		e.emit(0x0f, 0xae, 0xf0) // mfence
+		if inst.Target == fenceIO {
+			e.calls = append(e.calls, x86Patch{at: len(e.code), device: true})
+		}
+		e.emit(0x0f, 0xae, 0xf0) // mfence (device accesses too: x86 orders uncached memory)
+	case OpFuncAddr:
+		e.funcAddr(inst, dst)
+	case OpCallIndirect:
+		return e.callIndirect(inst, dst)
+	case OpMMIORead:
+		e.mmioRead(inst, dst, a)
+	case OpMMIOWrite:
+		c, err := e.operand(inst.C)
+		if err != nil {
+			return err
+		}
+		e.mmioWrite(inst, a, c)
 	case OpPrefetch:
 		if b.kind == x86Imm && int64(b.imm)*8 != int64(int32(int64(b.imm)*8)) {
 			return nil // a constant address past any array: nothing to fetch
@@ -1473,41 +1696,106 @@ func (e *x86Encoder) scaledAdd(shl, add *Inst) bool {
 	return true
 }
 
-// isTailCall reports whether a block ends by returning the result of its
-// last instruction, a call whose arguments all travel in registers and
-// whose result is returned in the caller's result register. Such a call
-// becomes a jump that reuses the caller's return address (sibling-call
-// optimization).
-func (e *x86Encoder) isTailCall(b *Block) bool {
-	n := len(b.Insts)
-	if n == 0 || b.Term.Kind != TermReturn {
-		return false
-	}
-	last := &b.Insts[n-1]
-	if last.Op != OpCall || last.Dst.Kind == NoValue || b.Term.Value != last.Dst {
-		return false
-	}
-	sig := e.sigs[last.Target]
-	return sig.Result == e.fn.Result && x86RegFile.stackArgs(sig.Params) == 0
-}
-
-// tailCall moves the arguments into place, tears the frame down and jumps.
+// tailCall makes the tail call inst a jump: the arguments are placed as
+// for a call, the frame is torn down and the callee entered with this
+// function's return address, so it returns to this function's caller.
+// Without stack arguments on either side that is the epilogue and jmp.
+// Otherwise tailShuffle moves the callee's stack arguments to end where
+// this function's stack parameters end (both pop theirs: the caller
+// finds rsp where it expects it), the return address below them.
 func (e *x86Encoder) tailCall(inst *Inst) error {
-	if err := e.callArguments(inst); err != nil {
+	sig, ok := callSig(e.sigs, inst)
+	if !ok || len(sig.Params) != len(inst.Args) {
+		return fmt.Errorf("call to %q does not match its signature", inst.Target)
+	}
+	if sig.Result != e.fn.Result {
+		return fmt.Errorf("the tail call of %q returns its result in another register class", inst.Target)
+	}
+	var code x86Operand
+	if inst.Op == OpCallIndirect {
+		var err error
+		if code, err = e.operand(inst.A); err != nil {
+			return err
+		}
+		if code.kind != x86Reg && code.kind != x86Mem {
+			return fmt.Errorf("indirect tail call through %s", inst.A)
+		}
+	}
+	if err := e.placeArguments(inst, sig); err != nil {
 		return err
 	}
-	e.epilogue()
-	e.emit(0xe9)
-	e.calls = append(e.calls, x86Patch{at: len(e.code), target: inst.Target})
-	e.emit32(0)
-	e.leave()
+	if inst.Op == OpCallIndirect {
+		// The epilogue restores the callee-saved registers and frees
+		// the spill slots, either of which may hold the code address:
+		// RAX, neither an argument register nor saved, keeps it.
+		e.move(xreg(x86RAX), code)
+	}
+	pops := 8 * x86RegFile.popped(sig)
+	shuffled := e.popBytes != 0 || pops != 0
+	if shuffled {
+		e.tailShuffle(x86RegFile.stackArgs(sig), pops)
+	} else {
+		e.epilogue()
+	}
+	if inst.Op == OpCallIndirect {
+		e.calls = append(e.calls, x86Patch{at: len(e.code), target: inst.Target, indirect: true})
+		e.rm(false, []byte{0xff}, 4, xreg(x86RAX)) // jmp rax
+	} else {
+		e.emit(0xe9)
+		e.calls = append(e.calls, x86Patch{at: len(e.code), target: inst.Target})
+		e.emit32(0)
+	}
+	if shuffled {
+		e.cfi(CFIRestoreState, 0, 0)
+	} else {
+		e.leave()
+	}
 	return nil
 }
 
-// selectValue emits dst = (a cond b) ? c : d with CMP and CMOVcc. The compare
-// comes first (it may use R11); immediates are then loaded with flag-safe
-// moves, and the result is built in dst's register (or R10 for a spill slot)
-// so that every input is read before dst is written.
+// tailShuffle tears the frame down for a tail call whose callee pops
+// pops bytes of stack arguments, words of them its parameters, which
+// placeArguments stored in the outgoing area; this function pops
+// popBytes. The callee's rsp lies shift above rsp, so its return address
+// is at [rsp + shift] and its stack word j at [rsp + shift + 8 + 8j]:
+//
+//	mov r11, [rsp + s]                    ; the return address
+//	mov reg, [rsp + frame + 8k]           ; each saved register
+//	mov r10, [rsp + 8j]                   ; j = words−1 … 0
+//	mov [rsp + shift + 8 + 8j], r10
+//	mov [rsp + shift], r11
+//	add rsp, shift
+//
+// with s = frame + 8·saved and shift = s + popBytes − pops, at least 8
+// more than its stack arguments reach: the frame's outgoing area holds
+// pops bytes. Each word moves up, so copying from the top down never
+// overwrites one not yet copied, and nothing is written below rsp.
+func (e *x86Encoder) tailShuffle(words, pops int) {
+	e.dbg.epilogues = append(e.dbg.epilogues, e.mark())
+	s := e.frame + 8*len(e.saved)
+	shift := s + e.popBytes - pops
+	mem := func(disp int) x86Operand { return x86Operand{kind: x86Mem, disp: int32(disp)} }
+	e.cfi(CFIRemember, 0, 0)
+	e.rm(true, []byte{0x8b}, x86R11, mem(s))
+	e.cfi(CFIRegister, x86DwarfRA, int64(x86DwarfReg[x86R11]))
+	for i, r := range e.saved {
+		e.rm(true, []byte{0x8b}, r, mem(e.frame+8*(len(e.saved)-1-i)))
+		e.cfi(CFISameValue, x86DwarfReg[r], 0)
+	}
+	for j := words - 1; j >= 0; j-- {
+		e.rm(true, []byte{0x8b}, x86R10, mem(8*j))
+		e.rm(true, []byte{0x89}, x86R10, mem(shift+8+8*j))
+	}
+	e.rm(true, []byte{0x89}, x86R11, mem(shift))
+	e.cfi(CFIOffset, x86DwarfRA, -int64(8+pops))
+	e.alu(aluAdd, xreg(x86RSP), ximm(uint64(shift)))
+	e.cfi(CFIDefCFAOffset, 0, int64(8+pops))
+}
+
+// selectValue emits dst = (a cond b) ? c : d with CMP (TEST for a bit test)
+// and CMOVcc. The compare comes first (it may use R11); immediates are then
+// loaded with flag-safe moves, and the result is built in dst's register (or
+// R10 for a spill slot) so that every input is read before dst is written.
 func (e *x86Encoder) selectValue(cond Cond, dst, a, b, c, d x86Operand) {
 	if cond == CondNZ {
 		b = ximm(0)
@@ -1523,9 +1811,12 @@ func (e *x86Encoder) selectValue(cond Cond, dst, a, b, c, d x86Operand) {
 	if a.kind == x86Imm {
 		a, b, cond = b, a, cond.Swapped()
 	}
-	if a.kind == x86Mem && b.kind == x86Imm && b.imm == 0 {
+	switch {
+	case cond == CondTestZ || cond == CondTestNZ:
+		e.testBits(a, b)
+	case a.kind == x86Mem && b.kind == x86Imm && b.imm == 0:
 		e.alu(aluCmp, a, b)
-	} else {
+	default:
 		e.compare(a, b)
 	}
 	r := x86R10
@@ -1564,10 +1855,18 @@ func (e *x86Encoder) call(inst *Inst, dst x86Operand) error {
 	if err := e.callArguments(inst); err != nil {
 		return err
 	}
+	sig := e.sigs[inst.Target]
+	if sig.C != nil {
+		e.cCallBefore(sig)
+	}
 	e.emit(0xe8)
 	e.calls = append(e.calls, x86Patch{at: len(e.code), target: inst.Target})
 	e.emit32(0)
-	result, _ := e.operand(regValue(x86RegFile.resultColor(e.sigs[inst.Target].Result)))
+	if sig.C != nil {
+		e.cCallAfter(sig)
+	}
+	e.popped(sig)
+	result, _ := e.operand(regValue(x86RegFile.resultColor(sig)))
 	e.move(dst, result)
 	return nil
 }
@@ -1577,11 +1876,19 @@ func (e *x86Encoder) callArguments(inst *Inst) error {
 		return fmt.Errorf("call without target")
 	}
 	sig, ok := e.sigs[inst.Target]
-	if !ok || len(sig.Params) != len(inst.Args) {
+	if !ok {
+		return fmt.Errorf("call to %q does not match its signature", inst.Target)
+	}
+	return e.placeArguments(inst, sig)
+}
+
+// placeArguments moves inst's arguments where signature sig takes them.
+func (e *x86Encoder) placeArguments(inst *Inst, sig Signature) error {
+	if len(sig.Params) != len(inst.Args) {
 		return fmt.Errorf("call to %q does not match its signature", inst.Target)
 	}
 	var buf [16]int
-	locs := x86RegFile.argLocs(buf[:0], sig.Params)
+	locs := x86RegFile.argLocs(buf[:0], sig)
 	// Stack arguments go to the outgoing area first: storing them reads
 	// only their sources and the R10 scratch register.
 	for i, loc := range locs {
@@ -1625,10 +1932,10 @@ func (e *x86Encoder) terminator(t *Term) ([]x86Jump, error) {
 		if err != nil {
 			return nil, err
 		}
-		result, _ := e.operand(regValue(x86RegFile.resultColor(e.fn.Result)))
+		result, _ := e.operand(regValue(x86RegFile.resultColor(e.fn.Signature())))
 		e.move(result, v)
 		e.epilogue()
-		e.emit(0xc3)
+		e.ret()
 		e.leave()
 		return nil, nil
 	case TermExit:
@@ -1669,9 +1976,12 @@ func (e *x86Encoder) terminator(t *Term) ([]x86Jump, error) {
 		if a.kind == x86Imm {
 			a, b, cond = b, a, cond.Swapped()
 		}
-		if a.kind == x86Mem && b.kind == x86Imm && b.imm == 0 {
+		switch {
+		case cond == CondTestZ || cond == CondTestNZ:
+			e.testBits(a, b)
+		case a.kind == x86Mem && b.kind == x86Imm && b.imm == 0:
 			e.alu(aluCmp, a, b)
-		} else {
+		default:
 			e.compare(a, b)
 		}
 		cc := x86CondCode(cond)
@@ -1859,9 +2169,20 @@ func (e *x86Encoder) memAddr(base, index x86Operand) error {
 	return nil
 }
 
-// loadR10 emits mov r, [r10].
-func (e *x86Encoder) loadR10(r int) {
-	e.emit(rexByte(true, r, 0, x86R10), 0x8b, byte(r&7)<<3|byte(x86R10&7))
+// element puts the operands of the word index of the block at base in
+// registers for a memory operand [base + 8·index + disp]: base in R10 and
+// index in R11 unless they are registers; a constant index is the
+// displacement (index −1).
+func (e *x86Encoder) element(base, index x86Operand) (b, i int, disp int32, err error) {
+	b = e.inReg(base, x86R10)
+	if index.kind == x86Imm {
+		d := int64(index.imm) * 8
+		if d != int64(int32(d)) {
+			return 0, 0, 0, fmt.Errorf("array offset %d out of range", int64(index.imm))
+		}
+		return b, -1, int32(d), nil
+	}
+	return b, e.inReg(index, x86R11), 0, nil
 }
 
 // storeR10 emits mov [r10], v.
@@ -1918,9 +2239,11 @@ func (e *x86Encoder) alloc(dst, words x86Operand) error {
 // vector encodes OpVector with SSE2, two 64-bit lanes per iteration,
 // counting the byte offset in R10 down from 8·count to 0; bases that are
 // not in registers are reloaded into R11 for each access. XMM0/XMM1 hold
-// the source lanes, XMM2 the broadcast scalar, XMM3/XMM4 results.
+// the source lanes, XMM2 the broadcast scalar, XMM8–XMM15 the other
+// broadcast invariants (vectorArgs), XMM3/XMM4 results. An ordered fold
+// runs forward instead (vectorFold).
 func (e *x86Encoder) vector(inst *Inst) error {
-	kind, steps, err := decodeProgram(inst.Target)
+	kind, steps, strides, err := decodeStridedProgram(inst.Target)
 	if err != nil {
 		return err
 	}
@@ -1941,14 +2264,29 @@ func (e *x86Encoder) vector(inst *Inst) error {
 	if err != nil {
 		return err
 	}
+	others := []x86Operand{dst, src2}
+	if strides != unitStrides {
+		// ymm15 holds a strided source's lane offsets (vectorAVX2).
+		others = append(others, x86Operand{kind: x86XMM, reg: 15})
+	}
+	args, err := e.vectorArgs(inst.Args, others...)
+	if err != nil {
+		return err
+	}
 	usesC := kind == "fill"
 	usesY := false
 	for _, st := range steps {
 		usesC = usesC || st.a == "c" || st.b == "c"
 		usesY = usesY || st.a == "y" || st.b == "y"
 	}
+	if fd := fold(kind); fd != "" {
+		return e.vectorFold(inst, fd, steps, args, dst, src1, src2, count, usesC, usesY)
+	}
 	if e.cpu.Has(FeatureAVX2) {
-		return e.vectorAVX2(inst, kind, steps, dst, src1, src2, count, usesC, usesY)
+		return e.vectorAVX2(inst, kind, steps, strides, args, dst, src1, src2, count, usesC, usesY)
+	}
+	if strides != unitStrides {
+		return fmt.Errorf("vector %q: strided sources need AVX2 gathers", inst.Target)
 	}
 	// A reduction accumulates in XMM5, starting from its identity.
 	red := reduction(kind)
@@ -2000,37 +2338,8 @@ func (e *x86Encoder) vector(inst *Inst) error {
 	case "copy":
 		result = 0
 	default:
-		reg := map[string]int{"x": 0, "y": 1, "c": 2}
-		tmp := 3
-		for _, st := range steps {
-			e.emit(0x66, 0x0f, 0x6f, 0xc0|byte(tmp)<<3|byte(reg[st.a])) // movdqa tmp, a
-			switch st.op.name {
-			case "shl":
-				e.emit(0x66, 0x0f, 0x73, 0xf0|byte(tmp), byte(st.op.shift)) // psllq tmp, imm
-			case "mul":
-				// a·b mod 2^64 = lo·lo + ((hi(a)·lo(b) + hi(b)·lo(a)) << 32),
-				// each partial product by pmuludq, in XMM6/XMM7.
-				a, b := byte(reg[st.a]), byte(reg[st.b])
-				e.emit(0x66, 0x0f, 0x6f, 0xc0|6<<3|a)         // movdqa xmm6, a
-				e.emit(0x66, 0x0f, 0x73, 0xd0|6, 32)          // psrlq xmm6, 32
-				e.emit(0x66, 0x0f, 0xf4, 0xc0|6<<3|b)         // pmuludq xmm6, b
-				e.emit(0x66, 0x0f, 0x6f, 0xc0|7<<3|b)         // movdqa xmm7, b
-				e.emit(0x66, 0x0f, 0x73, 0xd0|7, 32)          // psrlq xmm7, 32
-				e.emit(0x66, 0x0f, 0xf4, 0xc0|7<<3|a)         // pmuludq xmm7, a
-				e.emit(0x66, 0x0f, 0xd4, 0xc0|6<<3|7)         // paddq xmm6, xmm7
-				e.emit(0x66, 0x0f, 0x73, 0xf0|6, 32)          // psllq xmm6, 32
-				e.emit(0x66, 0x0f, 0xf4, 0xc0|byte(tmp)<<3|b) // pmuludq tmp, b (tmp = a)
-				e.emit(0x66, 0x0f, 0xd4, 0xc0|byte(tmp)<<3|6) // paddq tmp, xmm6
-			default:
-				opc := map[string]byte{"add": 0xd4, "sub": 0xfb, "and": 0xdb, "or": 0xeb, "xor": 0xef}[st.op.name]
-				if opc == 0 {
-					return fmt.Errorf("no SSE2 lane operation %s", st.op.name)
-				}
-				e.emit(0x66, 0x0f, opc, 0xc0|byte(tmp)<<3|byte(reg[st.b]))
-			}
-			reg["t0"] = tmp
-			result = tmp
-			tmp = 7 - tmp // alternate XMM3 / XMM4
+		if result, err = e.sseSteps(steps, args); err != nil {
+			return err
 		}
 	}
 	if red == "" {

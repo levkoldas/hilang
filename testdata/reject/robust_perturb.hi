@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=21 message="swept: latent input [0] generates an input not classified 0"
 module example::robust_perturb where
   @[open] import std::list
   @[open] import std::nn

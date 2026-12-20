@@ -101,7 +101,6 @@ type SourceInfo struct {
 	Spans        int        `json:"spans"`
 	Decls        []DeclInfo `json:"decls"`
 	Imports      []string   `json:"imports"`
-	Directives   []string   `json:"directives"`
 	ProofNotes   []string   `json:"proofNotes"`
 	Obligations  int        `json:"obligations"`
 	ProofsErased int        `json:"proofsErased"`
@@ -110,10 +109,10 @@ type SourceInfo struct {
 
 // AnalyzeSource lexes, parses, elaborates, and checks a source file. It never
 // panics on malformed input: parse and kernel errors are recorded as
-func AnalyzeSource(src Source) (SourceInfo, []Diagnostic, error) {
+func AnalyzeSource(src Source, modulePath []string) (SourceInfo, []Diagnostic, error) {
 	info := SourceInfo{
 		Path: src.Path, Hash: src.Hash.String(), Module: "",
-		Decls: []DeclInfo{}, Imports: []string{}, Directives: []string{},
+		Decls: []DeclInfo{}, Imports: []string{},
 		ProofNotes: []string{},
 	}
 	var diags []Diagnostic
@@ -132,9 +131,6 @@ func AnalyzeSource(src Source) (SourceInfo, []Diagnostic, error) {
 	info.Module = f.Module
 	info.Spans = len(f.Spans)
 	info.ProofNotes = append(info.ProofNotes, f.ProofNotes...)
-	for _, d := range f.Directives {
-		info.Directives = append(info.Directives, d.Name+"="+strings.Join(d.Args, ","))
-	}
 	for _, d := range f.Decls {
 		di := DeclInfo{
 			Kind: d.Kind.String(), Name: d.Name, Path: d.Path,
@@ -169,10 +165,21 @@ func AnalyzeSource(src Source) (SourceInfo, []Diagnostic, error) {
 		}
 	}
 	sort.Strings(info.Imports)
-	sort.Strings(info.Directives)
-	m, err := core.Elaborate(src.Data, src.Hash)
+	im, err := compiler.DiscoverImports(src.Path, modulePath)
+	if err == nil {
+		err = im.CheckSource(src.Path, src.Data)
+	}
 	if err != nil {
-		diags = append(diags, SourceDiagnostics(src, "E.ELABORATE", err)...)
+		diags = append(diags, SourceDiagnostics(src, "E.PACKAGES", err)...)
+		return info, diags, err
+	}
+	m, err := core.ElaborateParsed(f, compiler.ModuleResolver(im, nil))
+	if err != nil {
+		code := "E.ELABORATE"
+		if errors.As(err, new(*core.AdmissionError)) {
+			code = "E.CHECK"
+		}
+		diags = append(diags, SourceDiagnostics(src, code, err)...)
 		return info, diags, err
 	}
 	info.Obligations, info.ProofsErased = core.Stats(m)
@@ -241,9 +248,8 @@ func CompilerOptions(f *Flags) compiler.Options {
 	o := compiler.Options{
 		Target: f.String("target"), TargetCPU: f.String("target-cpu"), Emit: f.String("emit"),
 		Opt: f.Int("opt"), OptSet: f.Used("opt"), Solver: f.String("solver"),
-		Freestanding: f.Bool("freestanding"), Image: f.String("image"),
-		Backend:          f.String("backend"),
-		CompileContracts: f.Bool("compile-contracts"), Explain: f.Bool("explain"),
+		Freestanding: f.Bool("freestanding"), Image: f.String("image"), Arena: f.String("arena"),
+		Backend: f.String("backend"), Explain: f.Bool("explain"),
 		ModulePath:      f.Strings("module-path"),
 		ProfileGenerate: f.Bool("profile-generate"),
 		ProfileUse:      f.String("profile-use"),
@@ -290,9 +296,9 @@ func Compile(src Source, opt compiler.Options) (CompileResult, error) {
 	keyed.Diagnostics = nil
 	res.ManifestHash = hash.From(map[string]any{
 		"source": src.Hash.String(), "target": opt.Target, "emit": opt.Emit,
-		"opt": opt.Opt, "solver": opt.Solver, "image": opt.Image,
-		"freestanding": opt.Freestanding, "contracts": opt.CompileContracts,
-		"report": keyed,
+		"opt": opt.Opt, "solver": opt.Solver, "image": opt.Image, "arena": opt.Arena,
+		"freestanding": opt.Freestanding,
+		"report":       keyed,
 	})
 	return res, err
 }

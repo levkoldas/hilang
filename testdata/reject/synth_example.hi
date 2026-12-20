@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-synth line=10 message="task: adder gives 1, the example requires adder 5 0 = 5"
 module example::synth_example where
   @[open] import std::list
   @[open] import std::option

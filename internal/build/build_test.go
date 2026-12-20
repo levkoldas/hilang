@@ -3,7 +3,9 @@ package build_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -294,7 +296,7 @@ func TestHTTPCacheGivesRemoteHits(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if name, ok := strings.CutPrefix(r.URL.Path, "/cas/"); ok && hash.Bytes(data).String() != name {
+			if name, ok := strings.CutPrefix(r.URL.Path, "/cas/"); ok && fmt.Sprintf("%x", sha256.Sum256(data)) != name {
 				http.Error(w, "digest mismatch", http.StatusBadRequest)
 				return
 			}

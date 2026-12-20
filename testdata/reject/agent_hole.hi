@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=17 message="executes a Send action from a hole that admits [Pay]"
 module example::agent_hole where
   @[open] import std::agent
 

@@ -302,6 +302,10 @@ func TestOptimizerDifferential(t *testing.T) {
 					}
 				}
 				check("ssa")
+				if err := exposeModuleTailCalls(m, &rep); err != nil {
+					t.Fatal(err)
+				}
+				check("tailcalls")
 				formAndNot(m)
 				check("andn")
 				if err := lowerFromSSA(m, &rep); err != nil {

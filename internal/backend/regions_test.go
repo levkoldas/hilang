@@ -97,9 +97,29 @@ func TestExpandFreeTopMatchesDiamond(t *testing.T) {
 		if !got.equal(want) {
 			t.Fatalf("top=%v: expanded %+v, diamond %+v", top, got, want)
 		}
-		if wantHeap := uint64(1 << 20); top && got.value != wantHeap {
+		if wantHeap := uint64(interpreterHeapBase); top && got.value != wantHeap {
 			t.Fatalf("top array not released: heap %#x", got.value)
 		}
+	}
+}
+
+// TestRegionsStageProved checks that the regions stage's lowering of a
+// release is proved: strict mode refuses an unproved stage.
+func TestRegionsStageProved(t *testing.T) {
+	r := regValue
+	before := &Function{Name: "main", Blocks: []Block{{Label: "entry", Insts: []Inst{
+		{Op: OpRegionEnter, Dst: r(5)},
+		{Op: OpAlloc, Dst: r(0), A: immediate(4)},
+		{Op: OpStore, A: r(0), B: immediate(0), C: immediate(3)},
+		{Op: OpAdd, Dst: r(1), A: r(0), B: immediate(8)},
+		{Op: OpFreeTop, A: r(1)},
+		{Op: OpHeapMark, Dst: r(2)},
+		{Op: OpRegionExit, A: r(5)},
+	}, Term: Term{Kind: TermReturn, Value: r(2)}}}}
+	after := cloneFunction(before)
+	expandRegions(after)
+	if _, ok := valueGraphProof(before, after, nil); !ok {
+		t.Fatal("regions stage not proved")
 	}
 }
 

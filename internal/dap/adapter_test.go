@@ -59,10 +59,21 @@ type wire struct {
 	Body       json.RawMessage `json:"body"`
 }
 
-// replyTimeout bounds the wait for each message from the adapter: a
-// session that stops answering fails the test instead of blocking the
-// suite.
-const replyTimeout = 20 * time.Second
+// stall receives shortly before the deadline of the test binary (go test
+// -timeout), when a test stops waiting for a message: a session that stops
+// answering fails its test, with what it received, rather than the binary
+// panicking. The wait has no shorter bound, since the first launch in a
+// test binary elaborates the standard library, which takes long on a
+// loaded machine. Without a deadline the channel is nil: the wait is
+// unbounded, as the run asked. stop releases the timer.
+func stall(t *testing.T) (c <-chan time.Time, stop func() bool) {
+	deadline, ok := t.Deadline()
+	if !ok {
+		return nil, func() bool { return false }
+	}
+	timer := time.NewTimer(time.Until(deadline) - min(10*time.Second, time.Until(deadline)/10))
+	return timer.C, timer.Stop
+}
 
 func startSession(t *testing.T) *client {
 	adapter, err := New(Options{Stdio: true})
@@ -96,10 +107,13 @@ func startSession(t *testing.T) *client {
 func (s *client) read() wire {
 	s.t.Helper()
 	var m []byte
+	expired, stop := stall(s.t)
+	defer stop()
+	start := time.Now()
 	select {
 	case m = <-s.msgs:
-	case <-time.After(replyTimeout):
-		s.t.Fatalf("the adapter sent nothing for %v", replyTimeout)
+	case <-expired:
+		s.t.Fatalf("the adapter sent nothing for %v, until the test deadline", time.Since(start))
 	case err := <-s.errs:
 		// Messages read before the error come first.
 		select {
@@ -295,8 +309,8 @@ const callsProgram = "module example::calls where\n" +
 // callee-saved registers. TestDAPNativeSessionDebugsInlinedCalls debugs
 // the same program at hic's default level, where every call is inlined.
 func TestDAPNativeSessionDebugsTheCompiledProgram(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("native debugging runs on x86-64 Linux hosts")
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("native debugging runs on x86-64 and AArch64 Linux hosts")
 	}
 	dir := t.TempDir()
 	program := filepath.Join(dir, "calls.hi")
@@ -428,8 +442,8 @@ func TestDAPNativeSessionDebugsTheCompiledProgram(t *testing.T) {
 }
 
 func TestDAPNativeSessionDebugsInlinedCalls(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("native debugging runs on x86-64 Linux hosts")
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("native debugging runs on x86-64 and AArch64 Linux hosts")
 	}
 	dir := t.TempDir()
 	program := filepath.Join(dir, "calls.hi")
@@ -583,6 +597,163 @@ func TestDAPInterpreterFallbackForAnotherTarget(t *testing.T) {
 	exited, _ := s.event("exited")
 	if !strings.Contains(string(exited.Body), `"exitCode":37`) {
 		t.Fatalf("program did not exit with 6*6+1: %s", exited.Body)
+	}
+	s.event("terminated")
+	s.close()
+}
+
+// TestDAPNativeConditionsLogPointsAndAssignment debugs calls at opt 0
+// with a conditional line breakpoint, a hit-counted function breakpoint
+// and a log point, evaluates expressions over a frame and assigns a
+// parameter, which changes the program's result.
+func TestDAPNativeConditionsLogPointsAndAssignment(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("native debugging runs on x86-64 and AArch64 Linux hosts")
+	}
+	dir := t.TempDir()
+	program := filepath.Join(dir, "calls.hi")
+	if err := os.WriteFile(program, []byte(callsProgram), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := startSession(t)
+	defer func() {
+		if t.Failed() {
+			s.transcript(t)
+		}
+	}()
+	s.request("initialize", map[string]any{"adapterID": "hilang"})
+	s.event("initialized")
+	resp, _ := s.request("launch", map[string]any{"program": program, "args": []string{"6"}, "opt": 0})
+	if info := decode[launchInfo](t, resp.Body); info.Mode != "native" {
+		t.Fatalf("launch is not native: %+v", info)
+	}
+	resp, _ = s.request("setBreakpoints", map[string]any{
+		"source": map[string]any{"path": program},
+		"breakpoints": []map[string]any{
+			{"line": 5, "condition": "b == 6"},
+			{"line": 3, "logMessage": "sq of {x}"},
+			{"line": 2, "condition": "x +"},
+		},
+	})
+	lbps := decode[struct {
+		Breakpoints []breakpoint `json:"breakpoints"`
+	}](t, resp.Body).Breakpoints
+	if len(lbps) != 3 || !lbps[0].Verified || !lbps[1].Verified || lbps[2].Verified || !strings.Contains(lbps[2].Message, "condition") {
+		t.Fatalf("line breakpoints: %+v", lbps)
+	}
+	resp, _ = s.request("setFunctionBreakpoints", map[string]any{"breakpoints": []map[string]any{{"name": "sq", "hitCondition": "2"}}})
+	fbps := decode[struct {
+		Breakpoints []breakpoint `json:"breakpoints"`
+	}](t, resp.Body).Breakpoints
+	s.request("configurationDone", nil)
+
+	// add 6 1 does not stop: b is 1. add 2 6 does.
+	st := s.stopped("breakpoint")
+	if len(st.HitBreakpointIDs) != 1 || st.HitBreakpointIDs[0] != lbps[0].ID {
+		t.Fatalf("hit breakpoints %v, want [%d]", st.HitBreakpointIDs, lbps[0].ID)
+	}
+	thread := st.ThreadID
+	frames := s.at(thread, "add", 5)
+	for expr, want := range map[string]string{"b * 10 + 1": "61", "b == 6 && b > 5": "true", "if b > 3 then b else 0": "6"} {
+		resp, _ := s.request("evaluate", map[string]any{"expression": expr, "frameId": frames[0].ID})
+		if got := decode[struct{ Result string }](t, resp.Body).Result; got != want {
+			t.Fatalf("evaluate %s = %s, want %s", expr, got, want)
+		}
+	}
+	// main's n, recovered by unwinding, in the caller's frame.
+	resp, _ = s.request("evaluate", map[string]any{"expression": "n - 4", "frameId": frames[1].ID})
+	if got := decode[struct{ Result string }](t, resp.Body).Result; got != "2" {
+		t.Fatalf("evaluate n - 4 in main = %s", got)
+	}
+	// b := b + 100: add 2 6 now returns 4 + 106.
+	resp, _ = s.request("scopes", map[string]any{"frameId": frames[0].ID})
+	var locals int
+	for _, sc := range decode[struct{ Scopes []scope }](t, resp.Body).Scopes {
+		if sc.Name == "Locals" {
+			locals = sc.VariablesReference
+		}
+	}
+	resp, _ = s.request("setVariable", map[string]any{"variablesReference": locals, "name": "b", "value": "b + 100"})
+	if v := decode[struct{ Value string }](t, resp.Body); v.Value != "106" {
+		t.Fatalf("setVariable b: %s", resp.Body)
+	}
+	if b := s.scopes(frames[0].ID)["Locals"]["b"]; b != "106" {
+		t.Fatalf("b after the assignment: %s", b)
+	}
+
+	// The second call of sq (sq 2) is the function breakpoint's hit.
+	s.request("continue", map[string]any{"threadId": thread})
+	st = s.stopped("function breakpoint")
+	if len(st.HitBreakpointIDs) != 1 || st.HitBreakpointIDs[0] != fbps[0].ID {
+		t.Fatalf("hit breakpoints %v, want [%d]", st.HitBreakpointIDs, fbps[0].ID)
+	}
+	frames = s.at(thread, "sq", 3)
+	if x := s.scopes(frames[0].ID)["Locals"]["x"]; x != "2" {
+		t.Fatalf("second sq's x = %s", x)
+	}
+
+	_, before := s.request("continue", map[string]any{"threadId": thread})
+	exited, more := s.event("exited")
+	for _, e := range append(before, more...) {
+		if e.Event == "stopped" {
+			t.Fatalf("stopped again: %s", e.Body)
+		}
+	}
+	if code := decode[struct {
+		ExitCode int `json:"exitCode"`
+	}](t, exited.Body).ExitCode; code != 3+37+110 {
+		t.Fatalf("exit code %d, want 150", code)
+	}
+	if out := s.output("console"); !strings.Contains(out, "sq of 6\n") || !strings.Contains(out, "sq of 2\n") {
+		t.Fatalf("log point output %q", out)
+	}
+	s.event("terminated")
+	s.close()
+}
+
+// The reference interpreter applies the same rules at the source function
+// calls it stops at, and assigns the parameters of the call it is parked
+// at.
+func TestDAPInterpreterConditionsAndAssignment(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "sq.hi")
+	src := "module example::sq where\n" +
+		"  total fn sq (x : Int) : Int\n" +
+		"    = x * x\n" +
+		"  total fn main : Int\n" +
+		"    = sq 6 + sq 3 + 1\n"
+	if err := os.WriteFile(program, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := startSession(t)
+	s.request("initialize", map[string]any{"adapterID": "hilang"})
+	s.event("initialized")
+	resp, _ := s.request("launch", map[string]any{"program": program, "target": "wasm32-wasi", "opt": 0})
+	if info := decode[launchInfo](t, resp.Body); info.Mode != "interpreter" {
+		t.Fatalf("launch for wasm32-wasi: %+v", info)
+	}
+	s.request("setBreakpoints", map[string]any{
+		"source": map[string]any{"path": program}, "breakpoints": []map[string]any{{"line": 3, "condition": "x < 5"}},
+	})
+	s.request("configurationDone", nil)
+	s.stopped("breakpoint")
+	frames := s.stack(1)
+	resp, _ = s.request("evaluate", map[string]any{"expression": "x * 2", "frameId": frames[0].ID})
+	if got := decode[struct{ Result string }](t, resp.Body).Result; got != "6" {
+		t.Fatalf("evaluate x * 2 = %s", got)
+	}
+	resp, _ = s.request("scopes", map[string]any{"frameId": frames[0].ID})
+	var locals int
+	for _, sc := range decode[struct{ Scopes []scope }](t, resp.Body).Scopes {
+		if sc.Name == "Locals" {
+			locals = sc.VariablesReference
+		}
+	}
+	s.request("setVariable", map[string]any{"variablesReference": locals, "name": "x", "value": "10"})
+	s.request("continue", map[string]any{"threadId": 1})
+	exited, _ := s.event("exited")
+	if !strings.Contains(string(exited.Body), `"exitCode":137`) {
+		t.Fatalf("program did not exit with 6*6+10*10+1: %s", exited.Body)
 	}
 	s.event("terminated")
 	s.close()

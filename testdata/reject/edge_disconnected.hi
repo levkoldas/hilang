@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-edge line=8 message="camera: node dc is not connected to cam"
 module example::edge_disconnected where
   @[open] import std::edge
   @[open] import std::option

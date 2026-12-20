@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -18,6 +19,7 @@ const (
 	riscvZero = 0
 	riscvRA   = 1
 	riscvSP   = 2
+	riscvTP   = 4
 	riscvT0   = 5
 	riscvT1   = 6
 	riscvT2   = 7
@@ -34,6 +36,7 @@ const (
 	riscvS11  = 27 // arena pointer (allocating programs)
 	riscvT3   = 28
 	riscvT4   = 29
+	riscvT5   = 30
 	riscvT6   = 31
 )
 
@@ -73,6 +76,7 @@ const (
 	riscvF3LW    = 0x2
 	riscvF3LD    = 0x3
 	riscvF3LBU   = 0x4
+	riscvF3SB    = 0x0
 	riscvF3SD    = 0x3
 	riscvF3MUL   = 0x0
 	riscvF3MULH  = 0x1
@@ -138,6 +142,7 @@ const (
 	riscvPatchPCRel  riscvPatchKind = iota // auipc + addi/jalr pair
 	riscvPatchJump                         // jal with a 21-bit offset
 	riscvPatchBranch                       // beq/bne with a 13-bit offset
+	riscvPatchFarJump
 )
 
 type riscvPatch struct {
@@ -221,6 +226,9 @@ func encodeRiscv64Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []
 	for fi, ef := range encoded {
 		base := starts[ef.name]
 		for _, patch := range ef.patches {
+			if riscvRecord(&maps[fi], patch, base+patch.at) {
+				continue
+			}
 			if rs, ok := riscvModuleRelocs(m, &maps[fi], patch, base+patch.at); ok {
 				relocs = append(relocs, rs...)
 				continue
@@ -231,12 +239,12 @@ func encodeRiscv64Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []
 			}
 			at := base + patch.at
 			switch patch.kind {
-			case riscvPatchPCRel:
+			case riscvPatchPCRel, riscvPatchFunc, riscvPatchFarJump:
 				if at+8 > len(out) {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: malformed relocation in %s", ef.name)
 				}
 				rel := int64(target) - int64(at)
-				if rel > 2147483647 || rel < -2147483648 {
+				if hi := (rel + 0x800) >> 12; hi < -(1<<19) || hi >= 1<<19 {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: branch out of range in %s", ef.name)
 				}
 				hi := uint32((rel+0x800)>>12) & 0xfffff
@@ -250,7 +258,7 @@ func encodeRiscv64Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: malformed relocation in %s", ef.name)
 				}
 				rel := int64(target) - int64(at)
-				if rel < -1048576 || rel > 1048574 {
+				if !riscvFitsJump(rel) {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: branch out of range in %s", ef.name)
 				}
 				word := binary.LittleEndian.Uint32(out[at:])
@@ -260,7 +268,7 @@ func encodeRiscv64Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: malformed relocation in %s", ef.name)
 				}
 				rel := int64(target) - int64(at)
-				if rel < -4096 || rel > 4094 {
+				if !riscvFitsBranch(rel) {
 					return nil, nil, nil, nil, nil, fmt.Errorf("backend: branch out of range in %s", ef.name)
 				}
 				word := binary.LittleEndian.Uint32(out[at:])
@@ -298,14 +306,20 @@ func resolveRiscvTarget(target string, fn riscvFuncCode, starts map[string]int, 
 
 // riscvFrameFor lays a frame out from sp upwards: outgoing stack
 // arguments, the saved callee-saved registers the function writes (and ra
-// when it calls), the spill slots. The entry never returns and saves
-// nothing.
-func riscvFrameFor(fn Function, isEntry bool, sigs map[string]Signature) (frame, out, slotBase int, saved []int) {
+// when a call returns into it: overwritesLink) and extra (a function C
+// calls saves the arena registers, cabi_rv64.go), the spill slots. The
+// entry never returns and saves nothing.
+func riscvFrameFor(fn Function, isEntry, freestanding bool, sigs map[string]Signature, extra []int) (frame, out, slotBase int, saved []int) {
 	out = outgoingBytes(&fn, &riscvRegFile, sigs)
 	if !isEntry {
 		saved = savedCallee(&fn, riscvRegFile.calleeSaved())
-		if hasCall(&fn) {
+		if overwritesLink(&fn, isEntry, freestanding, sigs) {
 			saved = append(saved, riscvRA)
+		}
+		for _, r := range extra {
+			if !slices.Contains(saved, r) {
+				saved = append(saved, r)
+			}
 		}
 	}
 	slotBase = out + 8*len(saved)
@@ -313,10 +327,13 @@ func riscvFrameFor(fn Function, isEntry bool, sigs map[string]Signature) (frame,
 }
 
 type riscvEncoder struct {
-	fn        Function
-	isEntry   bool
-	cpu       Features
-	frame     int
+	fn      Function
+	isEntry bool
+	cpu     Features
+	frame   int
+	// popBytes are the stack parameters the function pops on return
+	// (regFile.popped): its CFA is sp + popBytes at entry.
+	popBytes  int
 	out       int   // outgoing stack-argument bytes at the bottom of the frame
 	saved     []int // registers the prologue saves, from sp+out upwards
 	slotBase  int   // offset of spill slot 0 from sp
@@ -324,20 +341,53 @@ type riscvEncoder struct {
 	code      []byte
 	labels    map[string]int
 	patches   []riscvPatch
+	jumpBytes map[int]uint32
 	nextLabel string
 	sigs      map[string]Signature // every callee's calling convention
 	// freestanding: halt, write and the arena come from the startup
 	// object (freestanding.go).
 	freestanding bool
+	threadAreas  bool // spawn gives the child a TLS area (concurrency.go)
 	flush        bool // exits write the pending output first (io.go)
-	dbg          funcDebug
+	// heap and profile: the module reserves the arena registers and the
+	// profile base, which a C boundary hands over (cabi_rv64.go).
+	heap, profile bool
+	dbg           funcDebug
 }
 
 func encodeRiscv64Function(fn Function, isEntry bool, env moduleEnv) (riscvFuncCode, error) {
 	e := &riscvEncoder{fn: fn, isEntry: isEntry, cpu: env.cpu, labels: make(map[string]int), sigs: env.sigs,
-		freestanding: env.freestanding, flush: env.flush && !isRuntimeFunction(fn.Name)}
-	e.frame, e.out, e.slotBase, e.saved = riscvFrameFor(fn, isEntry, env.sigs)
+		freestanding: env.freestanding, flush: env.flush && !isRuntimeFunction(fn.Name),
+		heap: env.heap, profile: env.profileBytes > 0, threadAreas: env.threadAreas}
+	var extra []int
+	if fn.C != nil {
+		extra = e.arenaRegs()
+	}
+	e.frame, e.out, e.slotBase, e.saved = riscvFrameFor(fn, isEntry, env.freestanding, env.sigs, extra)
 	e.argvBase = e.frame
+	if !isEntry {
+		e.popBytes = 8 * riscvRegFile.popped(fn.Signature())
+	}
+	for {
+		if err := e.emitFunction(env); err != nil {
+			return riscvFuncCode{}, err
+		}
+		if !e.widenBranches() {
+			break
+		}
+		e.code = e.code[:0]
+		e.patches = e.patches[:0]
+		e.dbg = funcDebug{lines: e.dbg.lines[:0], cfi: e.dbg.cfi[:0], points: e.dbg.points[:0], epilogues: e.dbg.epilogues[:0]}
+	}
+	e.dbg.point(len(e.code), -1, -1)
+	fc := riscvFuncCode{name: fn.Name, code: e.code, labels: e.labels, patches: e.patches, slotBase: e.slotBase}
+	fc.debug, fc.lines = e.dbg.finish(&fn, isEntry, env.rf, e.saved, len(e.code), riscvDwarf,
+		func(slot int) int64 { return int64(e.slotBase + slot - e.frame - e.popBytes) })
+	return fc, nil
+}
+
+func (e *riscvEncoder) emitFunction(env moduleEnv) error {
+	fn, isEntry := &e.fn, e.isEntry
 	if isEntry && !env.freestanding {
 		e.installStackGuard()
 	}
@@ -354,7 +404,7 @@ func encodeRiscv64Function(fn Function, isEntry bool, env moduleEnv) (riscvFuncC
 	}
 	e.dbg.line(0, fn.src.span, 0)
 	if err := e.emitPrologue(); err != nil {
-		return riscvFuncCode{}, fmt.Errorf("backend: %s: %w", fn.Name, err)
+		return fmt.Errorf("backend: %s: %w", fn.Name, err)
 	}
 	for bi := range fn.Blocks {
 		blk := &fn.Blocks[bi]
@@ -368,24 +418,67 @@ func encodeRiscv64Function(fn Function, isEntry bool, env moduleEnv) (riscvFuncC
 		if bi == 0 {
 			first = armParamHead(blk) // moved into place by the prologue
 		}
+		tail := tailJump(fn, isEntry, e.sigs, blk)
 		for ii := first; ii < len(blk.Insts); ii++ {
 			inst := blk.Insts[ii]
 			e.dbg.point(len(e.code), bi, ii)
 			e.dbg.line(len(e.code), inst.pos, inst.scope)
-			if err := e.instruction(inst); err != nil {
-				return riscvFuncCode{}, fmt.Errorf("backend: %s/%s: %w", fn.Name, blk.Label, err)
+			var err error
+			if tail && ii == len(blk.Insts)-1 {
+				err = e.tailCall(inst)
+			} else {
+				err = e.instruction(inst)
 			}
+			if err != nil {
+				return fmt.Errorf("backend: %s/%s: %w", fn.Name, blk.Label, err)
+			}
+		}
+		if tail {
+			continue
 		}
 		e.dbg.point(len(e.code), bi, -1)
 		if err := e.terminator(blk.Term); err != nil {
-			return riscvFuncCode{}, fmt.Errorf("backend: %s/%s: %w", fn.Name, blk.Label, err)
+			return fmt.Errorf("backend: %s/%s: %w", fn.Name, blk.Label, err)
 		}
 	}
-	e.dbg.point(len(e.code), -1, -1)
-	fc := riscvFuncCode{name: fn.Name, code: e.code, labels: e.labels, patches: e.patches, slotBase: e.slotBase}
-	fc.debug, fc.lines = e.dbg.finish(&fn, isEntry, env.rf, e.saved, len(e.code), riscvDwarf,
-		func(slot int) int64 { return int64(e.slotBase + slot - e.frame) })
-	return fc, nil
+	return nil
+}
+
+func riscvFitsBranch(rel int64) bool { return rel >= -4096 && rel <= 4094 }
+func riscvFitsJump(rel int64) bool   { return rel >= -1048576 && rel <= 1048574 }
+
+func (e *riscvEncoder) widenBranches() bool {
+	if len(e.code) < 4096 {
+		return false
+	}
+	changed := false
+	for i, p := range e.patches {
+		if p.kind != riscvPatchBranch && p.kind != riscvPatchJump {
+			continue
+		}
+		target, ok := e.labels[p.target]
+		if !ok {
+			continue
+		}
+		rel := int64(target - p.at)
+		if p.kind == riscvPatchBranch {
+			if riscvFitsBranch(rel) {
+				continue
+			}
+			rel -= 4
+		} else if riscvFitsJump(rel) {
+			continue
+		}
+		if e.jumpBytes == nil {
+			e.jumpBytes = make(map[int]uint32)
+		}
+		e.jumpBytes[i] = 4
+		if !riscvFitsJump(rel) {
+			e.jumpBytes[i] = 8
+		}
+		changed = true
+	}
+	return changed
 }
 
 // mapArena reserves the arena (see arenaReserve) and leaves its base in
@@ -512,10 +605,28 @@ func (e *riscvEncoder) instruction(inst Inst) error {
 	case OpAlloc, OpLoad, OpStore, OpHeapMark, OpHeapReset:
 		return e.memoryOp(inst)
 	case OpFence:
-		e.emitWord(0x0330000f) // fence rw, rw
+		if inst.Target == fenceIO {
+			e.patches = append(e.patches, riscvPatch{kind: riscvPatchDevice, at: len(e.code)})
+			e.emitWord(riscvFenceIORW) // device accesses are I/O to the fence
+			return nil
+		}
+		e.emitWord(riscvFenceRWRW)
 		return nil
+	case OpFuncAddr:
+		return e.funcAddr(inst)
+	case OpCallIndirect:
+		return e.callIndirect(inst)
+	case OpMMIORead:
+		return e.mmioRead(inst)
+	case OpMMIOWrite:
+		return e.mmioWrite(inst)
 	case OpPrefetch:
 		return e.prefetch(inst)
+	case OpVector:
+		if !e.cpu.Has(FeatureV) {
+			return fmt.Errorf("backend: vector instruction for a RISC-V CPU without the V extension")
+		}
+		return e.rvvVector(inst)
 	case OpSys:
 		return e.sys(inst)
 	case OpAtomic:
@@ -840,16 +951,42 @@ func (e *riscvEncoder) selectZicond(inst Inst, dst riscvOperand, left int, c, d 
 }
 
 // call passes integer arguments in a0–a7, float ones in fa0–fa7 and the
-// rest in the outgoing area at the bottom of the frame: the stack
-// arguments are stored first, then the register arguments move into place
-// as one parallel copy.
+// rest in the outgoing area at the bottom of the frame (placeArguments).
 func (e *riscvEncoder) call(inst Inst) error {
 	sig, ok := e.sigs[inst.Target]
 	if !ok || len(sig.Params) != len(inst.Args) {
 		return fmt.Errorf("backend: call to %q does not match its signature", inst.Target)
 	}
+	if err := e.placeArguments(inst, sig); err != nil {
+		return err
+	}
+	if sig.C != nil {
+		e.cCallBefore()
+	}
+	e.callSymbol(inst.Target)
+	if sig.C != nil {
+		if err := e.cCallAfter(sig); err != nil {
+			return err
+		}
+	}
+	e.popped(sig)
+	if inst.Dst.Kind == NoValue {
+		return nil
+	}
+	dst, err := riscvOperandOf(inst.Dst)
+	if err != nil {
+		return err
+	}
+	result, _ := riscvOperandOf(regValue(riscvRegFile.resultColor(sig)))
+	return e.move(dst, result)
+}
+
+// placeArguments places a call's arguments by sig: the stack arguments
+// are stored first, then the register arguments move into place as one
+// parallel copy.
+func (e *riscvEncoder) placeArguments(inst Inst, sig Signature) error {
 	var buf [16]int
-	locs := riscvRegFile.argLocs(buf[:0], sig.Params)
+	locs := riscvRegFile.argLocs(buf[:0], sig)
 	moves := make([]riscvMove, 0, len(inst.Args))
 	for i, v := range inst.Args {
 		arg, err := riscvOperandOf(v)
@@ -865,19 +1002,7 @@ func (e *riscvEncoder) call(inst Inst) error {
 		dst, _ := riscvOperandOf(regValue(locs[i]))
 		moves = append(moves, riscvMove{dst: dst, src: arg})
 	}
-	if err := e.parallelMove(moves); err != nil {
-		return err
-	}
-	e.callSymbol(inst.Target)
-	if inst.Dst.Kind == NoValue {
-		return nil
-	}
-	dst, err := riscvOperandOf(inst.Dst)
-	if err != nil {
-		return err
-	}
-	result, _ := riscvOperandOf(regValue(riscvRegFile.resultColor(sig.Result)))
-	return e.move(dst, result)
+	return e.parallelMove(moves)
 }
 
 type riscvMove struct{ dst, src riscvOperand }
@@ -981,7 +1106,7 @@ func (e *riscvEncoder) ret(value Value) error {
 		if err != nil {
 			return err
 		}
-		result, _ := riscvOperandOf(regValue(riscvRegFile.resultColor(e.fn.Result)))
+		result, _ := riscvOperandOf(regValue(riscvRegFile.resultColor(e.fn.Signature())))
 		if err := e.move(result, op); err != nil {
 			return err
 		}
@@ -1091,6 +1216,10 @@ func (e *riscvEncoder) branchIf(cond Cond, a, b riscvOperand, target string) err
 	default:
 		return fmt.Errorf("backend: unsupported branch predicate %d", cond)
 	}
+	if size := e.jumpBytes[len(e.patches)]; size != 0 {
+		e.emitWord(riscvBType(4+size, uint32(right), uint32(left), funct3^1, riscvOpBranch))
+		return e.jump(target)
+	}
 	at := len(e.code)
 	e.emitWord(riscvBType(0, uint32(right), uint32(left), funct3, riscvOpBranch))
 	e.patches = append(e.patches, riscvPatch{kind: riscvPatchBranch, at: at, target: target})
@@ -1113,6 +1242,12 @@ func (e *riscvEncoder) jump(target string) error {
 		return fmt.Errorf("backend: missing jump target")
 	}
 	at := len(e.code)
+	if e.jumpBytes[len(e.patches)] == 8 {
+		e.emitWord(riscvUType(0, riscvT0, riscvOpAUIPC))
+		e.emitWord(riscvIType(0, riscvT0, 0, riscvZero, riscvOpJALR))
+		e.patches = append(e.patches, riscvPatch{kind: riscvPatchFarJump, at: at, target: target})
+		return nil
+	}
 	e.emitWord(riscvJType(0, riscvZero, riscvOpJAL))
 	e.patches = append(e.patches, riscvPatch{kind: riscvPatchJump, at: at, target: target})
 	return nil
@@ -1125,21 +1260,30 @@ func (e *riscvEncoder) jump(target string) error {
 // fa0–fa7, the rest above the frame) into their allocated locations as
 // one parallel copy.
 func (e *riscvEncoder) emitPrologue() error {
+	p := int64(e.popBytes)
+	if p > 0 {
+		// The CFA is the caller's sp after the return, which pops the
+		// stack parameters.
+		e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, p)
+	}
 	if e.frame > 0 {
 		e.adjustSP(-e.frame) // one instruction writes sp
-		e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, int64(e.frame))
+		e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, int64(e.frame)+p)
 	}
 	for i, r := range e.saved {
 		if err := e.saveRestore(false, r, e.out+8*i); err != nil {
 			return err
 		}
-		e.dbg.frameRow(len(e.code), CFIOffset, riscvDwarf(r), int64(e.out+8*i-e.frame))
+		e.dbg.frameRow(len(e.code), CFIOffset, riscvDwarf(r), int64(e.out+8*i-e.frame)-p)
+	}
+	if e.fn.C != nil {
+		e.cEnter()
 	}
 	e.dbg.moved = len(e.code)
 	defer func() { e.dbg.prologueEnd = len(e.code) }()
 	var moves []riscvMove
 	var buf [16]int
-	locs := riscvRegFile.argLocs(buf[:0], e.fn.Params)
+	locs := riscvRegFile.argLocs(buf[:0], e.fn.Signature())
 	entry := &e.fn.Blocks[0]
 	for _, inst := range entry.Insts[:armParamHead(entry)] {
 		dst, err := riscvOperandOf(inst.Dst)
@@ -1156,9 +1300,15 @@ func (e *riscvEncoder) emitPrologue() error {
 	return e.parallelMove(moves)
 }
 
+// emitEpilogue restores the saved registers, frees the frame and the
+// function's stack parameters (callee-pops) and returns.
 func (e *riscvEncoder) emitEpilogue() error {
 	e.dbg.epilogues = append(e.dbg.epilogues, len(e.code))
-	if e.frame > 0 {
+	if e.fn.C != nil {
+		e.cLeave()
+	}
+	free := e.frame + e.popBytes
+	if free > 0 {
 		e.dbg.frameRow(len(e.code), CFIRemember, 0, 0)
 	}
 	for i, r := range e.saved {
@@ -1166,14 +1316,123 @@ func (e *riscvEncoder) emitEpilogue() error {
 			return err
 		}
 	}
-	if e.frame > 0 {
-		e.adjustSP(e.frame) // one instruction writes sp
+	if free > 0 {
+		e.adjustSP(free) // one instruction writes sp
 		e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, 0)
 	}
 	e.emitWord(riscvRet)
-	if e.frame > 0 {
+	if free > 0 {
 		e.dbg.frameRow(len(e.code), CFIRestoreState, 0, 0)
 	}
+	return nil
+}
+
+// popped re-reserves the outgoing stack words a callee of signature sig
+// popped on its return (regFile.popped): the frame keeps its size between
+// calls.
+func (e *riscvEncoder) popped(sig Signature) {
+	pops := 8 * riscvRegFile.popped(sig)
+	if pops == 0 {
+		return
+	}
+	cfa := int64(e.frame + e.popBytes)
+	e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, cfa-int64(pops))
+	e.adjustSP(-pops) // one instruction writes sp
+	e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, cfa)
+}
+
+// tailCall makes the tail call inst a jump: the arguments are placed as
+// for a call (an indirect callee's address in t1), the saved registers,
+// ra among them, restored, the callee's stack words moved up from the
+// outgoing area to end where this function's stack parameters end, the
+// frame freed, and the jump enters the callee with this function's
+// return address in ra:
+//
+//	ld ...                         ; the saved registers
+//	addi t0, sp, shift             ; the callee's sp (with stack words)
+//	ld t2, 8j(sp)                  ; j = words−1 … 0
+//	sd t2, 8j(t0)
+//	addi sp, sp, shift             ; (li t0, shift; add sp, sp, t0)
+//	auipc t1, %hi(callee); jalr zero, %lo(callee)(t1)   ; (jalr zero, 0(t1))
+//
+// with shift = frame + popBytes − pops (pops the bytes the callee pops),
+// at least 0 as the frame holds the outgoing area: each word moves up, so
+// copying from the top down never overwrites one not yet copied, and
+// nothing is written below sp. A shift of 0 leaves the frame, which then
+// holds nothing but the callee's stack words, for the callee to pop: the
+// words stay where they are and no instruction frees the frame.
+func (e *riscvEncoder) tailCall(inst Inst) error {
+	sig, ok := callSig(e.sigs, &inst)
+	if !ok || len(sig.Params) != len(inst.Args) {
+		return fmt.Errorf("backend: call to %q does not match its signature", inst.Target)
+	}
+	if sig.Result != e.fn.Result {
+		return fmt.Errorf("backend: the tail call of %q returns its result in another register class", inst.Target)
+	}
+	var code riscvOperand
+	if inst.Op == OpCallIndirect {
+		var err error
+		if code, err = riscvOperandOf(inst.A); err != nil {
+			return err
+		}
+		if code.kind != riscvRegOperand && code.kind != riscvSlotOperand {
+			return fmt.Errorf("backend: indirect tail call through %s", inst.A)
+		}
+	}
+	if err := e.placeArguments(inst, sig); err != nil {
+		return err
+	}
+	if inst.Op == OpCallIndirect {
+		// The restored registers and the freed slots may hold the code
+		// address: t1 keeps it.
+		if err := e.intoReg(code, riscvT1); err != nil {
+			return err
+		}
+	}
+	pops := 8 * riscvRegFile.popped(sig)
+	shift := e.frame + e.popBytes - pops
+	e.dbg.frameRow(len(e.code), CFIRemember, 0, 0)
+	e.dbg.epilogues = append(e.dbg.epilogues, len(e.code))
+	for i, r := range e.saved {
+		if err := e.saveRestore(true, r, e.out+8*i); err != nil {
+			return err
+		}
+		e.dbg.frameRow(len(e.code), CFISameValue, riscvDwarf(r), 0)
+	}
+	words := 0
+	if shift > 0 {
+		words = riscvRegFile.stackArgs(sig)
+	}
+	if words > 0 {
+		// t0 = sp + shift, the callee's sp: word j goes to 8j(t0).
+		if riscvFitsImm12(shift) {
+			e.emitWord(riscvIType(uint32(shift), riscvSP, riscvF3ADD, riscvT0, riscvOpOpImm))
+		} else {
+			e.loadImm(riscvT0, uint64(shift))
+			e.emitWord(riscvRType(0, riscvT0, riscvSP, riscvF3ADD, riscvT0, riscvOpOP))
+		}
+	}
+	for j := words - 1; j >= 0; j-- {
+		if !riscvFitsImm12(8 * j) {
+			return fmt.Errorf("backend: stack argument %d out of range", j)
+		}
+		e.emitWord(riscvIType(uint32(8*j), riscvSP, riscvF3LD, riscvT2, riscvOpLoad))
+		e.emitWord(riscvSType(uint32(8*j), riscvT2, riscvT0, riscvF3SD, riscvOpStore))
+	}
+	if shift > 0 {
+		e.adjustSP(shift) // one instruction writes sp
+		e.dbg.frameRow(len(e.code), CFIDefCFAOffset, 0, int64(pops))
+	}
+	if inst.Op == OpCallIndirect {
+		e.patches = append(e.patches, riscvPatch{kind: riscvPatchIndirect, at: len(e.code), target: inst.Target})
+		e.emitWord(riscvIType(0, riscvT1, 0, riscvZero, riscvOpJALR))
+	} else {
+		at := len(e.code)
+		e.emitWord(riscvUType(0, riscvT1, riscvOpAUIPC))
+		e.emitWord(riscvIType(0, riscvT1, 0, riscvZero, riscvOpJALR))
+		e.patches = append(e.patches, riscvPatch{kind: riscvPatchPCRel, at: at, target: inst.Target})
+	}
+	e.dbg.frameRow(len(e.code), CFIRestoreState, 0, 0)
 	return nil
 }
 

@@ -1,0 +1,8 @@
+// expect-error: E.CHECK kernel-code=core-type line=8 message="session endpoint c is in state end after one branch and !Int.?Int.end after another"
+module kernel::session_branch where
+  // Only one branch performs the exchange: the endpoint's state after the
+  // conditional depends on the branch.
+  effect Chan { send : Int -> Int; recv : Int -> Int }
+  protocol Ping { client : !Int.?Int.end; server : ?Int.!Int.end }
+  total fn ask (c : sess client) (b : Bool) : Int ! {Chan}
+    = if b then let x = perform send(c, 1) in perform recv(c) else 0

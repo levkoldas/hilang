@@ -43,14 +43,8 @@ func Extract(v *domains.View) ([]Function, error) {
 	r := typed.Reader{V: v, Code: DiagCode}
 	var out []Function
 	for _, d := range v.Attributed("sl") {
-		var spec string
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) == "sl" {
-				if args := domains.AttributeArgs(a); len(args) == 1 {
-					spec = args[0]
-				}
-			}
-		}
+		args, _ := d.Attr("sl")
+		spec := args[0]
 		sd := v.Decl(spec)
 		if sd == nil {
 			return nil, domains.Diagnostic(DiagCode, d.Span, "@[sl(%s)]: no specification constant %s", spec, spec)

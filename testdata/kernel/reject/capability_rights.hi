@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="lacks the rights W that cap<Dev, W, ref> needs"
+module kernel::capability_rights where
+  // The operation needs write authority; the capability grants only R.
+  effect Uart { put : cap<Dev, W> -> Int -> Int }
+  fn send (dev : cap<Dev, R>) (c : Int) : Int ! {Uart} = perform put(dev, c)

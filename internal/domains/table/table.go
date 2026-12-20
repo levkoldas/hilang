@@ -118,10 +118,8 @@ func fieldNames(d *core.Decl) []string {
 
 func keysOf(d *core.Decl) []string {
 	var out []string
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == "key" {
-			out = append(out, domains.AttributeArgs(a)...)
-		}
+	for _, args := range d.AttrEach("key") {
+		out = append(out, args...)
 	}
 	return out
 }

@@ -8,6 +8,7 @@ import (
 
 	"hilang/internal/backend"
 	"hilang/internal/core"
+	"hilang/internal/domains"
 	"hilang/internal/hash"
 	"hilang/internal/query"
 )
@@ -15,9 +16,12 @@ import (
 // Emit compiles the module for a virtual target with the native backend,
 // twice, and requires both images to be byte-identical (the build is
 // deterministic); it returns the image: the Wasm module, or the eBPF
-// instructions.
-func Emit(md *core.ModuleData, target backend.Target) ([]byte, error) {
+// instructions. The optimization changes the backend refused building
+// the image are noted on v (domains.View.NoteRefused).
+func Emit(v *domains.View, target backend.Target) ([]byte, error) {
+	md := v.Data
 	var images [2][]byte
+	refused := 0
 	for i := range images {
 		store, err := query.NewStore("")
 		if err != nil {
@@ -25,15 +29,16 @@ func Emit(md *core.ModuleData, target backend.Target) ([]byte, error) {
 		}
 		engine := query.NewEngine(store)
 		backend.RegisterQueries(engine)
-		obj, _, err := backend.Emit(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: target, Opt: 2}, engine)
+		obj, rep, err := backend.Emit(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: target, Opt: 2}, engine)
 		if err != nil {
 			return nil, err
 		}
-		images[i] = obj.Text
+		images[i], refused = obj.Text, rep.ChangesRefused
 	}
 	if !bytes.Equal(images[0], images[1]) {
 		return nil, fmt.Errorf("lambda: two %s builds of the module differ", target)
 	}
+	v.NoteRefused(refused)
 	return images[0], nil
 }
 

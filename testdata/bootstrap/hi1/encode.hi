@@ -1,0 +1,299 @@
+/// The encoder of the self-hosted front end: internal/syntax.Encode's
+/// canonical CST payload (codec.go: "HILCST1\n", then encoding/json of
+/// the File with every struct field in declaration order, HTML-safe
+/// string escapes, null for nil slices and pointers, the source in
+/// base64) and encoding/json of the syntax errors.
+module bootstrap::hi1::encode where
+  @[open] import std::list
+  @[open] import std::option
+  import std::string as S
+  import bootstrap::hi1::unicode as U
+  import bootstrap::hi1::lexer as L
+  @[open] import bootstrap::hi1::cst
+
+  // ---- JSON values ----
+
+  fn hexDigit (x : Int) : Int = if x < 10 then 48 + x else 87 + x
+
+  fn addU4 (1 b : S::Builder) (x : Int) : S::Builder ! {alloc}
+    = S::addByte (S::addByte (S::addByte (S::addByte (S::addString b "\\u") (hexDigit ((x >> 12) & 15))) (hexDigit ((x >> 8) & 15))) (hexDigit ((x >> 4) & 15))) (hexDigit (x & 15))
+
+  partial fn copyBytes (1 b : S::Builder) (s : String) (i : Int) (n : Int) : S::Builder ! {alloc}
+    = if n ≤ 0 then b else copyBytes (S::addByte b (string_byte s i)) s (i + 1) (n - 1)
+
+  /// The escaped bytes of s from i, as encoding/json writes them.
+  partial fn addJsonFrom (1 b : S::Builder) (s : String) (i : Int) : S::Builder ! {alloc}
+    = if i ≥ string_len s then b
+      else
+        let c = string_byte s i in
+        if c < 128 then
+          (if c = 34 then addJsonFrom (S::addString b "\\\"") s (i + 1)
+           else if c = 92 then addJsonFrom (S::addString b "\\\\") s (i + 1)
+           else if c = 10 then addJsonFrom (S::addString b "\\n") s (i + 1)
+           else if c = 13 then addJsonFrom (S::addString b "\\r") s (i + 1)
+           else if c = 9 then addJsonFrom (S::addString b "\\t") s (i + 1)
+           else if c = 8 then addJsonFrom (S::addString b "\\b") s (i + 1)
+           else if c = 12 then addJsonFrom (S::addString b "\\f") s (i + 1)
+           else if c < 32 then addJsonFrom (addU4 b c) s (i + 1)
+           else if c = 60 then addJsonFrom (addU4 b c) s (i + 1)
+           else if c = 62 then addJsonFrom (addU4 b c) s (i + 1)
+           else if c = 38 then addJsonFrom (addU4 b c) s (i + 1)
+           else addJsonFrom (S::addByte b c) s (i + 1))
+        else
+          let d = U::decodeAt s i in
+          if d = U::bad then addJsonFrom (S::addString b "\\ufffd") s (i + 1)
+          else if U::runeOf d = 8232 then addJsonFrom (addU4 b 8232) s (i + 3)
+          else if U::runeOf d = 8233 then addJsonFrom (addU4 b 8233) s (i + 3)
+          else addJsonFrom (copyBytes b s i (U::widthOf d)) s (i + U::widthOf d)
+
+  /// The JSON string of s.
+  fn addJson (1 b : S::Builder) (s : String) : S::Builder ! {alloc} = S::addByte (addJsonFrom (S::addByte b 34) s 0) 34
+
+  /// The decimal digits of x read as an unsigned 64-bit word.
+  fn addUint (1 b : S::Builder) (x : Int) : S::Builder ! {alloc}
+    = if x ≥ 0 then S::addInt b x
+      else
+        let q = ((x >> 1) & 9223372036854775807) / 5 in
+        S::addByte (S::addInt b q) (48 + (x -% q *% 10))
+
+  partial fn addStringItems (1 b : S::Builder) (xs : List String) : S::Builder ! {alloc}
+    = match xs with
+      | Nil => S::addByte b 93
+      | Cons x rest => addStringItems (addJson (S::addByte b 44) x) rest
+
+  /// A []string: null when empty.
+  fn addStrings (1 b : S::Builder) (xs : List String) : S::Builder ! {alloc}
+    = match xs with
+      | Nil => S::addString b "null"
+      | Cons x rest => addStringItems (addJson (S::addByte b 91) x) rest
+
+  /// An ir.Span of the file h: the zero span when absent.
+  fn addSpan (h : String) (1 b : S::Builder) (sp : Option Int) : S::Builder ! {alloc}
+    = match sp with
+      | None => S::addString b "{\"File\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"Lo\":0,\"Hi\":0}"
+      | Some s => S::addByte (S::addInt (S::addString (S::addInt (S::addString (S::addString (S::addString b "{\"File\":\"") h) "\",\"Lo\":") (spanLo s)) ",\"Hi\":") (spanHi s)) 125
+
+  // ---- Fields ----
+
+  fn intF (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc} = S::addInt (S::addString b key) (getI n id)
+
+  fn uintF (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc} = addUint (S::addString b key) (getI n id)
+
+  fn boolF (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc}
+    = S::addString (S::addString b key) (if getI n id = 0 then "false" else "true")
+
+  fn strF (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc} = addJson (S::addString b key) (getS n id)
+
+  fn strsF (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc} = addStrings (S::addString b key) (getSS n id)
+
+  /// The span of n, if set.
+  fn spanField (n : Node) : Option Int
+    = match lookup n fSpan with
+      | Some f => Some (getI n fSpan)
+      | None => None
+
+  fn spanF (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let sp = spanField n in
+      S::addByte (addSpan h (S::addString b ",\"Span\":") sp) 125
+
+  /// A pointer field of struct t.
+  fn ptrF (h : String) (t : Int) (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc}
+    = match getN n id with
+      | None => S::addString (S::addString b key) "null"
+      | Some x => encNode h t (S::addString b key) x
+
+  /// A slice field of struct t.
+  fn listF (h : String) (t : Int) (1 b : S::Builder) (key : String) (n : Node) (id : Int) : S::Builder ! {alloc}
+    = encList h t (S::addString b key) (getL n id)
+
+  partial fn encList (h : String) (t : Int) (1 b : S::Builder) (xs : List Node) : S::Builder ! {alloc}
+    = match xs with
+      | Nil => S::addString b "null"
+      | Cons x rest => encItems h t (encNode h t (S::addByte b 91) x) rest
+
+  partial fn encItems (h : String) (t : Int) (1 b : S::Builder) (xs : List Node) : S::Builder ! {alloc}
+    = match xs with
+      | Nil => S::addByte b 93
+      | Cons x rest => encItems h t (encNode h t (S::addByte b 44) x) rest
+
+  // Struct numbers.
+  fn sDecl : Int = 1
+  fn sBinder : Int = 2
+  fn sType : Int = 3
+  fn sRow : Int = 4
+  fn sLabel : Int = 5
+  fn sGrade : Int = 6
+  fn sContract : Int = 7
+  fn sAttr : Int = 8
+  fn sAttrArg : Int = 9
+  fn sOpDecl : Int = 10
+  fn sClause : Int = 11
+  fn sField : Int = 12
+  fn sPattern : Int = 13
+  fn sCase : Int = 14
+  fn sExpr : Int = 15
+  fn sInit : Int = 16
+  fn sProof : Int = 17
+  fn sTactic : Int = 18
+  fn sFormula : Int = 19
+  fn sCap : Int = 20
+  fn sSession : Int = 21
+  fn sBranch : Int = 22
+  fn sSpan : Int = 23
+  fn sComment : Int = 24
+
+  /// The JSON object of node n of struct t.
+  partial fn encNode (h : String) (t : Int) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = if t = 1 then encDecl h b n
+      else if t = 2 then encBinder h b n
+      else if t = 3 then encType h b n
+      else if t = 4 then encRow h b n
+      else if t = 5 then spanF h (listF h sType (strF (S::addString b "{") "\"Name\":" n fName) ",\"Args\":" n fArgs) n
+      else if t = 6 then encGrade h b n
+      else if t = 7 then encContract h b n
+      else if t = 8 then spanF h (listF h sAttrArg (strF (S::addString b "{") "\"Name\":" n fName) ",\"Args\":" n fArgs) n
+      else if t = 9 then spanF h (listF h sSpan (strsF (strF (S::addString b "{") "\"Name\":" n fName) ",\"Values\":" n fValues) ",\"ValueSpans\":" n fValueSpans) n
+      else if t = 10 then spanF h (ptrF h sType (strF (S::addString b "{") "\"Name\":" n fName) ",\"Type\":" n fType) n
+      else if t = 11 then spanF h (ptrF h sExpr (listF h sPattern (strF (S::addString b "{") "\"Name\":" n fName) ",\"Patterns\":" n fPatterns) ",\"Body\":" n fBody) n
+      else if t = 12 then spanF h (ptrF h sSession (ptrF h sType (strF (S::addString b "{") "\"Name\":" n fName) ",\"Type\":" n fType) ",\"Session\":" n fSession) n
+      else if t = 13 then spanF h (listF h sPattern (intF (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Name\":" n fName) ",\"Lit\":" n fLit) ",\"Args\":" n fArgs) n
+      else if t = 14 then spanF h (ptrF h sExpr (listF h sPattern (S::addString b "{") "\"Patterns\":" n fPatterns) ",\"Body\":" n fBody) n
+      else if t = 15 then encExpr h b n
+      else if t = 16 then spanF h (ptrF h sExpr (strF (S::addString b "{") "\"Name\":" n fName) ",\"Value\":" n fValue) n
+      else if t = 17 then spanF h (ptrF h sExpr (listF h sTactic (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Tactics\":" n fTactics) ",\"Term\":" n fTerm) n
+      else if t = 18 then spanF h (listF h sExpr (strsF (strF (S::addString b "{") "\"Name\":" n fName) ",\"Args\":" n fArgs) ",\"Terms\":" n fTerms) n
+      else if t = 19 then encFormula h b n
+      else if t = 20 then S::addByte (strF (boolF (intF (listF h sType (strF (S::addString b "{") "\"Resource\":" n fResource) ",\"Index\":" n fIndex) ",\"Rights\":" n fRights) ",\"HasRights\":" n fHasRights) ",\"Role\":" n fRole) 125
+      else if t = 21 then encSession h b n
+      else if t = 22 then spanF h (ptrF h sSession (strF (S::addString b "{") "\"Label\":" n fLabel) ",\"Body\":" n fBody) n
+      else if t = 23 then
+        (match lookup n fSpan with
+         | Some f => addSpan h b (Some (getI n fSpan))
+         | None => addSpan h b None)
+      else spanF h (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Text\":" n fText) n
+
+  partial fn encDecl (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let 1 b1 = strF (strF (strF (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Name\":" n fName) ",\"Path\":" n fPath) ",\"Alias\":" n fAlias) ",\"Hash\":" n fHash in
+      let 1 b2 = listF h sBinder (listF h sType (listF h sType (strsF b1 ",\"Modifiers\":" n fModifiers) ",\"TypeArgs\":" n fTypeArgs) ",\"Extends\":" n fExtends) ",\"Binders\":" n fBinders in
+      let 1 b3 = ptrF h sGrade (ptrF h sRow (ptrF h sType b2 ",\"Result\":" n fResult) ",\"Effect\":" n fEffect) ",\"Grade\":" n fGrade in
+      let 1 b4 = listF h sDecl (ptrF h sProof (ptrF h sExpr (listF h sContract b3 ",\"Contracts\":" n fContracts) ",\"Body\":" n fBody) ",\"Proof\":" n fProof) ",\"Where\":" n fWhere in
+      let 1 b5 = listF h sField (listF h sClause (listF h sOpDecl (listF h sOpDecl b4 ",\"Ops\":" n fOps) ",\"Ctors\":" n fCtors) ",\"Clauses\":" n fClauses) ",\"Fields\":" n fFields in
+      let 1 b6 = strsF (strsF (listF h sAttr b5 ",\"Attributes\":" n fAttributes) ",\"Docs\":" n fDocs) ",\"Notes\":" n fNotes in
+      spanF h b6 n
+
+  partial fn encBinder (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = spanF h (ptrF h sType (strF (boolF (intF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Mult\":" n fMult) ",\"MultGiven\":" n fMultGiven) ",\"Name\":" n fName) ",\"Type\":" n fType) n
+
+  partial fn encType (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let 1 b1 = intF (intF (listF h sType (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Name\":" n fName) ",\"Args\":" n fArgs) ",\"Mult\":" n fMult) ",\"Universe\":" n fUniverse in
+      let 1 b2 = ptrF h sType (ptrF h sType (ptrF h sType (listF h sBinder (ptrF h sBinder b1 ",\"Binder\":" n fBinder) ",\"Binders\":" n fBinders) ",\"Result\":" n fResult) ",\"Left\":" n fLeft) ",\"Right\":" n fRight in
+      let 1 b3 = ptrF h sCap (ptrF h sFormula (ptrF h sGrade (ptrF h sRow b2 ",\"Row\":" n fRow) ",\"Grade\":" n fGrade) ",\"Pred\":" n fPred) ",\"Cap\":" n fCap in
+      spanF h b3 n
+
+  partial fn encRow (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = spanF h (listF h sLabel (strF (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Name\":" n fName) ",\"Tail\":" n fTail) ",\"Items\":" n fItems) n
+
+  partial fn encGrade (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = spanF h (ptrF h sExpr (listF h sGrade (strF (uintF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Value\":" n fValue) ",\"Name\":" n fName) ",\"Args\":" n fArgs) ",\"Term\":" n fTerm) n
+
+  partial fn encContract (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let 1 b1 = ptrF h sExpr (strF (ptrF h sFormula (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Pred\":" n fPred) ",\"Text\":" n fText) ",\"Term\":" n fTerm in
+      spanF h (strsF (ptrF h sGrade (listF h sTactic b1 ",\"Tactics\":" n fTactics) ",\"Grade\":" n fGrade) ",\"Values\":" n fValues) n
+
+  partial fn encExpr (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let sp = spanField n in
+      let 1 b1 = addSpan h (S::addString (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Span\":") sp in
+      let 1 b2 = listF h sBinder (intF (intF (strF (strF b1 ",\"Name\":" n fName) ",\"Text\":" n fText) ",\"Lit\":" n fLit) ",\"Mult\":" n fMult) ",\"Binders\":" n fBinders in
+      let 1 b3 = ptrF h sExpr (ptrF h sExpr (listF h sExpr (ptrF h sExpr b2 ",\"Fn\":" n fFn) ",\"Args\":" n fArgs) ",\"Value\":" n fValue) ",\"Body\":" n fBody in
+      let 1 b4 = listF h sCase (ptrF h sExpr (ptrF h sExpr (ptrF h sExpr b3 ",\"Then\":" n fThen) ",\"Else\":" n fElse) ",\"Scrut\":" n fScrut) ",\"Cases\":" n fCases in
+      let 1 b5 = listF h sInit (ptrF h sFormula (listF h sTactic (ptrF h sType b4 ",\"Type\":" n fType) ",\"Tactics\":" n fTactics) ",\"Pred\":" n fPred) ",\"Inits\":" n fInits in
+      S::addByte b5 125
+
+  partial fn encFormula (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let 1 b1 = ptrF h sType (strsF (strF (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Op\":" n fOp) ",\"Name\":" n fName) ",\"Vars\":" n fVars) ",\"Domain\":" n fDomain in
+      spanF h (listF h sFormula (ptrF h sFormula (strF b1 ",\"BoundOp\":" n fBoundOp) ",\"Bound\":" n fBound) ",\"Args\":" n fArgs) n
+
+  partial fn encSession (h : String) (1 b : S::Builder) (n : Node) : S::Builder ! {alloc}
+    = let 1 b1 = ptrF h sSession (ptrF h sType (strF (intF (S::addString b "{") "\"Kind\":" n fKind) ",\"Peer\":" n fPeer) ",\"Payload\":" n fPayload) ",\"Next\":" n fNext in
+      spanF h (strF (listF h sBranch b1 ",\"Branches\":" n fBranches) ",\"Name\":" n fName) n
+
+  // ---- The file ----
+
+  fn b64 (x : Int) : Int = string_byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" x
+
+  /// b with the standard base64 (padded) of s from i.
+  partial fn addBase64 (1 b : S::Builder) (s : String) (i : Int) : S::Builder ! {alloc}
+    = let n = string_len s - i in
+      if n ≤ 0 then b
+      else if n = 1 then
+        (let x = string_byte s i in
+         S::addString (S::addByte (S::addByte b (b64 (x >> 2))) (b64 ((x & 3) << 4))) "==")
+      else if n = 2 then
+        (let x = string_byte s i in
+         let y = string_byte s (i + 1) in
+         S::addByte (S::addByte (S::addByte (S::addByte b (b64 (x >> 2))) (b64 (((x & 3) << 4) | (y >> 4)))) (b64 ((y & 15) << 2))) 61)
+      else
+        let x = string_byte s i in
+        let y = string_byte s (i + 1) in
+        let z = string_byte s (i + 2) in
+        addBase64 (S::addByte (S::addByte (S::addByte (S::addByte b (b64 (x >> 2))) (b64 (((x & 3) << 4) | (y >> 4)))) (b64 (((y & 15) << 2) | (z >> 6)))) (b64 (z & 63))) s (i + 3)
+
+  partial fn addTokenSpans (h : String) (1 b : S::Builder) (ts : List L::Tok) (first : Bool) : S::Builder ! {alloc}
+    = match ts with
+      | Nil => S::addByte b 93
+      | Cons t rest => addTokenSpans h (addSpan h (if first then b else S::addByte b 44) (Some (packSpan (L::tokLo t) (L::tokHi t)))) rest false
+
+  fn isCommentKind (k : Int) : Bool = if k = 9 then true else if k = 10 then true else k = 11
+
+  partial fn comments (src : String) (ts : List L::Tok) (acc : List Node) : List Node
+    = match ts with
+      | Nil => reverse acc
+      | Cons t rest =>
+        let k = L::tokKind t in
+        if isCommentKind k then
+          (let lo = L::tokLo t in
+           let kind = (if k = 10 then 2 else if k = 11 then 3 else if L::tokHi t - lo ≥ 4 then (if string_byte src (lo + 1) = 42 then 1 else 0) else 0) in
+           comments src rest (Cons (node3 (FdI fKind kind) (FdS fText (L::tokText t)) (FdSp fSpan (packSpan lo (L::tokHi t)))) acc))
+        else comments src rest acc
+
+  partial fn proofNotes (ts : List L::Tok) (acc : List String) : List String
+    = match ts with
+      | Nil => reverse acc
+      | Cons t rest => proofNotes rest (if L::tokKind t = 11 then Cons (L::tokText t) acc else acc)
+
+  /// internal/syntax.Encode of the parsed file: its module and header
+  /// span (-1 without one), declarations, tokens, digest h, file
+  /// attributes and normalized source.
+  fn encodeFile (h : String) (1 b : S::Builder) (modName : String) (modSpan : Int) (decls : List Node) (ts : List L::Tok) (attrs : List Node) (src : String) : S::Builder ! {alloc}
+    = let 1 b1 = addJson (S::addString b "HILCST1\n{\"Module\":") modName in
+      let 1 b2 = addSpan h (S::addString b1 ",\"ModuleSpan\":") (if modSpan < 0 then None else Some modSpan) in
+      let 1 b3 = encList h sDecl (S::addString b2 ",\"Decls\":") decls in
+      let 1 b4 = (match ts with
+                | Nil => S::addString (S::addString b3 ",\"Spans\":") "null"
+                | Cons t r => addTokenSpans h (S::addString (S::addString b3 ",\"Spans\":") "[") ts true) in
+      let 1 b5 = encList h sComment (S::addString (S::addString (S::addString b4 ",\"FileHash\":\"") h) "\",\"Comments\":") (comments src ts Nil) in
+      let 1 b6 = encList h sAttr (S::addString (addStrings (S::addString b5 ",\"ProofNotes\":") (proofNotes ts Nil)) ",\"Attributes\":") attrs in
+      let 1 b7 = S::addString b6 ",\"Source\":" in
+      if string_len src = 0 then S::addString b7 "null}" else S::addString (addBase64 (S::addByte b7 34) src 0) "\"}"
+
+  // ---- Errors ----
+
+  partial fn encErrItems (h : String) (1 b : S::Builder) (es : List L::Err) : S::Builder ! {alloc}
+    = match es with
+      | Nil => S::addByte b 93
+      | Cons e rest => encErrItems h (encErr h (S::addByte b 44) e) rest
+
+  /// encoding/json of one internal/syntax.Error.
+  fn encErr (h : String) (1 b : S::Builder) (e : L::Err) : S::Builder ! {alloc}
+    = match e with
+      | L::MkErr msg line col lo hi expected =>
+        let 1 b1 = addJson (S::addString b "{\"Message\":") msg in
+        let 1 b2 = S::addInt (S::addString (S::addInt (S::addString (S::addInt (S::addString (S::addString (S::addString b1 ",\"File\":\"") h) "\",\"Offset\":") lo) ",\"Line\":") line) ",\"Column\":") col in
+        let 1 b3 = addSpan h (S::addString b2 ",\"Span\":") (Some (packSpan lo hi)) in
+        S::addByte (addStrings (S::addString b3 ",\"Expected\":") expected) 125
+
+  /// encoding/json of the errors (in order) as a JSON array.
+  fn encodeErrors (h : String) (1 b : S::Builder) (es : List L::Err) : S::Builder ! {alloc}
+    = match es with
+      | Nil => S::addString b "null"
+      | Cons e rest => encErrItems h (encErr h (S::addByte b 91) e) rest

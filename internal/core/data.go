@@ -10,7 +10,7 @@ import (
 	"hilang/internal/ir"
 )
 
-// Inductive families (§2.10, IMPLEMENTATION §3.2).
+// Inductive families (§2.10, implementation.md §3.2).
 //
 // `data D (x₁ : T₁) … (xₙ : Tₙ) (: Type u)? where C : …` declares D with the
 // telescope x₁…xₙ. A telescope position is a parameter when every
@@ -51,6 +51,9 @@ type dataInfo struct {
 	order     int  // registration order: blocks list their members by it
 	structure bool // a structure or class: one constructor, fields read by projections
 	class     bool // a class: instances are resolved by instance search
+	// laws names the class's laws (the declaration's Fields): theorems
+	// every instance proves (lawful.go).
+	laws []string
 }
 
 type ctorInfo struct {
@@ -139,6 +142,11 @@ func dataInfoOf(d *Decl) (*dataInfo, map[string]*ctorInfo, error) {
 			info.structure = true
 		case "class":
 			info.structure, info.class = true, true
+		}
+	}
+	if info.class {
+		for _, f := range d.Fields {
+			info.laws = append(info.laws, f.Name)
 		}
 	}
 	if info.sort == nil {
@@ -248,7 +256,7 @@ func checkData(k *kenv, d *Decl) error {
 	// of them in a field must be strictly positive, and they share D's
 	// parameters.
 	members := map[string]bool{d.Name: true}
-	if k.data[d.Name] != nil {
+	if k.data.At(d.Name) != nil {
 		for _, m := range dataBlock(k, d.Name) {
 			members[m.name] = true
 			if err := sameParameters(info, m); err != nil {
@@ -270,10 +278,16 @@ func checkData(k *kenv, d *Decl) error {
 		for _, b := range append(append([]*Binding(nil), ci.params...), ci.locals...) {
 			ck = ck.bind(b.Name, b.Type, ir.Erased)
 		}
+		pos := &positivity{k: k, block: members}
+		bound := map[string]bool{}
+		for _, b := range ci.locals {
+			bound[b.Name] = true
+		}
 		for _, f := range ci.fields {
-			if err := positive(members, f.Type); err != nil {
+			if err := pos.field(f.Type, bound); err != nil {
 				return typeError(c.Span, "constructor %s: %v", c.Name, err)
 			}
+			bound = withBound(bound, f.Name)
 			s, err := inferSort(ck, f.Type)
 			if err != nil {
 				return typeError(c.Span, "constructor %s: %v", c.Name, err)
@@ -289,58 +303,6 @@ func checkData(k *kenv, d *Decl) error {
 				return typeError(c.Span, "constructor %s: %s occurs in an index of %s", c.Name, m, d.Name)
 			}
 		}
-	}
-	return nil
-}
-
-// positive reports a non-strictly-positive occurrence of a member of the
-// block in a field type: a member may appear as the field's type (applied
-// to arguments that mention no member) or in the codomain of a function
-// field, never in a domain or inside another type's arguments.
-func positive(block map[string]bool, t *Term) error {
-	t = typeBase(t)
-	if t == nil {
-		return nil
-	}
-	switch t.Kind {
-	case KPi:
-		for _, b := range t.Binds {
-			if d, ok := firstMentioned(b.Type, block); ok {
-				return fmt.Errorf("%s occurs negatively (to the left of an arrow) in %s: the type is not strictly positive", d, t)
-			}
-		}
-		return positive(block, t.Args[0])
-	case KCon:
-		if block[t.Name] {
-			for _, a := range t.Args {
-				if d, ok := firstMentioned(a, block); ok {
-					return fmt.Errorf("%s occurs inside the arguments of %s in %s", d, t.Name, t)
-				}
-			}
-			return nil
-		}
-		if t.Name == "Prod" {
-			for _, a := range t.Args {
-				if err := positive(block, a); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	case KSum:
-		for _, a := range t.Args {
-			if err := positive(block, a); err != nil {
-				return err
-			}
-		}
-		return nil
-	case KRefine:
-		if len(t.Args) > 0 {
-			return positive(block, t.Args[0])
-		}
-	}
-	if d, ok := firstMentioned(t, block); ok {
-		return fmt.Errorf("%s occurs nested in %s; only direct and function-codomain occurrences are strictly positive", d, t)
 	}
 	return nil
 }
@@ -367,11 +329,11 @@ func dataBlock(k *kenv, name string) []*dataInfo {
 	edges := func(d *dataInfo) []string {
 		var out []string
 		for _, cn := range d.ctors {
-			ci := k.ctorInfo[cn]
+			ci := k.ctorInfo.At(cn)
 			if ci == nil {
 				continue
 			}
-			for other := range k.data {
+			for other := range k.data.All() {
 				if other == d.name || slices.Contains(out, other) {
 					continue
 				}
@@ -391,7 +353,7 @@ func dataBlock(k *kenv, name string) []*dataInfo {
 		for len(stack) > 0 {
 			n := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			d := k.data[n]
+			d := k.data.At(n)
 			if d == nil {
 				continue
 			}
@@ -407,7 +369,7 @@ func dataBlock(k *kenv, name string) []*dataInfo {
 	var block []*dataInfo
 	for other := range reach(name) {
 		if other == name || reach(other)[name] {
-			if d := k.data[other]; d != nil {
+			if d := k.data.At(other); d != nil {
 				block = append(block, d)
 			}
 		}
@@ -522,7 +484,7 @@ type caseBind struct {
 // ctorCase types the constructor pattern p against a scrutinee of type
 // scrutTy.
 func ctorCase(k *kenv, scrutTy *Term, p *Pattern) (*caseInfo, error) {
-	ci := k.ctorInfo[p.Name]
+	ci := k.ctorInfo.At(p.Name)
 	if ci == nil {
 		return nil, typeError(p.Span, "unknown constructor %s in pattern", p.Name)
 	}
@@ -628,7 +590,7 @@ func ctorCase(k *kenv, scrutTy *Term, p *Pattern) (*caseInfo, error) {
 				hyps = append(hyps, b.Name+" ≥ 0")
 			}
 		}
-		if proves("false", hyps) {
+		if k.oracle.proves("false", hyps) {
 			out.absurd = true
 		}
 	}
@@ -678,246 +640,12 @@ func caseContext(k *kenv, ci *caseInfo) *kenv {
 	return k
 }
 
-// --- The eliminator. ---
+// --- The eliminator (nested.go lays out the joint recursor). ---
 
-// recursorType is the type of D.rec for D in the block (the members of
-// D's mutually inductive block; D alone when it is not mutual):
-//
-//	Π{params} (motive_E : Π indices_E (x : E params indices_E) → Type)_{E ∈ block}
-//	  (one minor premise per constructor of the block)
-//	  {indices} (x : D params indices) → motive_D indices x
-//
-// where the minor premise of a constructor C of E is
-//
-//	Π{locals} fields (one hypothesis motive_F idx f per field f of a
-//	  block type F) → motive_E idx_C (C params locals fields).
-//
-// The parameters are D's; the other members' parameter names are renamed
-// to them.
-func recursorType(info *dataInfo, block []*dataInfo, ctors map[string]*ctorInfo) *Term {
-	pi := func(b *Binding, body *Term) *Term {
-		return &Term{Kind: KPi, Binds: []*Binding{b}, Args: []*Term{body}, Type: &Term{Kind: KType}}
-	}
-	v := func(n string) *Term { return &Term{Kind: KVar, Name: n} }
-	app := func(f *Term, args ...*Term) *Term {
-		if len(args) == 0 {
-			return f
-		}
-		return &Term{Kind: KApp, Args: append([]*Term{f}, args...)}
-	}
-	motives := map[string]string{}
-	members := map[string]*dataInfo{}
-	for j, m := range block {
-		motives[m.name] = motiveName(block, j)
-		members[m.name] = m
-	}
-	// rename maps a member's parameter names to D's.
-	rename := func(m *dataInfo, t *Term) *Term {
-		for j, i := range m.params {
-			if from, to := m.tele[i].Name, info.tele[info.params[j]].Name; from != to {
-				t = substTerm(t, from, v(to))
-			}
-		}
-		return t
-	}
-	family := func(m *dataInfo, indexArgs []*Term) *Term {
-		out := &Term{Kind: KCon, Name: m.name, Args: make([]*Term, len(m.tele))}
-		for j, i := range m.params {
-			out.Args[i] = v(info.tele[info.params[j]].Name)
-		}
-		for j, i := range m.indices {
-			out.Args[i] = indexArgs[j]
-		}
-		return out
-	}
-	indexVars := func(m *dataInfo) []*Term {
-		var out []*Term
-		for _, i := range m.indices {
-			out = append(out, v(m.tele[i].Name))
-		}
-		return out
-	}
-	result := app(v(motives[info.name]), append(indexVars(info), v("$x"))...)
-	ty := pi(&Binding{Name: "$x", Mult: ir.Unrestricted, Type: family(info, indexVars(info))}, result)
-	for j := len(info.indices) - 1; j >= 0; j-- {
-		b := *info.tele[info.indices[j]]
-		b.Implicit = true
-		ty = pi(&b, ty)
-	}
-	var all []*ctorInfo
-	for _, m := range block {
-		for _, cn := range m.ctors {
-			all = append(all, ctors[cn])
-		}
-	}
-	for c := len(all) - 1; c >= 0; c-- {
-		premise := rename(all[c].data, minorPremise(all[c], motives, members, v, app, pi))
-		for j, b := range all[c].params {
-			if to := info.tele[info.params[j]].Name; b.Name != to {
-				premise = substTerm(premise, b.Name, v(to))
-			}
-		}
-		ty = pi(&Binding{Name: "$minor" + strconv.Itoa(c), Mult: ir.Unrestricted, Type: premise}, ty)
-	}
-	for j := len(block) - 1; j >= 0; j-- {
-		m := block[j]
-		// motive_E : Π indices_E (x : E …) → Type
-		motiveTy := pi(&Binding{Name: "$x", Mult: ir.Unrestricted, Type: family(m, indexVars(m))}, &Term{Kind: KType})
-		for i := len(m.indices) - 1; i >= 0; i-- {
-			b := *m.tele[m.indices[i]]
-			b.Type = rename(m, b.Type)
-			motiveTy = pi(&b, motiveTy)
-		}
-		ty = pi(&Binding{Name: motives[m.name], Mult: ir.Unrestricted, Type: motiveTy}, ty)
-	}
-	for j := len(info.params) - 1; j >= 0; j-- {
-		b := *info.tele[info.params[j]]
-		b.Implicit, b.Mult = true, ir.Erased
-		ty = pi(&b, ty)
-	}
-	return ty
-}
-
-// motiveName names the motive of the j-th member of a block.
-func motiveName(block []*dataInfo, j int) string {
-	if len(block) == 1 {
-		return "$motive"
-	}
-	return "$motive" + strconv.Itoa(j)
-}
-
-func minorPremise(ci *ctorInfo, motives map[string]string, members map[string]*dataInfo, v func(string) *Term,
-	app func(*Term, ...*Term) *Term, pi func(*Binding, *Term) *Term) *Term {
-	indexOf := func(d *dataInfo, t *Term) []*Term {
-		var out []*Term
-		for _, i := range d.indices {
-			out = append(out, t.Args[i])
-		}
-		return out
-	}
-	ctorArgs := []*Term{}
-	for _, b := range ci.params {
-		ctorArgs = append(ctorArgs, v(b.Name))
-	}
-	for _, b := range ci.locals {
-		ctorArgs = append(ctorArgs, v(b.Name))
-	}
-	for i, f := range ci.fields {
-		ctorArgs = append(ctorArgs, v(fieldName(f, i)))
-	}
-	body := app(v(motives[ci.data.name]), append(indexOf(ci.data, ci.result), app(v(ci.name), ctorArgs...))...)
-	for i := len(ci.fields) - 1; i >= 0; i-- {
-		f := ci.fields[i]
-		if r := typeBase(f.Type); r != nil && r.Kind == KCon && motives[r.Name] != "" {
-			ih := app(v(motives[r.Name]), append(indexOf(members[r.Name], r), v(fieldName(f, i)))...)
-			body = pi(&Binding{Name: "$ih" + strconv.Itoa(i), Mult: ir.Unrestricted, Type: ih}, body)
-		}
-	}
-	for i := len(ci.fields) - 1; i >= 0; i-- {
-		f := *ci.fields[i]
-		f.Name = fieldName(ci.fields[i], i)
-		body = pi(&f, body)
-	}
-	for i := len(ci.locals) - 1; i >= 0; i-- {
-		b := *ci.locals[i]
-		body = pi(&b, body)
-	}
-	return body
-}
-
+// fieldName names a constructor's i-th field in its minor premise.
 func fieldName(f *Binding, i int) string {
 	if f.Name != "" && f.Name != "_" {
 		return f.Name
 	}
 	return "$f" + strconv.Itoa(i)
-}
-
-// recursor ι-reduces D.rec params motives minors indices (C … fields),
-// with C a constructor of a member E of D's block, to C's minor premise
-// applied to its index variables, fields and the recursive results (the
-// recursor of the member each recursive field belongs to).
-func (e *evaluator) recursor(call *value) (*value, bool) {
-	name := call.name[:len(call.name)-len(".rec")]
-	info := e.k.data[name]
-	if info == nil {
-		return nil, false
-	}
-	block := dataBlock(e.k, name)
-	nctors := 0
-	for _, m := range block {
-		nctors += len(m.ctors)
-	}
-	shared := len(info.params) + len(block) + nctors
-	n := shared + len(info.indices) + 1
-	if len(call.spine) != n {
-		return nil, false
-	}
-	args := make([]*value, n)
-	for i, el := range call.spine {
-		if el.kind != eApp {
-			return nil, false
-		}
-		args[i] = el.arg
-	}
-	major := args[n-1]
-	if major.kind != vCtorV {
-		return nil, false
-	}
-	ci := e.k.ctorInfo[major.name]
-	if ci == nil || ci.data != info {
-		return nil, false
-	}
-	c, at := -1, 0
-	for _, m := range block {
-		for _, cn := range m.ctors {
-			if cn == major.name {
-				c = at
-			}
-			at++
-		}
-	}
-	minor := args[len(info.params)+len(block)+c]
-	own := major.args[len(info.params):]
-	if len(own) != len(ci.locals)+len(ci.fields) {
-		return nil, false
-	}
-	out := minor
-	for _, a := range own {
-		out = e.apply(out, a)
-	}
-	members := map[string]*dataInfo{}
-	for _, m := range block {
-		members[m.name] = m
-	}
-	for i, f := range ci.fields {
-		r := typeBase(f.Type)
-		if r == nil || r.Kind != KCon || members[r.Name] == nil {
-			continue
-		}
-		rec := &value{kind: vNeu, level: -1, name: r.Name + ".rec"}
-		for _, a := range args[:shared] {
-			rec = withElim(rec, elim{kind: eApp, arg: a})
-		}
-		// The recursive field's indices, read from its type under the
-		// constructor's own arguments.
-		env := (*venv)(nil)
-		for j, b := range ci.params {
-			env = &venv{name: b.Name, val: args[j], parent: env}
-		}
-		for j, b := range ci.locals {
-			env = &venv{name: b.Name, val: own[j], parent: env}
-		}
-		for j, g := range ci.fields[:i] {
-			env = &venv{name: fieldName(g, j), val: own[len(ci.locals)+j], parent: env}
-		}
-		for _, ix := range members[r.Name].indices {
-			rec = withElim(rec, elim{kind: eApp, arg: e.eval(r.Args[ix], env)})
-		}
-		rec = withElim(rec, elim{kind: eApp, arg: own[len(ci.locals)+i]})
-		if v, ok := e.recursor(rec); ok {
-			rec = v
-		}
-		out = e.apply(out, rec)
-	}
-	return out, true
 }

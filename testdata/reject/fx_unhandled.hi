@@ -1,3 +1,4 @@
+// expect-error: E.PASS message="pass cps-convert: entry main performs log of effect Log, which no handler handles; native"
 module example::fx_unhandled where
   effect Ask { ask : Int -> Int }
   effect Log { log : Int -> Int }

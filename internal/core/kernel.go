@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"hilang/internal/core/track"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 	"strconv"
@@ -19,16 +20,23 @@ type kBinding struct {
 	Value *Term
 }
 
+// kenv is a kernel context. Its global tables are track tables: in an
+// admission check every read of them is recorded (declmemo.go).
 type kenv struct {
 	bindings  []kBinding
-	globals   map[string]*Term
-	effects   map[string][]*Op
-	ctors     map[string]*Term
-	protocols map[string]*sessionType
+	globals   *track.Table[*Term]
+	effects   *track.Table[[]*Op]
+	ctors     *track.Table[*Term]
+	protocols *track.Table[[]*protocolRole] // protocol roles by role name
 	file      hash.Hash
-	defs      map[string]*Decl     // definitions δ may unfold
-	data      map[string]*dataInfo // inductive families
-	ctorInfo  map[string]*ctorInfo // their constructors
+	defs      *track.Table[*Decl]     // definitions δ may unfold
+	data      *track.Table[*dataInfo] // inductive families
+	ctorInfo  *track.Table[*ctorInfo] // their constructors
+	// native are the effects declared @[native], whose operations the
+	// target performs when no handler does (std::io's Io).
+	native *track.Table[bool]
+	// oracle settles the arithmetic questions checking asks.
+	oracle *oracle
 }
 
 // define binds name to a value of type typ.
@@ -46,10 +54,10 @@ func (k *kenv) withMult(m ir.Mult) *kenv {
 
 // ctorData is the family a constructor builds.
 func (k *kenv) ctorData(name string) *dataInfo {
-	if k == nil || k.ctorInfo == nil {
+	if k == nil {
 		return nil
 	}
-	if ci := k.ctorInfo[name]; ci != nil {
+	if ci := k.ctorInfo.At(name); ci != nil {
 		return ci.data
 	}
 	return nil
@@ -62,32 +70,28 @@ func (k *kenv) registerData(d *Decl) error {
 	if err != nil {
 		return typeError(d.Span, "%v", err)
 	}
-	if k.data == nil {
-		k.data = map[string]*dataInfo{}
-	}
-	if k.ctorInfo == nil {
-		k.ctorInfo = map[string]*ctorInfo{}
-	}
-	if old := k.data[d.Name]; old != nil {
+	if old := k.data.At(d.Name); old != nil {
 		info.order = old.order
 	} else {
-		info.order = len(k.data)
+		info.order = k.data.Len()
 	}
-	k.data[d.Name] = info
-	k.globals[d.Name] = dataTypeOf(info)
+	k.data.Set(d.Name, info)
+	k.globals.Set(d.Name, dataTypeOf(info))
 	for _, c := range d.Ctors {
-		k.ctors[c.Name] = c.Type
-		k.globals[c.Name] = c.Type
-		k.ctorInfo[c.Name] = ctors[c.Name]
+		k.ctors.Set(c.Name, c.Type)
+		k.globals.Set(c.Name, c.Type)
+		k.ctorInfo.Set(c.Name, ctors[c.Name])
 	}
 	return nil
 }
 
 // registerRecursors gives every registered family its (joint) recursor,
 // once the families of the module are all registered: a recursor's type
-// depends on the family's whole mutually inductive block.
+// depends on the family's whole mutually inductive block. The block's
+// first family also names the recursors of the block's auxiliary members
+// (nested.go).
 func (k *kenv) registerRecursors() {
-	for name, info := range k.data {
+	for name, info := range k.data.All() {
 		block := dataBlock(k, name)
 		for _, m := range block {
 			if err := sameParameters(info, m); err != nil {
@@ -95,26 +99,32 @@ func (k *kenv) registerRecursors() {
 				break
 			}
 		}
-		k.globals[name+".rec"] = recursorType(info, block, k.ctorInfo)
+		L := recLayoutOf(k, info, block)
+		k.globals.Set(name+".rec", L.recursorType(L.member(info)))
+		if L.member(info) == 0 {
+			for j := L.block; j < len(L.members); j++ {
+				k.globals.Set(L.members[j].rec, L.recursorType(j))
+			}
+		}
 	}
 }
 
 // findOperation finds an operation by label (`E.op`, `E<T>.op`), or by
 // bare name when exactly one effect declares it.
-func findOperation(effects map[string][]*Op, name string) *Op {
+func findOperation(effects *track.Table[[]*Op], name string) *Op {
 	if eff, op := splitLabel(name); eff != "" {
-		for _, o := range effects[effectBase(eff)] {
+		for _, o := range effects.At(effectBase(eff)) {
 			if o.Name == op {
 				return o
 			}
 		}
 		return nil
 	}
-	if ops := effects[name]; len(ops) != 0 {
+	if ops := effects.At(name); len(ops) != 0 {
 		return ops[0]
 	}
 	var found *Op
-	for _, ops := range effects {
+	for _, ops := range effects.All() {
 		for _, op := range ops {
 			if op.Name == name {
 				if found != nil {
@@ -129,7 +139,9 @@ func findOperation(effects map[string][]*Op, name string) *Op {
 
 func (k *kenv) bind(name string, typ *Term, mult ir.Mult) *kenv {
 	if k == nil {
-		k = &kenv{globals: map[string]*Term{}, effects: map[string][]*Op{}}
+		k = &kenv{globals: track.Wrap[*Term](nil), effects: track.Wrap[[]*Op](nil), ctors: track.Wrap[*Term](nil),
+			protocols: track.Wrap[[]*protocolRole](nil), defs: track.Wrap[*Decl](nil),
+			data: track.Wrap[*dataInfo](nil), ctorInfo: track.Wrap[*ctorInfo](nil), native: track.Wrap[bool](nil)}
 	}
 	n := *k
 	n.bindings = append(append([]kBinding(nil), k.bindings...), kBinding{Name: name, Type: typ, Mult: mult})
@@ -149,10 +161,10 @@ func (k *kenv) lookup(name string) (*kBinding, bool) {
 }
 
 func (k *kenv) globalType(name string) (*Term, bool) {
-	if k == nil || k.globals == nil {
+	if k == nil {
 		return nil, false
 	}
-	if t, ok := k.globals[name]; ok {
+	if t, ok := k.globals.Get(name); ok {
 		return t, true
 	}
 	return builtinType(name)
@@ -261,13 +273,6 @@ func isFloatPrim(name string) bool {
 	return false
 }
 
-func checkTypeRet(k *kenv, t *Term) (*Term, error) {
-	if err := checkType(k, t); err != nil {
-		return nil, err
-	}
-	return t, nil
-}
-
 func checkFormula(k *kenv, f *Formula) error {
 	if f == nil {
 		return errors.New("core: nil formula")
@@ -290,23 +295,41 @@ func checkFormula(k *kenv, f *Formula) error {
 			return errors.New("core: malformed negation")
 		}
 		return checkFormula(k, f.Args[0])
+	case FormForall, FormExists:
+		if len(f.Args) != 1 || !isBoundName(f.Var) {
+			return errors.New("core: malformed quantifier")
+		}
+		for _, l := range []*LinExpr{f.Left, f.Right} {
+			if l != nil {
+				if err := checkFormulaVars(k, &Formula{Kind: FormAtom, Left: l, Right: &LinExpr{}}); err != nil {
+					return err
+				}
+			}
+		}
+		return checkFormula(k, f.Args[0])
 	default:
 		if f.Left == nil || f.Right == nil {
 			return errors.New("core: malformed atom")
 		}
-		vars := map[string]bool{}
-		formulaVars(f, vars)
-		for name := range vars {
-			if _, ok := k.lookup(name); !ok {
-				if g, ok2 := k.globalType(name); !ok2 || g == nil {
-					if _, ctor := k.ctors[name]; !ctor {
-						return fmt.Errorf("core: unbound refinement variable %s", name)
-					}
+		return checkFormulaVars(k, f)
+	}
+}
+
+// checkFormulaVars checks that the free variables of an atom are bound
+// (quantified variables are bound by their quantifier).
+func checkFormulaVars(k *kenv, f *Formula) error {
+	vars := map[string]bool{}
+	formulaVars(f, vars)
+	for name := range vars {
+		if _, ok := k.lookup(name); !ok {
+			if g, ok2 := k.globalType(name); !ok2 || g == nil {
+				if _, ctor := k.ctors.Get(name); !ctor {
+					return fmt.Errorf("core: unbound refinement variable %s", name)
 				}
 			}
 		}
-		return nil
 	}
+	return nil
 }
 
 func effectLabelName(name string) string {
@@ -314,13 +337,6 @@ func effectLabelName(name string) string {
 		return name[:i]
 	}
 	return name
-}
-
-func opsFor(k *kenv, name string) []*Op {
-	if k == nil || k.effects == nil {
-		return nil
-	}
-	return k.effects[effectLabelName(name)]
 }
 
 // resultTypeOf is an operation's result type: the codomain of its Π
@@ -352,16 +368,6 @@ func ctorSignature(ty *Term) ([]*Term, *Term) {
 		ty = ty.Args[0]
 	}
 	return fields, ty
-}
-
-func typeArgs(t *Term) []*Term {
-	if t == nil {
-		return nil
-	}
-	if t.Kind == KCon || t.Kind == KSum || t.Kind == KSigma || t.Kind == KProd {
-		return t.Args
-	}
-	return nil
 }
 
 // simpleDefEq compares terms that are already in the first-order
@@ -551,23 +557,6 @@ func proofGoal(t *Term) string {
 		return t.Proof.Goal
 	}
 	return t.Text
-}
-
-// refineKey identifies a refinement's predicate up to the name of its
-// variable and arithmetic normalization.
-func refineKey(t *Term) string {
-	if t.Formula == nil {
-		return ""
-	}
-	v := t.Name
-	if v == "" || v == "_" {
-		v = "v"
-	}
-	f, err := substFormula(t.Formula, map[string]*LinExpr{v: linAtom("$v")})
-	if err != nil {
-		return "!" + t.Formula.String()
-	}
-	return formulaKey(f)
 }
 
 // eraseRefinements strips refinements down to the base type.

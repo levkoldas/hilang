@@ -1,0 +1,212 @@
+/// The operating system through std::io's `Io` effect: files and
+/// directories (failures as an `IoError`), the command line, the
+/// environment, clocks, sleeping and the exit status. Not opened by the
+/// prelude: import it where it is used.
+module std::os where
+  @[open] import std::io
+  @[open] import std::list
+  @[open] import std::option
+  @[open] import std::result
+
+  /// Why a file operation failed: the common causes by name, any other
+  /// by its code (the Linux errno number, on every target).
+  data IoError where
+    NotFound : IoError
+    PermissionDenied : IoError
+    AlreadyExists : IoError
+    IsADirectory : IoError
+    NotADirectory : IoError
+    DirectoryNotEmpty : IoError
+    BadDescriptor : IoError
+    NoSpace : IoError
+    InvalidArgument : IoError
+    OtherError : Int -> IoError
+
+  /// The error with code e (a positive errno).
+  total fn ioError (e : Int) : IoError
+    = if e = 2 then NotFound
+      else if e = 13 then PermissionDenied
+      else if e = 1 then PermissionDenied
+      else if e = 17 then AlreadyExists
+      else if e = 21 then IsADirectory
+      else if e = 20 then NotADirectory
+      else if e = 39 then DirectoryNotEmpty
+      else if e = 9 then BadDescriptor
+      else if e = 28 then NoSpace
+      else if e = 22 then InvalidArgument
+      else OtherError e
+
+  /// The code of an error (its errno number).
+  total fn errorCode (e : IoError) : Int
+    = match e with
+      | NotFound => 2
+      | PermissionDenied => 13
+      | AlreadyExists => 17
+      | IsADirectory => 21
+      | NotADirectory => 20
+      | DirectoryNotEmpty => 39
+      | BadDescriptor => 9
+      | NoSpace => 28
+      | InvalidArgument => 22
+      | OtherError c => c
+
+  /// A short description of an error.
+  instance displayIoError : Display IoError where
+    display fd e = match e with
+      | NotFound => perform Io.write(fd, "not found")
+      | PermissionDenied => perform Io.write(fd, "permission denied")
+      | AlreadyExists => perform Io.write(fd, "already exists")
+      | IsADirectory => perform Io.write(fd, "is a directory")
+      | NotADirectory => perform Io.write(fd, "not a directory")
+      | DirectoryNotEmpty => perform Io.write(fd, "directory not empty")
+      | BadDescriptor => perform Io.write(fd, "bad descriptor")
+      | NoSpace => perform Io.write(fd, "no space left")
+      | InvalidArgument => perform Io.write(fd, "invalid argument")
+      | OtherError c => let u = perform Io.write(fd, "error ") in perform Io.writeInt(fd, c)
+
+  /// r as a result: a non-negative value, or the error of a negated code.
+  total fn checked (r : Int) : Result IoError Int = if r < 0 then Err (ioError (0 - r)) else Ok r
+
+  /// r as a result without a value.
+  total fn checkedUnit (r : Int) : Result IoError () = if r < 0 then Err (ioError (0 - r)) else Ok ()
+
+  /// A descriptor for reading the file at path.
+  fn openRead (path : String) : Result IoError Int ! {Io} = checked (perform Io.open(path, 0))
+
+  /// A descriptor for writing the file at path, created (mode 0644) or
+  /// truncated.
+  fn createFile (path : String) : Result IoError Int ! {Io} = checked (perform Io.open(path, 1))
+
+  /// A descriptor writing at the end of the file at path, created when
+  /// missing.
+  fn openAppend (path : String) : Result IoError Int ! {Io} = checked (perform Io.open(path, 2))
+
+  /// Closes a descriptor; a failure reports data that may not have been
+  /// written.
+  fn closeFile (fd : Int) : Result IoError () ! {Io} = checkedUnit (perform Io.close(fd))
+
+  /// Writes all of s to descriptor fd.
+  fn writeString (fd : Int) (s : String) : Result IoError () ! {Io} = checkedUnit (perform Io.put(fd, s))
+
+  /// Reads descriptor fd to its end.
+  fn readToEnd (fd : Int) : String ! {Io} = perform Io.readAll(fd)
+
+  /// The contents of the file at path.
+  fn readFile (path : String) : Result IoError String ! {Io}
+    = match openRead path with
+      | Err e => Err e
+      | Ok fd => let s = perform Io.readAll(fd) in (match closeFile fd with
+                                                    | Err e => Err e
+                                                    | Ok u => Ok s)
+
+  /// Writes the remaining result of a write and closes fd: the first
+  /// failure wins.
+  fn finish (fd : Int) (w : Result IoError ()) : Result IoError () ! {Io}
+    = let c = closeFile fd in (match w with
+                               | Err e => Err e
+                               | Ok u => c)
+
+  /// Replaces the file at path by s (creating it).
+  fn writeFile (path : String) (s : String) : Result IoError () ! {Io}
+    = match createFile path with
+      | Err e => Err e
+      | Ok fd => finish fd (writeString fd s)
+
+  /// Appends s to the file at path (creating it).
+  fn appendFile (path : String) (s : String) : Result IoError () ! {Io}
+    = match openAppend path with
+      | Err e => Err e
+      | Ok fd => finish fd (writeString fd s)
+
+  /// The size of the file at path in bytes.
+  fn fileSize (path : String) : Result IoError Int ! {Io} = checked (perform Io.stat(path, 0))
+
+  /// Whether path names a directory (following symbolic links).
+  fn isDirectory (path : String) : Bool ! {Io} = perform Io.stat(path, 1) = 1
+
+  /// Whether path names a file (following symbolic links).
+  fn isFile (path : String) : Bool ! {Io} = perform Io.stat(path, 1) = 0
+
+  /// Whether something exists at path (following symbolic links).
+  fn exists (path : String) : Bool ! {Io} = perform Io.stat(path, 1) ≥ 0
+
+  /// The modification time of path in nanoseconds since the epoch.
+  fn modifiedTime (path : String) : Result IoError Int ! {Io} = checked (perform Io.stat(path, 2))
+
+  /// Removes the file at path.
+  fn removeFile (path : String) : Result IoError () ! {Io} = checkedUnit (perform Io.unlink(path, 0))
+
+  /// Removes the empty directory at path.
+  fn removeDir (path : String) : Result IoError () ! {Io} = checkedUnit (perform Io.unlink(path, 1))
+
+  /// Renames from to to, replacing a file at to.
+  fn renamePath (from : String) (to : String) : Result IoError () ! {Io} = checkedUnit (perform Io.rename(from, to))
+
+  /// Creates the directory path (mode 0777 less the umask).
+  fn createDir (path : String) : Result IoError () ! {Io} = checkedUnit (perform Io.mkdir(path))
+
+  /// The pieces of s from byte i on, each ended by a NUL byte, onto acc
+  /// in reverse; the piece in progress starts at start.
+  total fn nulPieces (s : String) (start : Nat) (i : Nat) (acc : List String) : List String ! {alloc}
+    decreases string_len s - i
+    = if i ≥ string_len s then acc
+      else if string_byte s i = 0 then nulPieces s (i + 1) (i + 1) (Cons (string_slice s start i) acc)
+      else nulPieces s start (i + 1) acc
+
+  /// The NUL-terminated pieces of s, in order.
+  total fn splitNul (s : String) : List String ! {alloc} = reverse (nulPieces s 0 0 Nil)
+
+  /// The names in the directory at path, in no particular order, without
+  /// "." and "..".
+  fn listDir (path : String) : Result IoError (List String) ! {Io, alloc}
+    = match checked (perform Io.open(path, 3)) with
+      | Err e => Err e
+      | Ok fd => let names = splitNul (perform Io.readDir(fd)) in (match closeFile fd with
+                                                                   | Err e => Err e
+                                                                   | Ok u => Ok names)
+
+  /// The command-line arguments after the program name.
+  fn arguments : List String ! {Io, alloc}
+    = match splitNul (perform Io.args(())) with
+      | Nil => Nil
+      | Cons name rest => rest
+
+  /// The name the program was started with ("" when there is none).
+  fn programName : String ! {Io, alloc}
+    = match splitNul (perform Io.args(())) with
+      | Nil => ""
+      | Cons name rest => name
+
+  /// The environment's entries, NAME=value.
+  fn environment : List String ! {Io, alloc} = splitNul (perform Io.environ(()))
+
+  /// Whether entry starts with name and "=".
+  total fn entryNamed (name : String) (entry : String) : Bool
+    = let n = string_len name in
+      if string_len entry ≤ n then false
+      else if string_byte entry n = 61 then string_eq (string_slice entry 0 n) name
+      else false
+
+  /// The value of the first entry of es named name.
+  total fn lookupIn (name : String) (es : List String) : Option String ! {alloc}
+    = match es with
+      | Nil => None
+      | Cons e rest => if entryNamed name e then Some (string_slice e (string_len name + 1) (string_len e)) else lookupIn name rest
+
+  /// The value of the environment variable name, if it is set.
+  fn lookupEnv (name : String) : Option String ! {Io, alloc} = lookupIn name (environment)
+
+  /// Nanoseconds since 1970-01-01 00:00:00 UTC (the realtime clock).
+  fn now : Int ! {Io} = perform Io.clock(0)
+
+  /// Nanoseconds of the monotonic clock: for measuring intervals.
+  fn monotonic : Int ! {Io} = perform Io.clock(1)
+
+  /// Suspends the program for at least ns nanoseconds.
+  fn sleepNanos (ns : Int) : () ! {Io} = perform Io.sleep(ns)
+
+  /// Suspends the program for at least ms milliseconds.
+  fn sleepMillis (ms : Int) : () ! {Io} = perform Io.sleep(ms * 1000000)
+
+  /// Writes the pending output and ends the program with status code.
+  fn exitWith (code : Int) : () ! {Io} = perform Io.exit(code)

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=9 message="sensors: the buffers need 12 tokens, the memory holds 8"
 module example::rt_space where
   @[open] import std::rt
 

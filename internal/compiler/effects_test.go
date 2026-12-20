@@ -4,10 +4,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"testing"
 	"time"
+
+	"hilang/internal/cbor"
 )
 
 // effectCase is an effect-handler program run with argument n, natively
@@ -96,8 +99,7 @@ func TestEffectHandlersRunOnHostAndWasm(t *testing.T) {
 				}
 			}
 			if nodeErr != nil {
-				t.Log("node not installed; wasm32 not executed")
-				return
+				t.Skip("node not installed: wasm32-wasi and wasm64-wasi not executed")
 			}
 			for _, wt := range []string{"wasm32-wasi", "wasm64-wasi"} {
 				out, rep, err := Compile(src, Options{Target: wt, Emit: "elf", Solver: "z3"})
@@ -195,5 +197,46 @@ func TestImportanceHandlerCompilesPromptly(t *testing.T) {
 	writeExecutable(t, path, r.out)
 	if got := runExit(t, exec.Command(path)); got != 150 {
 		t.Fatalf("exited %d, want 150", got)
+	}
+}
+
+// The manifest's semantics record each protocol with its roles' session
+// types, and the capabilities and session endpoints the signatures take:
+// an effect operation's capability parameter and a function's unique
+// device capability and endpoint.
+func TestManifestRecordsProtocolsSessionsAndCapabilities(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile("../../testdata/maximal_signature.hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, rep, err := Compile(src, Options{Emit: "check", Solver: "kernel"})
+	if err != nil {
+		t.Fatalf("%v (%v)", err, rep.Diagnostics)
+	}
+	fields, err := cbor.Decode(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sem, _ := fields.(map[string]any)["semantics"].(map[string]any)
+	want := map[string]any{
+		"protocols": []any{map[string]any{"name": "ClientServer", "roles": []any{
+			map[string]any{"role": "client", "session": "!Int.end"},
+			map[string]any{"role": "server", "session": "?Int.end"},
+		}}},
+		"sessions": []any{map[string]any{
+			"decl": "signal", "position": "param", "name": "c", "role": "client", "protocols": []any{"ClientServer"},
+		}},
+		"capabilities": []any{
+			map[string]any{"decl": "Device", "position": "op", "name": "give", "type": "cap<MMIO(0x1000), W, ref>",
+				"resource": "MMIO", "rights": "W", "role": "ref"},
+			map[string]any{"decl": "signal", "position": "param", "name": "dev", "type": "cap<MMIO(0x1000), R|W, iso>",
+				"resource": "MMIO", "rights": "R|W", "role": "iso"},
+		},
+	}
+	for key, w := range want {
+		if !reflect.DeepEqual(sem[key], w) {
+			t.Errorf("semantics %s = %#v, want %#v", key, sem[key], w)
+		}
 	}
 }

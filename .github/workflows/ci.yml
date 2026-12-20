@@ -29,7 +29,7 @@ jobs:
           go generate ./internal/passes
           git diff --exit-code internal/passes/passes.json docs/reference/pass-classification.md
       - name: Full Go test suite
-        run: go test ./...
+        run: make test
       - name: Build reproducible toolchain (all 55 tools)
         run: |
           mkdir -p "$RUNNER_TEMP/hilang"
@@ -61,7 +61,7 @@ jobs:
           himanifest verify "$out/fact.llvm.elf"
       - name: Cross-target differential execution (x86-64, freestanding emulator, Wasm32/64, eBPF VM)
         run: hitest --suite testdata --cross all --mode cross
-      - name: Unit, property, golden, kernel corpus, reject, differential, cost, and 52 domain suites
+      - name: Unit, property, golden, kernel corpus, reject, differential, cost, and semantic suites
         run: |
           hitest --suite testdata --mode all
           hitest --suite testdata/fact.hi --mode unit --domains

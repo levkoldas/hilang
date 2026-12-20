@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-qual line=6 message="toolchain: folder failed 3 validation cases"
 module reject::cert_failed where
   effect Qual { component : String -> Int -> Int -> Int; relation : String -> String -> Int; result : String -> Int -> Int -> Int }
 

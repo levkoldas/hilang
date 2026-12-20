@@ -1,9 +1,9 @@
 package toolkit
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,13 +11,15 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"hilang/internal/build"
@@ -25,8 +27,10 @@ import (
 	"hilang/internal/compiler"
 	"hilang/internal/dap"
 	"hilang/internal/hash"
+	"hilang/internal/lint"
 	"hilang/internal/lsp"
 	"hilang/internal/passes"
+	"hilang/internal/pkgs"
 	"hilang/internal/syntax"
 	"hilang/internal/verify"
 	"hilang/pkg/manifest"
@@ -79,12 +83,13 @@ func init() {
 			{Name: "disable-pass", Kind: FlagList, Help: "disable a backend optimization stage for A/B measurements (repeatable)"},
 			{Name: "freestanding", Kind: FlagBool, Help: "freestanding target"},
 			{Name: "image", Kind: FlagValue, Default: "", Help: "bin|hex"},
-			{Name: "compile-contracts", Kind: FlagBool, Help: "emit contract monitors before implementation"},
+			{Name: "arena", Kind: FlagValue, Default: "", Help: "freestanding arena size in bytes, with an optional K, M or G (default: the entry's proved allocation bound, else 64M)"},
 			{Name: "explain", Kind: FlagBool, Help: "emit structured JSON explanations"},
 			{Name: "llm-strategy", Kind: FlagBool, Help: "use LLM-guided proof synthesis strategy"},
 			{Name: "module-path", Kind: FlagList, Help: "directory searched for imports (a::b is a/b.hi); repeatable"},
 			{Name: "library", Kind: FlagBool, Help: "compile a module as a library object for separate compilation (with --emit=obj)"},
 			{Name: "separate", Kind: FlagBool, Help: "compile each imported module to its own object and link them (default: whole-program optimization)"},
+			{Name: "link", Kind: FlagList, Help: "a C object or static archive (.a) defining foreign functions, linked into the executable (--emit=elf); repeatable"},
 			{Name: "profile-generate", Kind: FlagBool, Help: "instrument native code; the program writes hilang.profile at exit"},
 			{Name: "profile-use", Kind: FlagValue, Help: "optimize with a profile an instrumented build wrote"},
 			{Name: "cache-dir", Kind: FlagValue, Default: "", Help: "content-addressed cache for backend queries (empty: in-memory)"},
@@ -104,7 +109,6 @@ func init() {
 		Summary: "Hermetic, cached builds from a Starlark BUILD.hi file (local CAS, REAPI remote cache, sandboxed actions).",
 		Options: []Option{
 			{Name: "config", Kind: FlagValue, Default: "BUILD.hi", Help: "build config path"},
-			{Name: "cache", Kind: FlagValue, Default: "", Help: "local CAS and action cache directory (default: .hicache in the workspace)"},
 			{Name: "remote", Kind: FlagValue, Help: "REAPI v2 cache endpoint grpc://host:port[/instance]"},
 			{Name: "sandbox", Kind: FlagValue, Default: "linux", Help: "linux (user/mount/net/pid namespaces + seccomp) | none"},
 			{Name: "hic", Kind: FlagValue, Help: "hic binary for the persistent worker (default: beside hibuild, then PATH)"},
@@ -122,7 +126,7 @@ func init() {
 	})
 	Register(Command{
 		Name:    "hils",
-		Summary: "LSP 3.18 language server with diagnostics, hover, proofs, and inlay hints.",
+		Summary: "LSP 3.18 language server: diagnostics and lint fixes, hover with proof state, definitions, references, rename, completion, signature help, inlay hints, semantic tokens, symbols and formatting.",
 		Options: []Option{
 			{Name: "stdio", Kind: FlagBool, Help: "use stdio framing"},
 			{Name: "port", Kind: FlagValue, Help: "TCP port for LSP JSON-RPC"},
@@ -143,11 +147,12 @@ func init() {
 		Summary: "Run unit, cross-target, property, golden, fuzz, metamorphic, repro, kernel-corpus, differential and cost tests.",
 		Options: []Option{
 			{Name: "suite", Kind: FlagValue, Default: ".", Help: "test suite file or directory"},
-			{Name: "domains", Kind: FlagBool, Help: "run all 52 domain semantic suites"},
+			{Name: "module-path", Kind: FlagList, Help: "import directory searched before the suite root; repeatable"},
+			{Name: "domains", Kind: FlagBool, Help: "run the foundational (parse, check, codegen, validation) and domain-tool semantic suites"},
 			{Name: "domain-out", Kind: FlagValue, Help: "write the domain suite report to a JSON file"},
-			{Name: "mode", Kind: FlagValue, Default: "all", Help: "unit|cross|property|golden|fuzz|metamorphic|repro|kernel|differential|cost|all (all: unit, property, golden, kernel, differential, cost)"},
+			{Name: "mode", Kind: FlagValue, Default: "all", Help: "unit|cross|matrix|property|golden|fuzz|metamorphic|repro|kernel|reject|differential|cost|perf|ab|conformance|all (all: unit, property, golden, kernel, reject, differential, cost)"},
 			{Name: "cross", Kind: FlagValue, Help: "run each program on these targets (comma-separated triples, or all) and compare with this machine"},
-			{Name: "update", Kind: FlagBool, Help: "golden: (re)write the .golden sidecars from this run"},
+			{Name: "update", Kind: FlagBool, Help: "golden: (re)write the .golden sidecars from this run; conformance: (re)write docs/reference/conformance-audit.md"},
 			{Name: "cases", Kind: FlagValue, Default: "100", Help: "property: generated inputs per property"},
 			{Name: "iterations", Kind: FlagValue, Default: "200", Help: "fuzz: mutated inputs per program"},
 			{Name: "kernel-corpus", Kind: FlagValue, Help: "kernel: corpus directory with accept/ and reject/ (default: <suite>/kernel)"},
@@ -180,12 +185,13 @@ func init() {
 		Summary: "Generate deterministic documentation from /// docs and declarations.",
 		Options: []Option{
 			{Name: "out", Kind: FlagValue, Default: "docs", Help: "output directory"},
+			{Name: "module-path", Kind: FlagList, Help: "directory searched for imports; repeatable"},
 		},
 		Run: runHidoc,
 	})
 	Register(Command{
 		Name:    "hirepl",
-		Summary: "REPL: checks declarations and evaluates Int expressions under the backend's reference interpreter.",
+		Summary: "REPL: declarations join an incrementally elaborated session; expressions of any type are evaluated under the backend's reference interpreter and printed with their Display instance.",
 		Options: []Option{
 			{Name: "target", Kind: FlagValue, Help: "target triple (default: this machine)"},
 			{Name: "target-cpu", Kind: FlagValue, Help: "the exact CPU (default: native)"},
@@ -206,9 +212,9 @@ func init() {
 	})
 	Register(Command{
 		Name:    "hiboot",
-		Summary: "Bootstrap self-check: tools, standard library, passes, and targets.",
+		Summary: "Bootstrap inventory (tools, standard library, passes, targets) and, with --verify, the rebuild chain.",
 		Options: []Option{
-			{Name: "verify", Kind: FlagBool, Help: "verify the bootstrap chain: pinned inputs, hic rebuilt twice byte-identically, stage outputs identical"},
+			{Name: "verify", Kind: FlagBool, Help: "verify the bootstrap chain: pinned inputs, hic rebuilt twice byte-identically, both rebuilds and this toolchain emitting identical outputs, and the front end written in HILANG (stage hi1) matching the Go front end on every source of the tree"},
 			{Name: "src", Kind: FlagValue, Default: ".", Help: "the HILANG source tree (module root with go.mod) to rebuild"},
 		},
 		Run: runHiboot,
@@ -216,7 +222,9 @@ func init() {
 }
 
 // runHicProfiled runs hic under the pprof CPU profiler when --cpuprofile
-// names a file (`go tool pprof hic <file>` reads it).
+// names a file (`go tool pprof hic <file>` reads it). SIGINT or SIGTERM
+// (a timeout killing a slow compile) stops the profiler and flushes the
+// file before exiting, so an interrupted compile still leaves a profile.
 func runHicProfiled(ctx *Context) Result {
 	path := ctx.Flags.String("cpuprofile")
 	if path == "" {
@@ -232,10 +240,38 @@ func runHicProfiled(ctx *Context) Result {
 		ctx.Error("E.IO", "cpu profile: "+err.Error())
 		return Result{Code: ExitError}
 	}
+	var once sync.Once
+	var closeErr error
+	stop := func() {
+		once.Do(func() {
+			pprof.StopCPUProfile()
+			closeErr = out.Close()
+		})
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigs:
+			stop()
+			code := 130
+			if sig == syscall.SIGTERM {
+				code = 143
+			}
+			if closeErr != nil {
+				fmt.Fprintln(os.Stderr, "hic: cpu profile:", closeErr)
+			}
+			os.Exit(code)
+		case <-done:
+		}
+	}()
 	res := runHic(ctx)
-	pprof.StopCPUProfile()
-	if err := out.Close(); err != nil {
-		ctx.Error("E.IO", "cpu profile: "+err.Error())
+	signal.Stop(sigs)
+	close(done)
+	stop()
+	if closeErr != nil {
+		ctx.Error("E.IO", "cpu profile: "+closeErr.Error())
 		res.Code = max(res.Code, ExitError)
 	}
 	return res
@@ -258,6 +294,12 @@ func runHic(ctx *Context) Result {
 	}
 	opt := CompilerOptions(f)
 	opt.Emit = strings.ToLower(opt.Emit)
+	foreign, err := readForeign(f.Strings("link"))
+	if err != nil {
+		ctx.Error("E.IO", err.Error())
+		return Result{Code: ExitError}
+	}
+	opt.Link = foreign
 	if f.Bool("repro") {
 		// A persistent cache carries saturated e-graphs across
 		// compilations (backend egraph_merge.go), so the output would
@@ -468,7 +510,12 @@ func runHicLink(ctx *Context, objects []string) Result {
 			return Result{Code: ExitError}
 		}
 	}
-	exe, err := codegen.Link(triple, objects, data)
+	foreign, err := readForeign(f.Strings("link"))
+	if err != nil {
+		ctx.Error("E.IO", err.Error())
+		return Result{Code: ExitError}
+	}
+	exe, err := codegen.Link(triple, objects, data, foreign)
 	if err != nil {
 		ctx.Error("E.LINK", err.Error())
 		return Result{Code: ExitError}
@@ -485,6 +532,19 @@ func runHicLink(ctx *Context, objects []string) Result {
 	}
 	return Result{Code: ExitOK, Data: map[string]any{"target": triple, "objects": objects, "bytes": len(exe)},
 		Text: fmt.Sprintf("hic: linked %d object(s)\n", len(objects))}
+}
+
+// readForeign reads the C objects and archives of hic --link.
+func readForeign(paths []string) ([]codegen.Foreign, error) {
+	var out []codegen.Foreign
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, codegen.Foreign{Name: path, Data: data})
+	}
+	return out, nil
 }
 
 // programRoots returns the sources no other listed source imports: the
@@ -595,14 +655,20 @@ func serveWorkerRequest(req build.WorkerRequest) build.WorkerResponse {
 	resp := build.WorkerResponse{Diagnostics: []string{}, Solvers: []string{}}
 	opt := compiler.Options{
 		Target: req.Target, TargetCPU: req.TargetCPU, Emit: req.Emit, Opt: req.Opt, OptSet: true,
-		Solver: req.Solver, CompileContracts: req.CompileContracts, SourcePath: req.SourcePath,
-		Provenance: req.Provenance,
+		Solver: req.Solver, SourcePath: req.SourcePath,
+		Provenance: req.Provenance, Link: req.Link,
 	}
 	if opt.Emit == "" {
 		opt.Emit = "obj"
 	}
 	if opt.Solver == "" {
 		opt.Solver = "z3"
+	}
+	// The packages hibuild resolved, read from the request: the worker
+	// discovers none of its own.
+	opt.Packages = make(map[string]pkgs.Root, len(req.Packages))
+	for name, files := range req.Packages {
+		opt.Packages[name] = pkgs.Root{Files: files}
 	}
 	if len(req.Modules) > 0 {
 		dir, err := os.MkdirTemp("", "hic-worker-")
@@ -611,20 +677,9 @@ func serveWorkerRequest(req build.WorkerRequest) build.WorkerResponse {
 			return resp
 		}
 		defer os.RemoveAll(dir)
-		for path, data := range req.Modules {
-			if !filepath.IsLocal(path) {
-				resp.Error = "module path " + path + " is not relative"
-				return resp
-			}
-			full := filepath.Join(dir, path)
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				resp.Error = err.Error()
-				return resp
-			}
-			if err := os.WriteFile(full, data, 0o444); err != nil {
-				resp.Error = err.Error()
-				return resp
-			}
+		if err := stageFiles(dir, req.Modules); err != nil {
+			resp.Error = err.Error()
+			return resp
 		}
 		opt.ModulePath = []string{dir}
 	}
@@ -644,6 +699,23 @@ func serveWorkerRequest(req build.WorkerRequest) build.WorkerResponse {
 		resp.Error = err.Error()
 	}
 	return resp
+}
+
+// stageFiles writes files (relative path → bytes) read-only under dir.
+func stageFiles(dir string, files map[string][]byte) error {
+	for path, data := range files {
+		if !filepath.IsLocal(path) {
+			return fmt.Errorf("path %s is not relative", path)
+		}
+		full := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, data, 0o444); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func hashBytes(b []byte) string {
@@ -703,7 +775,7 @@ func runHibuild(ctx *Context) Result {
 	}
 	rep, err := build.Run(context.Background(), build.Options{
 		RemoteExec: f.Strings("remote-exec"),
-		ConfigPath: f.String("config"), CacheDir: f.String("cache"), Remote: f.String("remote"),
+		ConfigPath: f.String("config"), Remote: f.String("remote"),
 		Sandbox: f.String("sandbox"), DryRun: f.Bool("dry-run"), Lock: f.Bool("lock"),
 		VerifyLock: f.Bool("verify-lock"), PlanPath: f.String("plan"), MaxActions: f.Int("max-actions"),
 		Hic: f.String("hic"), Stdout: ctx.Stderr, Stderr: ctx.Stderr,
@@ -774,7 +846,7 @@ func runHibuildServe(ctx *Context) Result {
 }
 
 func runHils(ctx *Context) Result {
-	opt := lsp.Options{Stdio: ctx.Flags.Bool("stdio"), Port: ctx.Flags.Int("port"), Root: ctx.Dir}
+	opt := lsp.Options{Stdio: ctx.Flags.Bool("stdio"), Port: ctx.Flags.Int("port"), Root: ctx.Dir, Log: ctx.Stderr}
 	if !opt.Stdio && opt.Port == 0 {
 		opt.Stdio = true
 	}
@@ -816,13 +888,44 @@ func runHidap(ctx *Context) Result {
 // metamorphic and repro build each program many times and run when named.
 var hitestModes = []string{"unit", "property", "golden", "kernel", "reject", "differential", "cost"}
 
+// runRecordedBench runs the benchmark suite mode (perf or ab) for suite
+// and records its outcome as evidence for the conformance audit of the
+// module whose benchmarks it ran (verify.StartEvidence); a run that cannot
+// be recorded adds a failed case.
+func runRecordedBench(suite, mode string, run func(benchDir string) []verify.Case) []verify.Case {
+	benchDir := suite
+	if info, err := os.Stat(filepath.Join(suite, "benchmarks")); err == nil && info.IsDir() {
+		benchDir = filepath.Join(suite, "benchmarks")
+	} else if info, err := os.Stat("benchmarks"); err == nil && info.IsDir() {
+		if _, err := verify.LoadBenchmarks(benchDir); err != nil {
+			benchDir = "benchmarks"
+		}
+	}
+	rec, err := verify.StartEvidence(benchDir, mode)
+	cases := run(benchDir)
+	if err == nil && rec != nil {
+		err = rec.Finish(cases)
+	}
+	if err != nil {
+		cases = append(cases, verify.Case{Name: benchDir, Mode: mode, Target: "evidence", Status: "fail", Detail: err.Error()})
+	}
+	return cases
+}
+
 func runHitest(ctx *Context) Result {
 	f := ctx.Flags
 	suite := f.String("suite")
-	srcs, err := LoadSources([]string{suite})
+	info, err := os.Stat(suite)
 	if err != nil {
 		ctx.Error("E.TEST.SUITE", err.Error())
 		return Result{Code: ExitError}
+	}
+	root := filepath.Clean(suite)
+	if !info.IsDir() {
+		root = filepath.Dir(root)
+	}
+	if !slices.Contains(f.list["module-path"], root) {
+		f.list["module-path"] = append(f.list["module-path"], root)
 	}
 	opt := CompilerOptions(f)
 	opt.Explain = false
@@ -862,10 +965,26 @@ func runHitest(ctx *Context) Result {
 		ctx.Error("E.TEST.KERNEL", err.Error())
 		return Result{Code: ExitInternal}
 	}
-	rejectAbs, _ := filepath.Abs(filepath.Join(suite, "reject"))
-	var rejectSrcs, positiveSrcs []Source
-	needsPositive := modes["unit"] || modes["property"] || modes["golden"] || modes["cross"] ||
-		modes["matrix"] || modes["fuzz"] || modes["metamorphic"] || modes["repro"] || modes["cost"] || modes["differential"]
+	rejectDir := filepath.Join(root, "reject")
+	if filepath.Base(root) == "reject" {
+		rejectDir = root
+	}
+	rejectAbs, err := filepath.Abs(rejectDir)
+	if err != nil {
+		ctx.Error("E.TEST.SUITE", err.Error())
+		return Result{Code: ExitError}
+	}
+	var rejectSrcs, declaredRejects, positiveSrcs []Source
+	runPrograms := modes["golden"] || modes["cross"] || modes["matrix"] || modes["fuzz"] || modes["metamorphic"] || modes["repro"] || modes["cost"] || modes["differential"]
+	needsPositive := modes["unit"] || modes["property"] || runPrograms
+	var srcs []Source
+	if needsPositive || modes["reject"] || f.Bool("domains") {
+		srcs, err = LoadSources([]string{suite})
+		if err != nil {
+			ctx.Error("E.TEST.SUITE", err.Error())
+			return Result{Code: ExitError}
+		}
+	}
 	for _, s := range srcs {
 		abs, absErr := filepath.Abs(s.Path)
 		// The kernel corpus holds deliberately rejected sources: only the
@@ -873,22 +992,42 @@ func runHitest(ctx *Context) Result {
 		if absErr == nil && strings.HasPrefix(abs, corpusAbs+string(filepath.Separator)) {
 			continue
 		}
-		// Reject fixtures are intentionally invalid inputs: only the reject
-		// suite runs them, asserting each fails cleanly with a diagnostic.
-		if absErr == nil && rejectAbs != "" && strings.HasPrefix(abs, rejectAbs+string(filepath.Separator)) {
+		// Reject fixtures are intentionally invalid inputs: the sources
+		// under reject/ and every source declaring the diagnostic it must
+		// be rejected with. The reject suite asserts each fails with its
+		// declared diagnostic; none runs as a program.
+		inRejectDir := absErr == nil && rejectAbs != "" && strings.HasPrefix(abs, rejectAbs+string(filepath.Separator))
+		if inRejectDir || verify.DeclaresRejection(s.Data) {
 			rejectSrcs = append(rejectSrcs, s)
+			if !inRejectDir {
+				declaredRejects = append(declaredRejects, s)
+			}
 			continue
 		}
 		positiveSrcs = append(positiveSrcs, s)
+	}
+	var roots []Source
+	if runPrograms {
+		roots, err = programRoots(positiveSrcs, opt.ModulePath)
+		if err != nil {
+			ctx.Error("E.TEST.SUITE", err.Error())
+			return Result{Code: ExitError}
+		}
+	}
+	for _, s := range positiveSrcs {
 		if !needsPositive {
-			continue
+			break
 		}
-		info, diags, err := AnalyzeSource(s)
-		for _, d := range diags {
-			ctx.Diag(d)
+		isRoot := len(roots) > 0 && roots[0].Path == s.Path
+		if isRoot {
+			roots = roots[1:]
 		}
-		if modes["unit"] {
-			c := verify.Case{Name: s.Path, Mode: "unit", Status: "pass", Detail: fmt.Sprintf("%d obligations", info.Obligations)}
+		p, rep, err := verify.Program{Path: s.Path, Src: s.Data, Opt: opt}.Checked()
+		for _, line := range rep.Diagnostics {
+			ctx.Diag(ParseDiagnosticLine(line, "E.TEST.UNIT"))
+		}
+		if modes["unit"] || err != nil {
+			c := verify.Case{Name: s.Path, Mode: "unit", Status: "pass", Detail: fmt.Sprintf("%d obligations", rep.Obligations)}
 			if err != nil {
 				c.Status, c.Detail = "fail", err.Error()
 			}
@@ -897,12 +1036,10 @@ func runHitest(ctx *Context) Result {
 		if err != nil {
 			continue
 		}
-		p := verify.Program{Path: s.Path, Src: s.Data, Opt: opt}
-		program := verify.IsProgram(s.Data)
 		if modes["property"] {
 			cases = append(cases, verify.Properties(p, f.Int("cases"), seed)...)
 		}
-		if !program {
+		if !isRoot || !verify.IsProgram(s.Data) {
 			continue
 		}
 		if modes["golden"] {
@@ -930,51 +1067,46 @@ func runHitest(ctx *Context) Result {
 			cases = append(cases, verify.Differential(p, "custom", "llvm"))
 		}
 	}
-	if modes["reject"] {
-		for _, s := range rejectSrcs {
-			ropt := opt
-			ropt.SourcePath = s.Path
-			ropt.Emit = "check"
-			if _, _, err := compiler.Compile(s.Data, ropt); err != nil {
-				cases = append(cases, verify.Case{Name: s.Path, Mode: "reject", Status: "pass", Detail: "rejected cleanly"})
-			} else {
-				cases = append(cases, verify.Case{Name: s.Path, Mode: "reject", Status: "fail", Detail: "reject fixture compiled without error"})
-			}
+	// The reject suite runs every fixture; the program modes assert the
+	// declared fixtures among the sources they would otherwise have run.
+	var rejectRun []Source
+	switch {
+	case modes["reject"]:
+		rejectRun = rejectSrcs
+	case needsPositive:
+		rejectRun = declaredRejects
+	}
+	if len(rejectRun) > 0 {
+		fixtures := make([]verify.Program, len(rejectRun))
+		for i, s := range rejectRun {
+			fixtures[i] = verify.Program{Path: s.Path, Src: s.Data, Opt: opt}
 		}
+		cases = append(cases, verify.RejectSuite(fixtures)...)
 	}
 	if modes["perf"] {
-		benchDir := suite
-		if info, err := os.Stat(filepath.Join(suite, "benchmarks")); err == nil && info.IsDir() {
-			benchDir = filepath.Join(suite, "benchmarks")
-		} else if info, err := os.Stat("benchmarks"); err == nil && info.IsDir() {
-			if _, err := verify.LoadBenchmarks(benchDir); err != nil {
-				benchDir = "benchmarks"
-			}
-		}
-		cases = append(cases, verify.PerfCases(benchDir, 5)...)
+		cases = append(cases, runRecordedBench(suite, "perf", func(dir string) []verify.Case { return verify.PerfCases(dir, 5) })...)
 	}
 	if modes["ab"] {
-		benchDir := suite
-		if info, err := os.Stat(filepath.Join(suite, "benchmarks")); err == nil && info.IsDir() {
-			benchDir = filepath.Join(suite, "benchmarks")
-		} else if info, err := os.Stat("benchmarks"); err == nil && info.IsDir() {
-			if _, err := verify.LoadBenchmarks(benchDir); err != nil {
-				benchDir = "benchmarks"
-			}
-		}
-		cases = append(cases, verify.ABCases(benchDir, 3)...)
+		cases = append(cases, runRecordedBench(suite, "ab", verify.ABCases)...)
 	}
 	if modes["conformance"] {
 		repo := "."
 		if _, err := os.Stat(filepath.Join(suite, "go.mod")); err == nil {
 			repo = suite
 		}
+		rep, err := verify.RunConformanceAudit(repo)
+		if err != nil {
+			ctx.Error("E.TEST.CONFORMANCE", err.Error())
+			return Result{Code: ExitInternal}
+		}
 		if f.Bool("update") {
-			if rep, err := verify.RunConformanceAudit(repo); err == nil {
-				_ = writeFileAtomic(filepath.Join(repo, "docs", "reference", "conformance-audit.md"), []byte(verify.FormatConformanceMarkdown(rep)), 0o644)
+			path := filepath.Join(repo, "docs", "reference", "conformance-audit.md")
+			if err := writeFileAtomic(path, []byte(verify.FormatConformanceMarkdown(rep)), 0o644); err != nil {
+				ctx.Error("E.IO.WRITE", err.Error())
+				return Result{Code: ExitInternal}
 			}
 		}
-		cases = append(cases, verify.ConformanceCases(repo)...)
+		cases = append(cases, verify.ConformanceCases(rep)...)
 	}
 	if modes["kernel"] {
 		dir := corpus
@@ -1003,13 +1135,13 @@ func runHitest(ctx *Context) Result {
 	var domainResults []domainSuiteResult
 	if f.Bool("domains") {
 		domainResults = runDomainSuites(ctx, positiveSrcs, opt)
-		if len(domainResults) != 52 {
-			ctx.Error("E.TEST.DOMAINS", fmt.Sprintf("expected 52 domain suites, got %d", len(domainResults)))
-			failed++
-		}
 		for _, d := range domainResults {
-			if d.Status == "fail" {
+			switch d.Status {
+			case "fail":
 				failed++
+				ctx.Error("E.TEST.DOMAINS", d.Name+": "+d.Evidence)
+			case "skip":
+				skipped++
 			}
 		}
 		if outPath := f.String("domain-out"); outPath != "" {
@@ -1106,7 +1238,7 @@ func runHifmt(ctx *Context) Result {
 	return Result{Code: code, Data: map[string]any{"files": items, "changed": changed}, Text: textReport("hifmt", lines)}
 }
 
-// runHilint runs the CORE lints (LintRules) and reports each finding with
+// runHilint runs the CORE lints (lint.Rules) and reports each finding with
 // its fix-it; --fix applies the fixes to the sources.
 func runHilint(ctx *Context) Result {
 	srcs, ok := loadOrReport(ctx)
@@ -1116,8 +1248,8 @@ func runHilint(ctx *Context) Result {
 	level := ctx.Flags.String("level")
 	only := map[string]bool{}
 	for _, r := range ctx.Flags.Strings("rules") {
-		if !slices.Contains(LintRules, r) {
-			ctx.Error("E.LINT.RULE", "unknown rule "+r+" (rules: "+strings.Join(LintRules, ", ")+")")
+		if !slices.Contains(lint.Rules, r) {
+			ctx.Error("E.LINT.RULE", "unknown rule "+r+" (rules: "+strings.Join(lint.Rules, ", ")+")")
 			return Result{Code: ExitError}
 		}
 		only[r] = true
@@ -1219,12 +1351,15 @@ func runHidoc(ctx *Context) Result {
 		Hash   string `json:"hash"`
 	}
 	docs := []docFile{}
+	code := ExitOK
+	modulePath := ctx.Flags.Strings("module-path")
 	for _, s := range srcs {
-		info, diags, err := AnalyzeSource(s)
+		info, diags, err := AnalyzeSource(s, modulePath)
 		for _, d := range diags {
 			ctx.Diag(d)
 		}
 		if err != nil {
+			code = ExitError
 			continue
 		}
 		var b strings.Builder
@@ -1253,7 +1388,8 @@ func runHidoc(ctx *Context) Result {
 			name = strings.TrimSuffix(filepath.Base(s.Path), ".hi")
 		}
 		path := filepath.Join(outDir, name+".md")
-		if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		if err := writeFileAtomic(path, []byte(b.String()), 0o644); err != nil {
+			code = ExitInternal
 			ctx.Error("E.IO.WRITE", err.Error())
 			continue
 		}
@@ -1264,107 +1400,12 @@ func runHidoc(ctx *Context) Result {
 	for _, d := range docs {
 		idx += fmt.Sprintf("- [%s](%s)\n", d.Module, filepath.Base(d.Path))
 	}
-	_ = os.WriteFile(filepath.Join(outDir, "index.md"), []byte(idx), 0o644)
+	if err := writeFileAtomic(filepath.Join(outDir, "index.md"), []byte(idx), 0o644); err != nil {
+		ctx.Error("E.IO.WRITE", err.Error())
+		code = ExitInternal
+	}
 	lines := []string{fmt.Sprintf("documents: %d", len(docs)), "out: " + outDir}
-	return Result{Code: ExitOK, Data: map[string]any{"documents": docs}, Text: textReport("hidoc", lines)}
-}
-
-// replFuel bounds the interpreter steps one REPL evaluation may take.
-const replFuel = 50_000_000
-
-// runHirepl reads declarations and expressions, one per line. A line that
-// parses as declarations joins the session; any other line is an Int
-// expression, evaluated as the entry of a module holding the session's
-// declarations under the backend's reference interpreter, and its value
-// (and anything it wrote to stdout) is printed.
-func runHirepl(ctx *Context) Result {
-	opt := CompilerOptions(ctx.Flags)
-	var session []string
-	var lines []string
-	evaluations, failures := 0, 0
-	module := func(decls []string) []byte {
-		var b strings.Builder
-		b.WriteString("module repl where\n")
-		for _, d := range decls {
-			b.WriteString("  ")
-			b.WriteString(d)
-			b.WriteByte('\n')
-		}
-		return []byte(b.String())
-	}
-	in := bufio.NewScanner(ctx.Stdin)
-	in.Buffer(make([]byte, 0, 4096), 1<<20)
-	for in.Scan() {
-		line := strings.TrimSpace(in.Text())
-		if line == "" || strings.HasPrefix(line, "//") {
-			continue
-		}
-		switch line {
-		case ":quit", ":exit":
-			return replResult(lines, evaluations, failures)
-		case ":help":
-			lines = append(lines, "<declaration> adds to the session; <Int expression> evaluates; :decls, :reset, :quit")
-			continue
-		case ":decls":
-			lines = append(lines, session...)
-			continue
-		case ":reset":
-			session = session[:0]
-			continue
-		}
-		if f, err := syntax.Parse(module([]string{line}), hash.Hash{}); err == nil && len(f.Decls) > 0 {
-			candidate := append(slices.Clone(session), line)
-			src := Source{Path: "<repl>", Data: module(candidate)}
-			src.Hash = hash.Bytes(src.Data)
-			if _, diags, err := AnalyzeSource(src); err != nil {
-				for _, d := range diags {
-					ctx.Diag(d)
-				}
-				failures++
-				lines = append(lines, "error: "+err.Error())
-				continue
-			}
-			session = candidate
-			lines = append(lines, "defined")
-			continue
-		}
-		evaluations++
-		o := opt
-		o.SourcePath = "<repl>"
-		res, rep, err := compiler.Interpret(module(append(slices.Clone(session), "fn main : Int = "+line)), o, nil, replFuel, nil)
-		if err != nil {
-			for _, l := range rep.Diagnostics {
-				if d := ParseDiagnosticLine(l, "E.REPL"); d.Severity == "error" {
-					ctx.Diag(d)
-				}
-			}
-			failures++
-			lines = append(lines, "error: "+err.Error())
-			continue
-		}
-		if len(res.Stdout) > 0 {
-			lines = append(lines, strings.TrimSuffix(string(res.Stdout), "\n"))
-		}
-		if res.Trapped {
-			lines = append(lines, "trap")
-			continue
-		}
-		lines = append(lines, strconv.FormatInt(int64(res.Exit), 10))
-	}
-	if err := in.Err(); err != nil {
-		ctx.Error("E.IO", err.Error())
-		return Result{Code: ExitInternal, Data: map[string]any{"evaluations": evaluations}, Text: textReport("hirepl", lines)}
-	}
-	return replResult(lines, evaluations, failures)
-}
-
-func replResult(lines []string, evaluations, failures int) Result {
-	code := ExitOK
-	if failures > 0 {
-		code = ExitError
-	}
-	return Result{Code: code, Data: map[string]any{"evaluations": evaluations, "failures": failures, "output": lines},
-		Text: textReport("hirepl", lines)}
+	return Result{Code: code, Data: map[string]any{"documents": docs}, Text: textReport("hidoc", lines)}
 }
 
 func errString(err error) string {
@@ -1449,26 +1490,56 @@ func runHiboot(ctx *Context) Result {
 	data := map[string]any{"tools": tools, "passes": pr, "targets": targets, "stdlib": lib.Manifest}
 	code := ExitOK
 	if ctx.Flags.Bool("verify") {
-		registered := len(tools)
-		if registered < 55 {
-			ctx.Error("E.BOOT.TOOLS", fmt.Sprintf("expected at least 55 tools, found %d", registered))
-			code = ExitError
-		}
-		for _, d := range lib.Declarations {
-			if len(d.Hash) != 64 {
-				ctx.Error("E.BOOT.STDLIB", "invalid stdlib declaration hash: "+d.Name)
-				code = ExitError
-			}
-		}
-		chain, err := verify.Bootstrap(ctx.Flags.String("src"))
+		root := ctx.Flags.String("src")
+		chain, err := verify.Bootstrap(root)
 		data["chain"] = chain
 		for _, step := range chain.Steps {
 			lines = append(lines, fmt.Sprintf("%s: %s", step.Name, step.Detail))
 		}
 		if err != nil {
 			ctx.Error("E.BOOT.CHAIN", err.Error())
-			code = ExitError
+			return Result{Code: ExitError, Data: data, Text: textReport("hiboot", lines)}
+		}
+		// The running toolchain must be the tree's: its hic compiles
+		// every bootstrap build to the output the rebuilt hic emitted.
+		for _, b := range verify.BootBuilds {
+			digest, err := bootCompile(b.Args(root))
+			switch {
+			case err != nil:
+				ctx.Error("E.BOOT.SELF", b.Source+": "+err.Error())
+				code = ExitError
+			case digest != chain.Artifacts[b.Source]:
+				ctx.Error("E.BOOT.SELF", fmt.Sprintf("%s: this toolchain emits sha256 %s, the hic rebuilt from %s emits %s", b.Source, digest, root, chain.Artifacts[b.Source]))
+				code = ExitError
+			default:
+				lines = append(lines, fmt.Sprintf("%s: this toolchain emits the rebuilt hic's output", b.Source))
+			}
 		}
 	}
 	return Result{Code: code, Data: data, Text: textReport("hiboot", lines)}
+}
+
+// bootCompile runs this toolchain's hic (`hic -o - args…`) and returns
+// the SHA-256 of its output.
+func bootCompile(args []string) (string, error) {
+	hic, ok := Lookup("hic")
+	if !ok {
+		return "", fmt.Errorf("hic is not registered")
+	}
+	flags, err := ParseFlags(hic.Options, append([]string{"-o", "-"}, args...))
+	if err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	sub := &Context{Tool: "hic", Flags: flags, Stdout: &out, Stderr: io.Discard, Stdin: strings.NewReader("")}
+	if res := hic.Run(sub); res.Code != ExitOK {
+		msgs := make([]string, 0, len(sub.Diagnostics))
+		for _, d := range sub.Diagnostics {
+			if d.Severity == "error" {
+				msgs = append(msgs, d.Code+": "+d.Message)
+			}
+		}
+		return "", fmt.Errorf("hic exited %d: %s", res.Code, strings.Join(msgs, "; "))
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(out.Bytes())), nil
 }

@@ -294,7 +294,33 @@ func (p *lineParser) header(fn *Function) (err error) {
 	if err = p.lit(") -> "); err != nil {
 		return err
 	}
-	fn.Result, err = p.class("")
+	if fn.Result, err = p.class(" "); err != nil || !p.peek(" cabi ") {
+		return err
+	}
+	c := &CConv{}
+	if c.Locs, err = p.ints(" cabi locs=["); err != nil {
+		return err
+	}
+	if err = p.lit(" stack="); err != nil {
+		return err
+	}
+	if c.Stack, err = p.int(" "); err != nil {
+		return err
+	}
+	if c.Results, err = p.ints(" results=["); err != nil {
+		return err
+	}
+	if err = p.lit(" retbuf="); err != nil {
+		return err
+	}
+	if c.RetBuf, err = p.int(" "); err != nil {
+		return err
+	}
+	if err = p.lit(" vec="); err != nil {
+		return err
+	}
+	c.VectorArgs, err = p.int("")
+	fn.C = c
 	return err
 }
 

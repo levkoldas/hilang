@@ -3,6 +3,8 @@ package core
 import (
 	"sort"
 	"strings"
+
+	"hilang/internal/core/track"
 )
 
 // Coverage checking for match expressions with the usefulness algorithm of
@@ -27,8 +29,8 @@ type ctorHead struct {
 }
 
 type coverage struct {
-	signatures map[string]*Term
-	info       map[string]*ctorInfo
+	signatures *track.Table[*Term]
+	info       *track.Table[*ctorInfo]
 	ctors      map[string]ctorHead
 	data       map[string][]string // data type → sorted constructor names
 	// excluded lists the constructors of the scrutinee's family that
@@ -44,12 +46,12 @@ func (c *coverage) loadConstructors() {
 	if c.ctors != nil {
 		return
 	}
-	c.ctors = make(map[string]ctorHead, len(c.signatures))
+	c.ctors = make(map[string]ctorHead, c.signatures.Len())
 	c.data = make(map[string][]string)
-	for name, sig := range c.signatures {
+	for name, sig := range c.signatures.All() {
 		arity := 0
 		result := sig
-		if ci := c.info[name]; ci != nil {
+		if ci := c.info.At(name); ci != nil {
 			arity = len(ci.locals) + len(ci.fields)
 			result = ci.result
 		} else {
@@ -310,9 +312,9 @@ func checkCoverage(k *kenv, d *Decl) ([]Diagnostic, error) {
 			c := coverage{signatures: k.ctors, info: k.ctorInfo, excluded: map[string]bool{}}
 			scrutTy, tyErr := infer(k, t.Args[0])
 			if tyErr == nil {
-				if st := whnfType(k, unwrapComputation(scrutTy)); st != nil && st.Kind == KCon && k.data[st.Name] != nil {
-					for _, name := range k.data[st.Name].ctors {
-						ci := k.ctorInfo[name]
+				if st := whnfType(k, unwrapComputation(scrutTy)); st != nil && st.Kind == KCon && k.data.At(st.Name) != nil {
+					for _, name := range k.data.At(st.Name).ctors {
+						ci := k.ctorInfo.At(name)
 						p := &Pattern{Kind: PatCtor, Name: name, Implicit: len(ci.locals)}
 						for _, l := range ci.locals {
 							p.Args = append(p.Args, &Pattern{Kind: PatVar, Name: l.Name + "'"})

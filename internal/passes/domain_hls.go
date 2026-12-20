@@ -15,7 +15,8 @@ var hlsDomain = domainTable{
 	subject:  "@[hls], @[hw] or @[fsm] function",
 	passes: map[string]domainPass{
 		"time-affine-typecheck": {class: Check, run: hlsCheck(func(d hls.Design) (any, error) {
-			return map[string]any{"operations": len(d.Nodes), "inputs": d.Inputs}, nil
+			critical, slack, err := d.Timing()
+			return map[string]any{"operations": len(d.Nodes), "inputs": d.Inputs, "critical_path": critical, "slack": slack}, err
 		})},
 		"hls-schedule-verify": {class: Check, run: hlsCheck(func(d hls.Design) (any, error) {
 			s, _, err := scheduledWithin(d)
@@ -44,16 +45,16 @@ var hlsDomain = domainTable{
 			return map[string]any{"verilog": src}, err
 		})},
 		"hw-lower": {class: Artifact, run: hlsArtifact(hls.HW, func(d hls.Design) (any, error) {
-			s, b, err := scheduledWithin(d)
+			src, err := verilogOf(d)
 			if err != nil {
 				return nil, err
 			}
-			src, err := verilogOf(d)
+			s, b, _ := scheduledWithin(d)
 			return map[string]any{
 				"verilog":       src,
 				"area":          map[string]int{"units": d.Instances(b), "registers": b.RegCount},
 				"timing_cycles": s.Latency,
-			}, err
+			}, nil
 		})},
 		"fsm-extract":          {class: Transform, run: fsmExtract},
 		"hls-correctness-cert": {class: Report, run: hlsCert},
@@ -128,34 +129,27 @@ func scheduledWithin(d hls.Design) (hls.Schedule, hls.Binding, error) {
 // unsatisfiable (optimal). A latency budget below every schedule is
 // rejected with the unsatisfiable encoding at the budget as the reason.
 func satValidate(d hls.Design) (any, error) {
-	if d.Latency > 0 {
-		if _, found := d.ScheduleWithin(d.Latency); !found {
-			return nil, domains.Diagnostic(hls.DiagCode, d.Span, "%s: no schedule meets the latency budget of %d cycles: its SAT encoding is unsatisfiable", d.Decl, d.Latency)
-		}
-	}
-	s, _, err := scheduledWithin(d)
+	cert, latency, ok, err := d.SATValidated()
 	if err != nil {
 		return nil, err
 	}
-	cert, err := d.ValidateWithSAT(s)
-	if err != nil {
-		return nil, err
+	if !ok {
+		return nil, domains.Diagnostic(hls.DiagCode, d.Span, "%s: no schedule meets the latency budget of %d cycles: its SAT encoding is unsatisfiable", d.Decl, d.Latency)
 	}
-	return map[string]any{"variables": cert.Variables, "clauses": cert.Clauses, "optimal": cert.Optimal, "latency": s.Latency}, nil
+	return map[string]any{"variables": cert.Variables, "clauses": cert.Clauses, "optimal": cert.Optimal, "latency": latency}, nil
 }
 
 // verilogOf emits the design's RTL, simulated against its dataflow and
-// the function before it is returned.
+// the function before it is returned (once per design: hls.VerifiedVerilog).
 func verilogOf(d hls.Design) (string, error) {
 	if err := d.CheckSecurity(); err != nil {
 		return "", err
 	}
-	s, b, err := scheduledWithin(d)
-	if err != nil {
+	if _, _, err := scheduledWithin(d); err != nil {
 		return "", err
 	}
-	src := d.Verilog(s, b)
-	return src, d.CheckVerilog(src)
+	src, _, err := d.VerifiedVerilog()
+	return src, err
 }
 
 // mealyOf lowers the design to its Mealy machine, run against the
@@ -232,8 +226,9 @@ func fsmExtract(v *domains.View) (domainOutcome, bool, error) {
 }
 
 // hlsCert attaches each design's source-to-RTL chain to the manifest: the
-// SAT-validated schedule, the verified binding, the flow check and the
-// digest of the RTL simulated against the function.
+// SAT certificate of the schedule, the verified binding, the flow check and
+// the digest of the RTL simulated against the function — the results the
+// other passes verified, computed once per design.
 func hlsCert(v *domains.View) (domainOutcome, bool, error) {
 	ds, err := hlsDesigns(v, hls.HLS)
 	if err != nil || len(ds) == 0 {
@@ -250,12 +245,10 @@ func hlsCert(v *domains.View) (domainOutcome, bool, error) {
 		if err != nil {
 			return domainOutcome{}, true, err
 		}
-		_, b, err := scheduledWithin(d)
-		if err != nil {
-			return domainOutcome{}, true, err
-		}
+		_, b, _ := scheduledWithin(d)
 		fields[d.Decl] = map[string]any{"sat": sat, "units": d.Instances(b), "registers": b.RegCount,
-			"rtl": hash.Bytes([]byte(src)).String()}
+			"flow": map[string]any{"secret_inputs": len(d.High), "secret_result": d.HighResult},
+			"rtl":  hash.Bytes([]byte(src)).String()}
 		record[i] = map[string]any{"decl": d.Decl, "result": fields[d.Decl]}
 	}
 	return domainOutcome{artifact: record, fields: fields}, true, nil

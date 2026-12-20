@@ -1,22 +1,28 @@
 module example::dh where
   @[open] import std::protocol
 
-  /// Diffie–Hellman with key confirmation: A sends g^x, B answers g^y, A
-  /// confirms with h(g^xy); B's end of the run agrees with A's begin.
-  /// Either branch of A's choice sends an opaque hash.
+  /// Diffie–Hellman authenticated by MACs under the long-term key k (§44):
+  /// A sends g^x; B answers g^y and its MAC of both shares tagged "B"; A
+  /// checks it, begins the run on g^xy, answers its own MAC tagged "A" and
+  /// a key confirmation; B checks A's MAC and ends the run. The tags stop
+  /// reflection; the MACs stop the man in the middle that plain
+  /// Diffie–Hellman admits; the ephemeral shares keep g^xy secret when k
+  /// later leaks. Either branch of A's final choice sends an opaque hash.
   total fn handshake : SecurityProtocol
-    = { fresh := Cons "x" (Cons "y" Nil), longterm := Nil, known := Nil,
+    = { fresh := Cons "x" (Cons "y" Nil), longterm := Cons "k" Nil, known := Nil,
         secrets := Cons (Exp (Exp (Name "g") (Name "x")) (Name "y")) Nil,
-        roles := Cons { name := "A", steps := Send (Exp (Name "g") (Name "x")) (Begin "run" (Name "x") (Recv (Exp (Name "g") (Name "y")) (Send (Hash (Exp (Exp (Name "g") (Name "y")) (Name "x"))) (Branch (Send (Hash (Name "x")) Stop) (Send (Hash (Name "y")) Stop) Stop)))) }
-                 (Cons { name := "B", steps := Recv (Exp (Name "g") (Name "x")) (Send (Exp (Name "g") (Name "y")) (End "run" (Name "x") Stop)) } Nil) }
+        roles := Cons { name := "A", steps := Send (Exp (Name "g") (Name "x")) (Recv (Exp (Name "g") (Name "y")) (Recv (Enc (Name "k") (Pair (Name "B") (Pair (Exp (Name "g") (Name "x")) (Exp (Name "g") (Name "y"))))) (Begin "run" (Exp (Exp (Name "g") (Name "x")) (Name "y")) (Send (Enc (Name "k") (Pair (Name "A") (Pair (Exp (Name "g") (Name "x")) (Exp (Name "g") (Name "y"))))) (Send (Hash (Exp (Exp (Name "g") (Name "y")) (Name "x"))) (Branch (Send (Hash (Pair (Name "x") (Name "yes"))) Stop) (Send (Hash (Pair (Name "x") (Name "no"))) Stop) Stop)))))) }
+                 (Cons { name := "B", steps := Recv (Exp (Name "g") (Name "x")) (Send (Exp (Name "g") (Name "y")) (Send (Enc (Name "k") (Pair (Name "B") (Pair (Exp (Name "g") (Name "x")) (Exp (Name "g") (Name "y"))))) (Recv (Enc (Name "k") (Pair (Name "A") (Pair (Exp (Name "g") (Name "x")) (Exp (Name "g") (Name "y"))))) (End "run" (Exp (Exp (Name "g") (Name "x")) (Name "y")) Stop)))) } Nil) }
 
   total fn model (u : Unit) : Unit ! {CryptoProtocol}
     = perform verify(handshake)
 
-  /// A's implementation: the confirmation hashes the received share
-  /// raised to x.
+  /// A's implementation: the MAC binds the received share, the
+  /// confirmation hashes the received share raised to x.
   total fn initiator (u : Unit) : Unit ! {CryptoProtocol}
     = let r = perform implement("A") in
       let s = perform transmit(Exp (Name "g") (Name "x")) in
       let gy = perform receive(()) in
+      let mac = perform receive(()) in
+      let t = perform transmit(Enc (Name "k") (Pair (Name "A") (Pair (Exp (Name "g") (Name "x")) gy))) in
       perform transmit(Hash (Exp gy (Name "x")))

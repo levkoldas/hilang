@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ledger line=6 message="keep: a binds an asset with multiplicity ω: an asset must be linear (1), or it could be"
 module example::asset_shared where
   @[open] import std::ledger
 

@@ -347,7 +347,7 @@ func DenyCheck(v *domains.View) ([]Cap, error) {
 	actors := map[string]bool{}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if d.Kind == "effect" && hasAttr(d, "actor") {
+		if d.HasAttr("actor") {
 			actors[d.Name] = true
 		}
 	}
@@ -458,22 +458,6 @@ func effectOf(label string) string {
 	return label
 }
 
-// hasAttr reports whether a declaration carries attribute name.
-func hasAttr(d *core.Decl, name string) bool {
-	_, ok := attr(d, name)
-	return ok
-}
-
-// attr returns the arguments of attribute name of a declaration.
-func attr(d *core.Decl, name string) ([]string, bool) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return domains.AttributeArgs(a), true
-		}
-	}
-	return nil, false
-}
-
 // Folded is one call of a @[comptime] function replaced by its value.
 type Folded struct {
 	Decl, Call, Value, BuildKey string
@@ -492,7 +476,7 @@ func Comptime(v *domains.View) (*core.ModuleData, []Folded, error) {
 	staged := map[string]*core.Decl{}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if !hasAttr(d, "comptime") {
+		if !d.HasAttr("comptime") {
 			continue
 		}
 		if d.Kind != "fn" || !slices.Contains(d.Modifiers, "total") || len(d.Effect.Labels) > 0 || d.Effect.Tail != "" {
@@ -711,7 +695,7 @@ func PlatformCheck(v *domains.View) ([]Boundary, error) {
 	var out []Boundary
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		platform, ok := attr(d, "platform")
+		platform, ok := d.Attr("platform")
 		if !ok || d.Body == nil {
 			continue
 		}
@@ -775,12 +759,9 @@ func OpaqueCheck(v *domains.View) ([]Opaque, error) {
 	var out []Opaque
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		iface, ok := attr(d, "opaque")
+		iface, ok := d.Attr("opaque")
 		if !ok {
 			continue
-		}
-		if d.Kind != "data" {
-			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[opaque] applies to data and structure declarations", d.Name)
 		}
 		hidden := map[string]bool{}
 		var preds []string

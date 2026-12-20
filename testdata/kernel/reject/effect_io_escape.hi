@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="core: subeffecting failed: {Io."
+module kernel::effect_io_escape where
+  // println performs Io, which the declared row excludes.
+  @[open] import std::io
+  total fn f : Unit ! {} = println "hi"

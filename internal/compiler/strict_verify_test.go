@@ -83,7 +83,11 @@ func TestStrictManifestRejectsTamperedWasmCode(t *testing.T) {
 	}
 }
 
-func TestLLVMBackendPassesManifestVerify(t *testing.T) {
+// llc's machine code is lifted and proved equal to the MIR: the LLVM
+// backend's artifact verifies (its build id binds the manifest), its
+// manifest says the machine code is proved, release (strict)
+// verification accepts it, and a strict compilation succeeds.
+func TestLLVMBackendMachineCodeProved(t *testing.T) {
 	if _, err := exec.LookPath("llc"); err != nil {
 		t.Skip("llc not installed")
 	}
@@ -94,7 +98,7 @@ func TestLLVMBackendPassesManifestVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	art, rep, err := Compile(src, Options{
+	opts := Options{
 		Target:    "x86_64-unknown-linux-gnu",
 		TargetCPU: "x86-64",
 		Backend:   "llvm",
@@ -102,13 +106,17 @@ func TestLLVMBackendPassesManifestVerify(t *testing.T) {
 		Opt:       4,
 		Solver:    "kernel",
 		Strict:    true,
-	})
-	if err != nil {
-		t.Fatalf("LLVM compile failed: %v (diags=%v)", err, rep.Diagnostics)
 	}
-	_, mrep := manifest.VerifyArtifactWithOptions(art, manifest.VerifyOptions{Strict: true})
+	art, rep, err := Compile(src, opts)
+	if err != nil {
+		t.Fatalf("strict LLVM compile failed: %v (diags=%v)", err, rep.Diagnostics)
+	}
+	m, mrep := manifest.VerifyArtifactWithOptions(art, manifest.VerifyOptions{Strict: true, RequireMachineProof: true})
 	if !mrep.Valid {
-		t.Fatalf("LLVM artifact failed strict manifest verify (build-id should match): %v", mrep.Failures)
+		t.Fatalf("LLVM artifact failed strict manifest verify: %v", mrep.Failures)
+	}
+	if status, _ := m.Fields["machine_validation"].(string); status != "proved" {
+		t.Fatalf("machine_validation %q, want proved", status)
 	}
 }
 

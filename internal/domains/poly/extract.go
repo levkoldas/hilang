@@ -369,44 +369,36 @@ func (x *lifter) reads(d *core.Decl, t *core.Term, array string, scope map[strin
 	return nil
 }
 
-// requested reads the schedule `@[poly(…)]` names.
+// requested reads the schedule `@[poly(…)]` names; the registry admits a
+// schedule word and a size.
 func requested(d *core.Decl) (*Schedule, error) {
-	for _, attr := range d.Attributes {
-		if domains.AttributeName(attr) != Attribute {
-			continue
-		}
-		args := domains.AttributeArgs(attr)
-		if len(args) == 0 {
-			return nil, nil
-		}
-		bad := diag(d.Span, "%s: @[poly(%s)] names no schedule: interchange, skew or tile, b", d.Name, strings.Join(args, ", "))
-		var s Schedule
-		switch args[0] {
-		case "identity":
-			s.Kind = Identity
-		case "interchange":
-			s.Kind = Interchange
-		case "skew":
-			s.Kind = Skew
-		case "tile":
-			if len(args) != 2 {
-				return nil, bad
-			}
-			b, err := strconv.ParseInt(args[1], 10, 64)
-			if err != nil || b < 1 {
-				return nil, bad
-			}
-			s = Schedule{Kind: Tile, Size: b}
-			return &s, nil
-		default:
-			return nil, bad
-		}
-		if len(args) != 1 {
-			return nil, bad
-		}
-		return &s, nil
+	args, _ := d.Attr(Attribute)
+	if len(args) == 0 {
+		return nil, nil
 	}
-	return nil, nil
+	bad := diag(d.Span, "%s: @[poly(%s)] names no schedule: interchange, skew or tile, b", d.Name, strings.Join(args, ", "))
+	var s Schedule
+	switch args[0] {
+	case "identity":
+		s.Kind = Identity
+	case "interchange":
+		s.Kind = Interchange
+	case "skew":
+		s.Kind = Skew
+	case "tile":
+		if len(args) != 2 {
+			return nil, bad
+		}
+		b, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil || b < 1 {
+			return nil, bad
+		}
+		return &Schedule{Kind: Tile, Size: b}, nil
+	}
+	if len(args) != 1 {
+		return nil, bad
+	}
+	return &s, nil
 }
 
 // sample finds a call of the nest's function whose parameter arguments

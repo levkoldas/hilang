@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-parallel line=21 message="parallel: training: 3 stages over 8 micro-batches idle at least 200000 ppm, above the"
 module example::parallel_bubble where
   @[open] import std::list
   @[open] import std::nn

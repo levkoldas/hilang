@@ -19,9 +19,10 @@ type golden struct {
 	Stdout string `json:"stdout"`
 }
 
-// Golden runs p natively and compares its exit status and stdout with
-// its sidecar. Programs without a sidecar are not golden tests unless
-// update is set, which (re)writes the sidecar from the run instead.
+// Golden runs p natively (an eBPF-only program in the eBPF VM) and
+// compares its exit status and stdout with its sidecar. Programs without
+// a sidecar are not golden tests unless update is set, which (re)writes
+// the sidecar from the run instead.
 func Golden(p Program, update bool) []Case {
 	c := Case{Name: p.Path, Mode: "golden"}
 	path := GoldenPath(p.Path)
@@ -34,6 +35,10 @@ func Golden(p Program, update bool) []Case {
 		return []Case{c}
 	}
 	got, err := p.Native()
+	if bpfOnly(err) {
+		c.Target = bpfTriple
+		got, err = p.BPF()
+	}
 	if err != nil {
 		return skipOrFail(c, err)
 	}
@@ -63,4 +68,18 @@ func Golden(p Program, update bool) []Case {
 		}
 	}
 	return []Case{c}
+}
+
+// readGolden is the outcome the sidecar of source declares.
+func readGolden(source string) (Outcome, error) {
+	path := GoldenPath(source)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Outcome{}, err
+	}
+	var g golden
+	if err := json.Unmarshal(b, &g); err != nil {
+		return Outcome{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return Outcome{Exit: g.Exit, Stdout: g.Stdout}, nil
 }

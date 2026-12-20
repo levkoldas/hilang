@@ -6,78 +6,140 @@ import (
 )
 
 // Expand performs hygienic macro expansion over f and removes the macro
-// declarations. A use `m a₁ … aₙ` of `macro m (p₁ : Expr) … (pₙ : Expr) =
-// template` is replaced by the template with each pᵢ (or `unquote pᵢ`)
-// spliced with the argument expression; a template written `quote { e }`
-// is e.
+// declarations. A use `m a₁ … aₙ` of `macro m (p₁ : T₁) … (pₙ : Tₙ) =
+// template` is replaced by the template instantiated at the arguments:
+//
+//   - a parameter of type `Expr` is syntax: each of its occurrences (or
+//     `unquote p`) is spliced with the argument expression;
+//   - a parameter of any other type T is a value: the expansion is
+//     `let p' = (aᵢ as T) in …`, so the argument is checked against T and
+//     evaluated once, before the template, in argument order.
+//
+// A template written `quote { e }` is e. Macros are used in every
+// expression of a declaration: its body, contract terms and method
+// clauses.
+//
+// imported holds the macros of the modules f imports, under the names f
+// may use them by (ModuleMacros); f's own macros shadow them.
 //
 // Hygiene (Kohlbecker et al., "Hygienic Macro Expansion", LFP 1986):
 // every binder the template introduces (let, λ, match-pattern, borrow and
-// region names) is renamed to a fresh name containing '%', which no
-// source identifier can spell, so template binders never capture
-// variables in the arguments. In the other direction, a free identifier
-// of the template means the definition-site (top-level) name; if the
-// expansion site binds that name locally, the use is rejected rather than
-// silently captured.
+// region names, and value parameters) is renamed to a fresh name
+// containing '%', which no source identifier can spell, so template
+// binders never capture variables in the arguments. In the other
+// direction, a free identifier of the template means the definition-site
+// (top-level) name: an imported macro's references to its own module's
+// declarations are qualified by that module's path, and if the expansion
+// site binds an unqualified free name locally, the use is rejected rather
+// than silently captured.
 //
 // Source spans are preserved: spliced arguments keep their own spans and
 // template nodes keep the spans of the macro definition. Expansion
 // repeats until no macro use remains, failing on recursive macros after
 // a fixed depth.
-func Expand(f *File) error {
-	macros := map[string]*Decl{}
+func Expand(f *File, imported map[string]Macro) error {
+	macros := make(map[string]Macro, len(imported))
+	for name, m := range imported {
+		macros[name] = m
+	}
+	own := map[string]bool{}
 	var rest []Decl
-	ctors := map[string]bool{}
 	for i := range f.Decls {
 		d := &f.Decls[i]
-		for _, c := range d.Ctors {
-			ctors[c.Name] = true
-		}
 		if d.Kind != DeclMacro {
 			rest = append(rest, *d)
 			continue
 		}
-		if _, dup := macros[d.Name]; dup {
+		if own[d.Name] {
 			return errorAt(f, d.Span, "macro "+d.Name+" is declared twice")
 		}
 		for _, b := range d.Binders {
-			if b.Type == nil || b.Type.Kind != TypeName || b.Type.Name != "Expr" {
-				return errorAt(f, b.Span, fmt.Sprintf("macro %s: parameter %s must have type Expr", d.Name, b.Name))
+			if b.Kind != BinderExplicit || b.Type == nil {
+				return errorAt(f, b.Span, "macro "+d.Name+": a parameter is explicit, (p : Expr) or (p : T)")
 			}
 		}
-		macros[d.Name] = d
+		own[d.Name] = true
+		macros[d.Name] = Macro{Decl: d}
 	}
 	if len(macros) == 0 {
 		return nil
 	}
-	x := &expander{macros: macros, ctors: ctors, file: f}
+	x := &expander{macros: macros, ctors: constructorNames(f.Decls), file: f}
 	for i := range rest {
-		d := &rest[i]
-		bound := map[string]bool{}
-		for _, b := range d.Binders {
-			bound[b.Name] = true
-		}
-		var err error
-		if d.Body, err = x.expr(d.Body, bound, 0); err != nil {
+		if err := x.decl(&rest[i]); err != nil {
 			return err
-		}
-		for c := range d.Contracts {
-			if d.Contracts[c].Term, err = x.expr(d.Contracts[c].Term, bound, 0); err != nil {
-				return err
-			}
-		}
-		for c := range d.Clauses {
-			if d.Clauses[c].Body, err = x.expr(d.Clauses[c].Body, bound, 0); err != nil {
-				return err
-			}
 		}
 	}
 	f.Decls = rest
 	return nil
 }
 
+// Macro is a macro as an expansion site sees it. Module and Own are set
+// for an imported macro: the module that declares it and that module's
+// top-level names, which the template's free references mean.
+type Macro struct {
+	Decl   *Decl
+	Module string
+	Own    map[string]bool
+}
+
+// ModuleMacros returns the macros f declares, as its importers see them.
+func ModuleMacros(f *File) []Macro {
+	var own map[string]bool
+	var out []Macro
+	for i := range f.Decls {
+		d := &f.Decls[i]
+		if d.Kind != DeclMacro {
+			continue
+		}
+		if own == nil {
+			own = topLevelNames(f.Decls)
+		}
+		out = append(out, Macro{Decl: d, Module: f.Module, Own: own})
+	}
+	return out
+}
+
+// topLevelNames are the names a module's declarations introduce at top
+// level: declarations, constructors, class methods and macros — the names
+// an importer reaches as `path::name`.
+func topLevelNames(decls []Decl) map[string]bool {
+	out := map[string]bool{}
+	for _, d := range decls {
+		if d.Kind == DeclImport || d.Name == "" {
+			continue
+		}
+		out[d.Name] = true
+		for _, c := range d.Ctors {
+			out[c.Name] = true
+		}
+		if d.Kind == DeclClass {
+			for _, fl := range d.Fields {
+				out[fl.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+func constructorNames(decls []Decl) map[string]bool {
+	out := map[string]bool{}
+	for _, d := range decls {
+		for _, c := range d.Ctors {
+			out[c.Name] = true
+		}
+	}
+	return out
+}
+
+// isSyntaxParam reports whether a macro parameter is spliced as syntax
+// (`(p : Expr)`) rather than bound as a value.
+func isSyntaxParam(b Binder) bool {
+	return b.Type != nil && b.Type.Kind == TypeName && b.Type.Name == "Expr" && len(b.Type.Args) == 0
+}
+
 type expander struct {
-	macros map[string]*Decl
+	macros map[string]Macro
 	ctors  map[string]bool
 	file   *File
 	fresh  int
@@ -87,6 +149,42 @@ const maxExpansionDepth = 64
 
 func (x *expander) fail(e *Expr, format string, args ...any) error {
 	return errorAt(x.file, e.Span, fmt.Sprintf(format, args...))
+}
+
+// decl expands the macro uses of a declaration: its binders scope over
+// its expressions, and a method clause's patterns over its body.
+func (x *expander) decl(d *Decl) error {
+	bound := make(map[string]bool, len(d.Binders))
+	for _, b := range d.Binders {
+		bound[b.Name] = true
+	}
+	var err error
+	if d.Body, err = x.expr(d.Body, bound, 0); err != nil {
+		return err
+	}
+	for c := range d.Contracts {
+		if d.Contracts[c].Term, err = x.expr(d.Contracts[c].Term, bound, 0); err != nil {
+			return err
+		}
+	}
+	for c := range d.Clauses {
+		scope := bound
+		if pats := d.Clauses[c].Patterns; len(pats) > 0 {
+			scope = make(map[string]bool, len(bound))
+			for k := range bound {
+				scope[k] = true
+			}
+			for _, p := range pats {
+				for _, n := range x.patternVars(p) {
+					scope[n] = true
+				}
+			}
+		}
+		if d.Clauses[c].Body, err = x.expr(d.Clauses[c].Body, scope, 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // expr expands macro uses in e; bound holds the locally bound names at e.
@@ -99,7 +197,8 @@ func (x *expander) expr(e *Expr, bound map[string]bool, depth int) (*Expr, error
 	}
 	// A macro use: `m a…` or a parameterless `m`.
 	if name, args, ok := x.use(e, bound); ok {
-		inst, err := x.instantiate(e, x.macros[name], args, bound)
+		m := x.macros[name]
+		inst, err := x.instantiate(e, &m, args, bound)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +292,7 @@ func (x *expander) expr(e *Expr, bound map[string]bool, depth int) (*Expr, error
 func (x *expander) use(e *Expr, bound map[string]bool) (string, []*Expr, bool) {
 	switch e.Kind {
 	case ExprIdent:
-		if m, ok := x.macros[e.Name]; ok && !bound[e.Name] && len(m.Binders) == 0 {
+		if m, ok := x.macros[e.Name]; ok && !bound[e.Name] && len(m.Decl.Binders) == 0 {
 			return e.Name, nil, true
 		}
 	case ExprApp:
@@ -220,34 +319,54 @@ func (x *expander) patternVars(p Pattern) []string {
 	return out
 }
 
-// instantiate builds one expansion of m at use.
-func (x *expander) instantiate(use *Expr, m *Decl, args []*Expr, site map[string]bool) (*Expr, error) {
-	if len(args) != len(m.Binders) {
-		return nil, x.fail(use, "macro %s takes %d arguments, given %d", m.Name, len(m.Binders), len(args))
-	}
-	params := map[string]*Expr{}
-	for i, b := range m.Binders {
-		params[b.Name] = args[i]
-	}
-	template := m.Body
-	if template.Kind == ExprQuote {
-		template = template.Body
+// instantiate builds one expansion of m at use: the template with the
+// syntax parameters spliced, under a let per value parameter.
+func (x *expander) instantiate(use *Expr, m *Macro, args []*Expr, site map[string]bool) (*Expr, error) {
+	d := m.Decl
+	if len(args) != len(d.Binders) {
+		return nil, x.fail(use, "macro %s takes %d arguments, given %d", d.Name, len(d.Binders), len(args))
 	}
 	x.fresh++
 	suffix := "%" + strconv.Itoa(x.fresh)
-	return x.copyTemplate(template, params, map[string]string{}, site, m.Name, suffix)
+	params := map[string]*Expr{}
+	values := map[string]string{}
+	for i, b := range d.Binders {
+		if isSyntaxParam(b) {
+			params[b.Name] = args[i]
+		} else {
+			values[b.Name] = b.Name + suffix
+		}
+	}
+	template := d.Body
+	if template.Kind == ExprQuote {
+		template = template.Body
+	}
+	out, err := x.copyTemplate(template, params, values, site, m, suffix)
+	if err != nil {
+		return nil, err
+	}
+	for i := len(d.Binders) - 1; i >= 0; i-- {
+		b := d.Binders[i]
+		if isSyntaxParam(b) {
+			continue
+		}
+		arg := &Expr{Kind: ExprAs, Value: args[i], Type: b.Type, Span: args[i].Span}
+		out = &Expr{Kind: ExprLet, Name: values[b.Name], Mult: b.Mult, Value: arg, Body: out, Span: use.Span}
+	}
+	return out, nil
 }
 
 // copyTemplate copies a template, splicing parameters, renaming template
-// binders with suffix, and rejecting free template names the site binds.
-func (x *expander) copyTemplate(t *Expr, params map[string]*Expr, renamed map[string]string, site map[string]bool, macro, suffix string) (*Expr, error) {
+// binders with suffix, qualifying an imported macro's references to its
+// own module, and rejecting free template names the site binds.
+func (x *expander) copyTemplate(t *Expr, params map[string]*Expr, renamed map[string]string, site map[string]bool, m *Macro, suffix string) (*Expr, error) {
 	if t == nil {
 		return nil, nil
 	}
 	switch t.Kind {
 	case ExprUnquote:
 		if t.Body == nil || t.Body.Kind != ExprIdent || params[t.Body.Name] == nil {
-			return nil, x.fail(t, "macro %s: unquote must name a parameter", macro)
+			return nil, x.fail(t, "macro %s: unquote must name a parameter of type Expr", m.Decl.Name)
 		}
 		return params[t.Body.Name], nil
 	case ExprIdent:
@@ -259,13 +378,17 @@ func (x *expander) copyTemplate(t *Expr, params map[string]*Expr, renamed map[st
 		if a, ok := params[t.Name]; ok {
 			return a, nil
 		}
-		if site[t.Name] {
-			return nil, x.fail(t, "macro %s refers to %s, which the expansion site binds locally (it would be captured)", macro, t.Name)
-		}
 		c := *t
+		if m.Own[t.Name] {
+			c.Name = m.Module + "::" + t.Name
+			return &c, nil
+		}
+		if site[t.Name] {
+			return nil, x.fail(t, "macro %s refers to %s, which the expansion site binds locally (it would be captured)", m.Decl.Name, t.Name)
+		}
 		return &c, nil
 	case ExprQuote:
-		return nil, x.fail(t, "macro %s: nested quote", macro)
+		return nil, x.fail(t, "macro %s: nested quote", m.Decl.Name)
 	}
 	c := *t
 	// scope is the renaming inside the binding construct being copied;
@@ -289,7 +412,7 @@ func (x *expander) copyTemplate(t *Expr, params map[string]*Expr, renamed map[st
 			return e
 		}
 		var out *Expr
-		out, err = x.copyTemplate(e, params, sc, site, macro, suffix)
+		out, err = x.copyTemplate(e, params, sc, site, m, suffix)
 		return out
 	}
 	switch t.Kind {

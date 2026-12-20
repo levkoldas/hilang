@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quantum line=7 message="stabilizer generators 0 and 1 anticommute"
 module example::qec_anticommuting where
   @[open] import std::quantum
 

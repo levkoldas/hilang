@@ -37,7 +37,7 @@ func ElaborateParsed(f *syntax.File, resolve Resolver) (ir.Module, error) {
 	return elaborateParsed(f, resolve, nil)
 }
 
-// The standard library (IMPLEMENTABLE-SPEC.md Appendix B) is HILANG source
+// The standard library (specification.md Appendix B) is HILANG source
 // embedded in the compiler (package hilang/std): `import std::list` loads
 // module std::list from it, whatever the resolver. Every module outside the
 // library opens std::prelude implicitly unless it carries the module
@@ -171,19 +171,16 @@ func (e *elaborator) importAll(f *syntax.File, resolve Resolver, stack []string)
 					e.local[fl.Name] = true
 				}
 			}
+			for _, law := range d.Where {
+				e.local[d.Name+"."+law.Name] = true
+			}
 		case syntax.DeclEffect:
 			for _, op := range d.Ops {
 				e.local[op.Name] = true
 			}
 		}
 	}
-	explicitPrelude := false
-	for _, d := range f.Decls {
-		if d.Kind == syntax.DeclImport && d.Path == preludePath {
-			explicitPrelude = true
-		}
-	}
-	if !strings.HasPrefix(f.Module, std.Prefix) && !explicitPrelude && !hasAttribute(f.Attributes, noPrelude) {
+	if implicitPrelude(f) {
 		md, _, err := loadStd(preludePath, append(stack, f.Module))
 		if err != nil {
 			return fmt.Errorf("core: the prelude: %w", err)
@@ -219,11 +216,7 @@ func (e *elaborator) importAll(f *syntax.File, resolve Resolver, stack []string)
 				return typeError(d.Span, "import %s: %v", d.Path, err)
 			}
 			h = hash.Bytes(src)
-			m, err := elaborateModule(src, h, resolve, append(stack, f.Module))
-			if err != nil {
-				return fmt.Errorf("import %s: %w", d.Path, err)
-			}
-			if md, err = CheckAndDecode(m, nil); err != nil {
+			if md, err = checkedImport(src, h, resolve, append(stack, f.Module)); err != nil {
 				return fmt.Errorf("import %s: %w", d.Path, err)
 			}
 		}
@@ -245,22 +238,21 @@ func (e *elaborator) importAll(f *syntax.File, resolve Resolver, stack []string)
 		if err != nil {
 			return err
 		}
-		if hasAttribute(d.Attributes, openAttr) {
+		if HasSyntaxAttr(d.Attributes, openAttr) {
 			e.openModule(linked)
 		}
 	}
 	return nil
 }
 
-func hasAttribute(attrs []syntax.Attribute, name string) bool {
-	for _, a := range attrs {
-		for _, arg := range a.Args {
-			if arg.Name == name {
-				return true
-			}
-		}
+// implicitPrelude reports whether f opens std::prelude implicitly: it is
+// outside the library, does not import the prelude itself, and has no
+// @[no_prelude].
+func implicitPrelude(f *syntax.File) bool {
+	if strings.HasPrefix(f.Module, std.Prefix) || HasSyntaxAttr(f.Attributes, noPrelude) {
+		return false
 	}
-	return false
+	return !slices.ContainsFunc(f.Decls, func(d syntax.Decl) bool { return d.Kind == syntax.DeclImport && d.Path == preludePath })
 }
 
 // openModule makes the linked declarations' short names resolve to them.
@@ -306,7 +298,7 @@ func (e *elaborator) link(md ModuleData, path string, lazy bool) ([]Decl, error)
 			continue // already-qualified transitive imports keep their names
 		}
 		switch d.Kind {
-		case "fn", "research", "theorem", "lemma", "law", "data", "type", "handler":
+		case "fn", "theorem", "lemma", "data", "type", "handler":
 			ren[d.Name] = path + "::" + d.Name
 		}
 		for _, c := range d.Ctors {
@@ -335,6 +327,7 @@ func (e *elaborator) link(md ModuleData, path string, lazy bool) ([]Decl, error)
 			}
 			e.effects[d.Name] = d.Ops
 			e.effectParams[d.Name] = d.Params
+			e.native[d.Name] = d.HasAttr("native")
 			e.globals[d.Name] = &Term{Kind: KType, Name: "effect"}
 		case "data":
 			dd := d
@@ -498,6 +491,9 @@ func declNames(d *Decl, out map[string]bool) {
 	}
 	for _, f := range d.Fields {
 		termNames(f.Type, out)
+		if hasModifier(d, "class") || hasModifier(d, "instance") {
+			out[f.Name] = true // a class's laws, an instance's proofs of them
+		}
 	}
 	proofNames(d.Proof, out)
 	proofNames(d.DecreaseProof, out)
@@ -558,7 +554,10 @@ func proofNames(p *Proof, out map[string]bool) {
 	if p == nil {
 		return
 	}
-	if p.Formula != "" {
+	switch {
+	case p.Kind == PHave:
+		atomHeads(p.Formula, out)
+	case p.Formula != "":
 		out[p.Formula] = true
 	}
 	if p.Tactic != "" {
@@ -628,6 +627,17 @@ func renameDecl(d Decl, ren map[string]string) Decl {
 		ctors[i] = &nc
 	}
 	d.Ctors = ctors
+	if hasModifier(&d, "class") || hasModifier(&d, "instance") {
+		fields := make([]*Field, len(d.Fields))
+		for i, f := range d.Fields {
+			nf := *f
+			if n, ok := ren[f.Name]; ok {
+				nf.Name = n
+			}
+			fields[i] = &nf
+		}
+		d.Fields = fields
+	}
 	ops := make([]*Op, len(d.Ops))
 	for i, op := range d.Ops {
 		no := *op
@@ -746,25 +756,34 @@ func renameText(text string, ren map[string]string, bound map[string]bool) strin
 }
 
 // renameProof renames the declarations a proof cites (laws, unfolded
-// functions) and the atoms of the propositions it records.
+// functions), the atoms of the propositions it records and those of its
+// certificates (Certificate.renamed).
 func renameProof(p *Proof, ren map[string]string, bound map[string]bool) *Proof {
 	if p == nil {
 		return nil
 	}
 	c := *p
-	if n, ok := ren[p.Formula]; ok {
-		c.Formula = n
-	} else if p.Formula != "" {
+	switch {
+	case p.Kind == PHave:
+		c.Formula = renameAtom(p.Formula, ren, bound)
+	case p.Kind == PInduction:
+		// The induction and generalized variables are no declarations.
+	case ren[p.Formula] != "":
+		c.Formula = ren[p.Formula]
+	case p.Formula != "":
 		c.Formula = renameText(p.Formula, ren, bound)
 	}
 	switch {
-	case p.Kind == PRewrite && p.Tactic == stepUnfold && p.Goal != "":
-		c.Goal = renameAtom(p.Goal, ren, bound) // the application unfolded
+	case p.Kind == PRewrite && (p.Tactic == stepUnfold || p.Tactic == stepTheory || p.Tactic == stepLaw) && p.Goal != "":
+		c.Goal = renameAtom(p.Goal, ren, bound) // the application rewritten
 	case p.Goal != "":
 		c.Goal = renameText(p.Goal, ren, bound)
 	}
-	if n, ok := ren[p.Tactic]; ok {
-		c.Tactic = n
+	if n, ok := ren[p.Tactic]; ok && p.Kind != PIntro {
+		c.Tactic = n // intro's variable is fresh: no declaration's name
+	}
+	if p.Cert != nil {
+		c.Cert = p.Cert.renamed(ren, bound)
 	}
 	if len(p.Args) > 0 {
 		c.Args = make([]*Proof, len(p.Args))

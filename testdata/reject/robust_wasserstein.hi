@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-robust line=18 message="moved: the observed shift has W1 = 50.000, beyond the radius 10"
 module example::robust_wasserstein where
   @[open] import std::list
   @[open] import std::nn

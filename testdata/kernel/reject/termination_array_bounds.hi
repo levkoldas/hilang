@@ -1,0 +1,13 @@
+// expect-error: E.CHECK kernel-code=core-type line=10 message="termination of first not proved: t: the call first (array_get Tree xs 0) does not decrease t: 0 < len(xs) fails"
+module kernel::termination_array_bounds where
+  data Tree where
+    Leaf : Int -> Tree
+    Node : Array Tree -> Tree
+
+  // An array element is smaller than the node holding the array only at
+  // an index in bounds, and nothing bounds 0 by array_len xs here (xs
+  // may be empty).
+  total fn first (t : Tree) : Int
+    = match t with
+      | Leaf n => n
+      | Node xs => first (array_get xs 0)

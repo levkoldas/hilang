@@ -10,7 +10,7 @@
 /// "0" and "-0", infinities "+Inf" and "-Inf", every NaN is "NaN".
 ///
 /// The conversion uses no division by a variable in the search, allocates
-/// nothing and writes through `Io` (choices.md C12): the integer part and
+/// nothing and writes through `Io` (choices.md C18): the integer part and
 /// the digit runs with `writeInt`, the punctuation and padding zeros as
 /// constant strings.
 module std::float where

@@ -1,0 +1,2807 @@
+/// The parser of the self-hosted front end: internal/syntax's recursive
+/// descent (parser.go, expr.go, types.go, formula.go, capsess.go), step
+/// for step, with its layout rule, its error messages and expected
+/// spellings, and its recovery at declaration boundaries.
+///
+/// The parser's state is the token position and the line of the last
+/// significant token consumed, packed in one Int; its environment is the
+/// layout column and whether a match arm is open (`|` ends an arm). A
+/// parse returns its value or its error with the state it stopped in, as
+/// the Go parser's fields are when a parse function returns.
+module bootstrap::hi1::parser where
+  @[open] import std::list
+  @[open] import std::option
+  import std::string as S
+  import bootstrap::hi1::unicode as U
+  import bootstrap::hi1::lexer as L
+  @[open] import bootstrap::hi1::cst
+
+  // ---- Tokens ----
+
+  /// The tokens (kinds, texts, lines, columns, start and end offsets),
+  /// their number, the end-of-file token's line and offset, the source
+  /// and the Unicode tables.
+  data Cx where
+    MkCx : (1 kinds : Array Int) -> (1 texts : Array String) -> (1 lines : Array Int) -> (1 cols : Array Int) -> (1 los : Array Int) -> (1 his : Array Int) -> Int -> Int -> Int -> String -> U::Uni -> Cx
+
+  fn ntoks (cx : Cx) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => n
+
+  fn cxSrc (cx : Cx) : String
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => s
+
+  fn cxUni (cx : Cx) : U::Uni
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => u
+
+  /// The kind of token i (EOF out of range).
+  fn kindAt (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < 0 then 0 else if i < n then array_get k i else 0
+
+  /// The text of token i ("" out of range).
+  fn textAt (cx : Cx) (i : Int) : String
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < 0 then "" else if i < n then array_get x i else ""
+
+  // Positions as internal/syntax tokenAt has them: zero out of range.
+  fn lineAt (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < 0 then 0 else if i < n then array_get l i else 0
+
+  fn colAt (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < 0 then 0 else if i < n then array_get c i else 0
+
+  // Positions as the parser's cur has them: the end-of-file token's
+  // past the last token.
+  fn curLine (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < n then array_get l i else el
+
+  fn curCol (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < n then array_get c i else 1
+
+  fn curLo (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < n then array_get lo i else e
+
+  fn curHi (cx : Cx) (i : Int) : Int
+    = match cx with
+      | MkCx k x l c lo hi n el e s u => if i < n then array_get hi i else e
+
+  fn kEOF : Int = 0
+  fn kIdent : Int = 1
+  fn kQIdent : Int = 2
+  fn kInt : Int = 3
+  fn kFloat : Int = 4
+  fn kString : Int = 5
+  fn kChar : Int = 6
+  fn kKeyword : Int = 7
+  fn kSymbol : Int = 8
+  fn kComment : Int = 9
+  fn kDoc : Int = 10
+  fn kProofNote : Int = 11
+  fn kNewline : Int = 12
+  fn kIndent : Int = 13
+  fn kDedent : Int = 14
+
+  fn neg (b : Bool) : Bool = if b then false else true
+
+  fn isTrivia (k : Int) : Bool = if k = 9 then true else if k = 10 then true else k = 11
+
+  fn isSignificant (k : Int) : Bool = if isTrivia k then false else if k = 12 then false else if k = 13 then false else k ≠ 14
+
+  fn isNameKind (k : Int) : Bool = if k = 1 then true else k = 2
+
+  // ---- State and environment ----
+
+  fn mkSt (pos : Int) (pl : Int) : Int = pos * 4294967296 + pl
+  fn posOf (st : Int) : Int = st / 4294967296
+  fn plOf (st : Int) : Int = st % 4294967296
+
+  /// The layout column of a line-limited context.
+  fn lineLayout : Int = 1099511627776
+
+  fn layoutOf (env : Int) : Int = env / 2
+  fn inArm (env : Int) : Bool = env % 2 = 1
+  fn withLayout (env : Int) (col : Int) : Int = col * 2 + env % 2
+  fn withArm (env : Int) (arm : Bool) : Int = (env / 2) * 2 + (if arm then 1 else 0)
+
+  /// The environment inside brackets: no layout, no open arm.
+  fn nested : Int = 0
+
+  /// A parse's value or error, with the state it stopped in.
+  data Res (a : Type) where
+    POk : a -> Int -> Res a
+    PErr : L::Err -> Int -> Res a
+
+  // ---- Token tests at the current position ----
+
+  fn cKind (cx : Cx) (st : Int) : Int = kindAt cx (posOf st)
+  fn cText (cx : Cx) (st : Int) : String = textAt cx (posOf st)
+
+  fn atSym (cx : Cx) (st : Int) (s : String) : Bool = if cKind cx st = 8 then string_eq (cText cx st) s else false
+
+  fn atKw (cx : Cx) (st : Int) (s : String) : Bool = if cKind cx st = 7 then string_eq (cText cx st) s else false
+
+  fn atKind (cx : Cx) (st : Int) (k : Int) : Bool = cKind cx st = k
+
+  /// internal/syntax atText: the text, outside strings and characters.
+  fn atText (cx : Cx) (st : Int) (s : String) : Bool
+    = let k = cKind cx st in
+      if k = 0 then false else if k = 5 then false else if k = 6 then false else string_eq (cText cx st) s
+
+  fn atName (cx : Cx) (st : Int) : Bool = isNameKind (cKind cx st)
+
+  /// The state after consuming the current token.
+  fn adv (cx : Cx) (st : Int) : Int
+    = let pos = posOf st in
+      if pos ≥ ntoks cx then st
+      else
+        let k = kindAt cx pos in
+        if isSignificant k then mkSt (pos + 1) (lineAt cx pos) else mkSt (pos + 1) (plOf st)
+
+  /// internal/syntax describe.
+  fn describe (cx : Cx) (st : Int) : String ! {alloc}
+    = let k = cKind cx st in
+      if k = 0 then "end of file"
+      else if k = 12 then "end of line"
+      else if k = 13 then "indentation"
+      else if k = 14 then "end of block"
+      else if k = 5 then S::concat "string " (U::quoteString (cxUni cx) (cText cx st))
+      else S::concat "token " (U::quoteString (cxUni cx) (cText cx st))
+
+  /// The error at the current token, expecting one of expected.
+  fn failAt (cx : Cx) (st : Int) (expected : List String) : L::Err ! {alloc}
+    = let pos = posOf st in
+      L::spanError (S::concat "unexpected " (describe cx st)) (curLine cx pos) (curCol cx pos) (curLo cx pos) (curHi cx pos) expected
+
+  fn fail (cx : Cx) (st : Int) (expected : List String) : Res a ! {alloc} = PErr (failAt cx st expected) st
+
+  fn one (s : String) : List String = Cons s Nil
+  fn two (s : String) (t : String) : List String = Cons s (Cons t Nil)
+  fn three (s : String) (t : String) (u : String) : List String = Cons s (Cons t (Cons u Nil))
+
+  fn quoted (cx : Cx) (s : String) : String ! {alloc} = U::quoteString (cxUni cx) s
+
+  /// internal/syntax expectText.
+  fn expect (cx : Cx) (st : Int) (s : String) : Res Int ! {alloc}
+    = if atText cx st s then POk 0 (adv cx st) else fail cx st (one (quoted cx s))
+
+  /// internal/syntax expectKeyword.
+  fn expectKw (cx : Cx) (st : Int) (s : String) : Res Int ! {alloc}
+    = if atKw cx st s then POk 0 (adv cx st) else fail cx st (one (quoted cx s))
+
+  partial fn skipTrivia (cx : Cx) (st : Int) : Int = if isTrivia (cKind cx st) then skipTrivia cx (adv cx st) else st
+
+  /// The index of the next token that is neither a comment nor a line
+  /// break.
+  partial fn nextSigFrom (cx : Cx) (i : Int) : Int
+    = if i < ntoks cx then (let k = kindAt cx i in if isTrivia k then nextSigFrom cx (i + 1) else if k = 12 then nextSigFrom cx (i + 1) else i) else i
+
+  fn nextSig (cx : Cx) (st : Int) : Int = nextSigFrom cx (posOf st)
+
+  partial fn skipTo (cx : Cx) (st : Int) (i : Int) : Int = if posOf st < i then skipTo cx (adv cx st) i else st
+
+  fn skipToExpr (cx : Cx) (st : Int) : Int = skipTo cx st (nextSig cx st)
+
+  fn continuesAtColumn (cx : Cx) (i : Int) : Bool
+    = if kindAt cx i = 7 then (let x = textAt cx i in if string_eq x "then" then true else if string_eq x "else" then true else string_eq x "in") else false
+
+  /// internal/syntax more: the state at the next token when it continues
+  /// the current statement under the layout rule, else -1.
+  fn more (cx : Cx) (env : Int) (st : Int) : Int
+    = let i = nextSig cx st in
+      let k = kindAt cx i in
+      if k = 0 then -1
+      else if k = 14 then -1
+      else if k = 13 then -1
+      else
+        let ly = layoutOf env in
+        if lineAt cx i > plOf st then
+          (if ly > 0 then
+             (if colAt cx i < ly then -1
+              else if colAt cx i = ly then (if continuesAtColumn cx i then skipTo cx st i else -1)
+              else skipTo cx st i)
+           else skipTo cx st i)
+        else skipTo cx st i
+
+  partial fn skipSeparators (cx : Cx) (st : Int) : Int
+    = let k = cKind cx st in
+      if k ≥ 9 then (if k ≤ 14 then skipSeparators cx (adv cx st) else st)
+      else if k = 8 then (if string_eq (cText cx st) ";" then skipSeparators cx (adv cx st) else st)
+      else st
+
+  partial fn skipNewlinesOnly (cx : Cx) (st : Int) : Int
+    = let k = cKind cx st in
+      if k ≥ 9 then (if k ≤ 12 then skipNewlinesOnly cx (adv cx st) else st)
+      else if k = 8 then (if string_eq (cText cx st) ";" then skipNewlinesOnly cx (adv cx st) else st)
+      else st
+
+  partial fn spanStart (cx : Cx) (start : Int) (pos : Int) : Int
+    = if start < pos - 1 then (if start < ntoks cx then (if isSignificant (kindAt cx start) then start else spanStart cx (start + 1) pos) else start) else start
+
+  partial fn spanEnd (cx : Cx) (start : Int) (end : Int) : Int
+    = if end > start then (if end < ntoks cx then (if isSignificant (kindAt cx end) then end else spanEnd cx start (end - 1)) else end) else end
+
+  /// internal/syntax spanFrom: the packed span of the significant tokens
+  /// from start to the last one consumed.
+  fn spanFrom (cx : Cx) (start0 : Int) (st : Int) : Int
+    = let pos = posOf st in
+      let start = spanStart cx start0 pos in
+      let end0 = spanEnd cx start (pos - 1) in
+      if start ≥ ntoks cx then packSpan (curLo cx (ntoks cx)) (curHi cx (ntoks cx))
+      else
+        let end = (if end0 < start then start else if end0 ≥ ntoks cx then start else end0) in
+        packSpan (curLo cx start) (curHi cx end)
+
+  /// The packed span of token i.
+  fn tokSpan (cx : Cx) (i : Int) : Int = packSpan (curLo cx i) (curHi cx i)
+
+  /// internal/syntax parseName.
+  fn parseName (cx : Cx) (st0 : Int) (expected : List String) : Res String ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atName cx st then POk (cText cx st) (adv cx st)
+      else
+        match expected with
+        | Nil => fail cx st (one "IDENT")
+        | Cons x r => fail cx st expected
+
+  fn name0 (cx : Cx) (st : Int) : Res String ! {alloc} = parseName cx st Nil
+
+  fn isMultText (s : String) : Bool = if string_eq s "0" then true else if string_eq s "1" then true else string_eq s "ω"
+
+  fn multFromText (s : String) : Int = if string_eq s "0" then 0 else if string_eq s "1" then 1 else 2
+
+  partial fn member (s : String) (xs : List String) : Bool
+    = match xs with
+      | Nil => false
+      | Cons x rest => if string_eq s x then true else member s rest
+
+  // Field constructors.
+  fn fi (id : Int) (v : Int) : Fld = FdI id v
+  fn fs (id : Int) (v : String) : Fld = FdS id v
+  fn fn1 (id : Int) (v : Node) : Fld = FdN id v
+  fn fl (id : Int) (v : List Node) : Fld = FdL id v
+  fn fsp (v : Int) : Fld = FdSp fSpan v
+  fn kindF (k : Int) : Fld = FdI fKind k
+
+  /// A node of kind k with the given span and fields.
+  fn mk1 (k : Int) (sp : Int) : Node = node2 (kindF k) (fsp sp)
+  fn mk2 (k : Int) (sp : Int) (a : Fld) : Node = node3 (kindF k) a (fsp sp)
+  fn mk3 (k : Int) (sp : Int) (a : Fld) (b : Fld) : Node = node4 (kindF k) a b (fsp sp)
+  fn mk4 (k : Int) (sp : Int) (a : Fld) (b : Fld) (c : Fld) : Node = node5 (kindF k) a b c (fsp sp)
+  fn mk5 (k : Int) (sp : Int) (a : Fld) (b : Fld) (c : Fld) (d : Fld) : Node = node6 (kindF k) a b c d (fsp sp)
+
+  fn okNodes (st : Int) : Res (List Node) = POk Nil st
+
+  fn okFlds (st : Int) : Res (List Fld) = POk Nil st
+
+
+  // ---- Binders (types.go) ----
+
+  fn isBinderStart (cx : Cx) (i : Int) : Bool
+    = let x = textAt cx i in
+      if string_eq x "(" then binderAfter cx (i + 1)
+      else if string_eq x "{" then (if isRefinementBrace cx i (i + 1) 0 then false else binderAfter cx (i + 1))
+      else if string_eq x "[" then (if isNameKind (kindAt cx (i + 1)) then string_eq (textAt cx (i + 2)) ":" else false)
+      else false
+
+  fn binderAfter (cx : Cx) (j0 : Int) : Bool
+    = let j = (if isMultText (textAt cx j0) then j0 + 1 else j0) in
+      if isNameKind (kindAt cx j) then string_eq (textAt cx (j + 1)) ":" else false
+
+  fn isAnonInstanceStart (cx : Cx) (i : Int) : Bool
+    = if string_eq (textAt cx i) "[" then
+        (if isNameKind (kindAt cx (i + 1)) then (let next = textAt cx (i + 2) in if string_eq next ":" then false else if string_eq next "," then false else true) else false)
+      else false
+
+  fn startsDeclBinder (cx : Cx) (i : Int) : Bool = if isBinderStart cx i then true else isAnonInstanceStart cx i
+
+  /// internal/syntax isRefinementBrace from token j at depth.
+  partial fn isRefinementBrace (cx : Cx) (i : Int) (j : Int) (depth : Int) : Bool
+    = if j ≥ ntoks cx then false
+      else
+        let x = textAt cx j in
+        if isOpener x then refinementNext cx i j (depth + 1)
+        else if isCloser x then (if depth = 0 then false else refinementNext cx i j (depth - 1))
+        else if string_eq x "|" then (if depth = 0 then true else refinementNext cx i j depth)
+        else refinementNext cx i j depth
+
+  partial fn refinementNext (cx : Cx) (i : Int) (j : Int) (depth : Int) : Bool
+    = if kindAt cx j = 12 then false else if kindAt cx j = 14 then false else isRefinementBrace cx i (j + 1) depth
+
+  fn isOpener (x : String) : Bool = if string_eq x "(" then true else if string_eq x "[" then true else if string_eq x "{" then true else string_eq x "<"
+
+  fn isCloser (x : String) : Bool = if string_eq x ")" then true else if string_eq x "]" then true else if string_eq x "}" then true else string_eq x ">"
+
+  /// internal/syntax parseBinders: binders, latest first in acc.
+  partial fn parseBinders (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if startsDeclBinder cx (nextSig cx st) then
+        (let s1 = more cx env st in
+         if s1 < 0 then POk (reverse acc) st
+         else if isAnonInstanceStart cx (posOf s1) then
+           (match parseAnonInstance cx s1 with
+            | PErr e s => PErr e s
+            | POk b s2 => parseBinders cx env s2 (Cons b acc))
+         else
+           match parseBinderGroup cx s1 (cText cx s1) with
+           | PErr e s => PErr e s
+           | POk g s2 => parseBinders cx env s2 (reverseOnto g acc))
+      else POk (reverse acc) st
+
+  fn binders (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc} = parseBinders cx env st Nil
+
+  partial fn parseAnonInstance (cx : Cx) (st0 : Int) : Res Node ! {alloc}
+    = let start = posOf st0 in
+      match parseType cx nested (adv cx st0) with
+      | PErr e s => PErr e s
+      | POk ty s1 =>
+        match expect cx s1 "]" with
+        | PErr e s => PErr e s
+        | POk z s2 => POk (node4 (kindF 2) (fi fMult 2) (fn1 fType ty) (fsp (spanFrom cx start s2))) s2
+
+  partial fn parseBinderGroup (cx : Cx) (st0 : Int) (open : String) : Res (List Node) ! {alloc}
+    = let start = posOf st0 in
+      let kind = (if string_eq open "{" then 1 else if string_eq open "[" then 2 else 0) in
+      let closer = (if kind = 1 then "}" else if kind = 2 then "]" else ")") in
+      match binderGroupItems cx start kind (adv cx st0) Nil with
+      | PErr e s => PErr e s
+      | POk out s1 =>
+        match expect cx s1 closer with
+        | PErr e s => PErr e s
+        | POk z s2 => POk out s2
+
+  partial fn binderGroupItems (cx : Cx) (start : Int) (kind : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let given = (if kind ≠ 2 then isMultText (cText cx st) else false) in
+      let mult = (if given then multFromText (cText cx st) else 2) in
+      let st1 = (if given then adv cx st else st) in
+      match name0 cx st1 with
+      | PErr e s => PErr e s
+      | POk name s2 =>
+        match expect cx s2 ":" with
+        | PErr e s => PErr e s
+        | POk z s3 =>
+          match parseType cx nested s3 with
+          | PErr e s => PErr e s
+          | POk ty s4 =>
+            let b = Nd (Cons (fsp (spanFrom cx start s4)) (Cons (fn1 fType ty) (Cons (fs fName name) (Cons (fi fMultGiven (if given then 1 else 0)) (Cons (fi fMult mult) (Cons (kindF kind) Nil)))))) in
+            let s5 = skipToExpr cx s4 in
+            if atSym cx s5 "," then binderGroupItems cx start kind (adv cx s5) (Cons b acc) else POk (reverse (Cons b acc)) s5
+
+  // ---- Types ----
+
+  fn typeAtomKeyword (x : String) : Bool
+    = if string_eq x "Type" then true else if string_eq x "Prop" then true else if string_eq x "SProp" then true
+      else if string_eq x "cap" then true else if string_eq x "sess" then true else if string_eq x "lens" then true
+      else if string_eq x "Stream" then true else if string_eq x "Array" then true else if string_eq x "effect" then true
+      else if string_eq x "true" then true else if string_eq x "false" then true else if string_eq x "min" then true
+      else string_eq x "max"
+
+  fn startsTypeAtomAt (cx : Cx) (i : Int) : Bool
+    = let k = kindAt cx i in
+      if isNameKind k then true else if k = 3 then true else if k = 5 then true else if k = 6 then true
+      else if k = 7 then typeAtomKeyword (textAt cx i) else false
+
+  fn startsTypeArgAt (cx : Cx) (i : Int) : Bool
+    = if startsTypeAtomAt cx i then true else if kindAt cx i = 8 then string_eq (textAt cx i) "(" else false
+
+  fn startsMultType (cx : Cx) (st : Int) : Bool
+    = let pos = posOf st in
+      let k = kindAt cx pos in
+      let x = textAt cx pos in
+      let lead = (if k = 3 then (if string_eq x "0" then true else string_eq x "1") else if k = 1 then string_eq x "ω" else false) in
+      if lead then
+        (if lineAt cx (pos + 1) = curLine cx pos then (if startsTypeArgAt cx (pos + 1) then true else if kindAt cx (pos + 1) = 8 then string_eq (textAt cx (pos + 1)) "{" else false) else false)
+      else false
+
+  fn arrowName (x : String) : String = if string_eq x "=>" then "=>" else ""
+
+  fn atArrow (cx : Cx) (st : Int) : Bool = if atSym cx st "->" then true else if atSym cx st "→" then true else atSym cx st "=>"
+
+  fn parseType (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc} = parseTypePrec cx env st 0
+
+  partial fn parseTypePrec (cx : Cx) (env : Int) (st0 : Int) (minp : Int) : Res Node ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if startsMultType cx st then
+        (let start = posOf st in
+         let mult = multFromText (cText cx st) in
+         match parseTypePrimary cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk inner s1 => parseTypeInfix cx env s1 start (mk3 7 (spanFrom cx start s1) (fi fMult mult) (fn1 fResult inner)) minp)
+      else if atSym cx st "∀" then parseForall cx env st
+      else if isBinderStart cx (posOf st) then
+        (let start = posOf st in
+         match binders cx env st with
+         | PErr e s => PErr e s
+         | POk bs s1 =>
+           let s2 = skipTrivia cx s1 in
+           if atArrow cx s2 then
+             (let arrow = arrowName (cText cx s2) in
+              match parseTypePrec cx env (adv cx s2) 2 with
+              | PErr e s => PErr e s
+              | POk res s3 => POk (mk4 5 (spanFrom cx start s3) (fs fName arrow) (fl fBinders bs) (fn1 fResult res)) s3)
+           else if atSym cx s2 "**" then
+             (match parseTypePrec cx env (adv cx s2) 3 with
+              | PErr e s => PErr e s
+              | POk res s3 => POk (mk3 6 (spanFrom cx start s3) (fl fBinders bs) (fn1 fResult res)) s3)
+           else fail cx s2 (three "->" "=>" "**"))
+      else
+        let start = posOf st in
+        match parseTypePrimary cx env st with
+        | PErr e s => PErr e s
+        | POk lhs s1 => parseTypeInfix cx env s1 start lhs minp
+
+  partial fn parseForall (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let start = posOf st0 in
+      match forallBinders cx env (adv cx st0) Nil with
+      | PErr e s => PErr e s
+      | POk bs s1 =>
+        match bs with
+        | Nil => fail cx s1 (one "type variable")
+        | Cons b r =>
+          match expect cx s1 "." with
+          | PErr e s => PErr e s
+          | POk z s2 =>
+            match parseType cx env s2 with
+            | PErr e s => PErr e s
+            | POk res s3 => POk (mk3 18 (spanFrom cx start s3) (fl fBinders bs) (fn1 fResult res)) s3
+
+  partial fn forallBinders (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipTrivia cx st0 in
+      let at = posOf st in
+      if atSym cx st "(" then
+        (match name0 cx (adv cx st) with
+         | PErr e s => PErr e s
+         | POk name s1 =>
+           match expect cx s1 ":" with
+           | PErr e s => PErr e s
+           | POk z s2 =>
+             match parseType cx env s2 with
+             | PErr e s => PErr e s
+             | POk ty s3 =>
+               match expect cx s3 ")" with
+               | PErr e s => PErr e s
+               | POk z4 s4 => forallBinders cx env s4 (Cons (node6 (kindF 1) (fi fMultGiven 1) (fs fName name) (fn1 fType ty) (fsp (spanFrom cx at s4)) (fi fMult 0)) acc))
+      else if atName cx st then
+        (let name = cText cx st in
+         let s1 = adv cx st in
+         let sp = spanFrom cx at s1 in
+         forallBinders cx env s1 (Cons (node6 (kindF 1) (fi fMultGiven 1) (fs fName name) (fn1 fType (mk1 1 sp)) (fsp sp) (fi fMult 0)) acc))
+      else POk (reverse acc) st
+
+  /// internal/syntax parseTypeInfix.
+  partial fn parseTypeInfix (cx : Cx) (env : Int) (st0 : Int) (start : Int) (lhs : Node) (minp : Int) : Res Node ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if (if atSym cx st "+" then minp ≤ 1 else false) then
+        (match parseTypePrec cx env (adv cx st) 2 with
+         | PErr e s => PErr e s
+         | POk rhs s1 => parseTypeInfix cx env s1 start (mk3 13 (spanFrom cx start s1) (fn1 fLeft lhs) (fn1 fRight rhs)) minp)
+      else if (if atSym cx st "-" then minp ≤ 1 else false) then
+        (match parseTypePrec cx env (adv cx st) 2 with
+         | PErr e s => PErr e s
+         | POk rhs s1 => parseTypeInfix cx env s1 start (mk4 17 (spanFrom cx start s1) (fs fName "-") (fn1 fLeft lhs) (fn1 fRight rhs)) minp)
+      else if (if (if atSym cx st "*" then true else if atSym cx st "/" then true else atSym cx st "%") then minp ≤ 6 else false) then
+        (let opx = cText cx st in
+         match parseTypePrec cx env (adv cx st) 7 with
+         | PErr e s => PErr e s
+         | POk rhs s1 => parseTypeInfix cx env s1 start (mk4 17 (spanFrom cx start s1) (fs fName opx) (fn1 fLeft lhs) (fn1 fRight rhs)) minp)
+      else if (if atArrow cx st then minp ≤ 2 else false) then
+        (let arrow = arrowName (cText cx st) in
+         match parseTypePrec cx env (adv cx st) 2 with
+         | PErr e s => PErr e s
+         | POk rhs s1 => parseTypeInfix cx env s1 start (mk4 5 (spanFrom cx start s1) (fs fName arrow) (fn1 fLeft lhs) (fn1 fResult rhs)) minp)
+      else if (if atSym cx st "**" then minp ≤ 3 else false) then
+        (match parseTypePrec cx env (adv cx st) 3 with
+         | PErr e s => PErr e s
+         | POk rhs s1 => parseTypeInfix cx env s1 start (mk3 6 (spanFrom cx start s1) (fn1 fLeft lhs) (fn1 fResult rhs)) minp)
+      else if (if atSym cx st "!" then minp ≤ 4 else false) then
+        (match parseRow cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk row s1 => parseTypeInfix cx env s1 start (mk3 8 (spanFrom cx start s1) (fn1 fLeft lhs) (fn1 fRow row)) minp)
+      else if (if atSym cx st "[" then (if minp ≤ 5 then (if isBinderStart cx (posOf st) then false else true) else false) else false) then
+        (match parseGrade cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk g s1 =>
+           match expect cx s1 "]" with
+           | PErr e s => PErr e s
+           | POk z s2 => parseTypeInfix cx env s2 start (mk3 9 (spanFrom cx start s2) (fn1 fLeft lhs) (fn1 fGrade g)) minp)
+      else POk lhs st
+
+  partial fn trivialEnd (cx : Cx) (j : Int) : Int = if j < ntoks cx then (if isTrivia (kindAt cx j) then trivialEnd cx (j + 1) else j) else j
+
+  /// internal/syntax parseTypePrimary.
+  partial fn parseTypePrimary (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parseTypeAtom cx env st with
+      | PErr e s => PErr e s
+      | POk base s1 =>
+        if getI base fKind ≠ 0 then POk base s1
+        else
+          match typeArgs cx env start (curCol cx start) s1 Nil with
+          | PErr e s => PErr e s
+          | POk args s2 =>
+            match args with
+            | Nil => POk base s2
+            | Cons a r => POk (set (set base (fl fArgs args)) (fsp (spanFrom cx start s2))) s2
+
+  partial fn typeArgs (cx : Cx) (env : Int) (start : Int) (headCol : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let pos = posOf st in
+      let j = trivialEnd cx pos in
+      let stop = (if startsTypeArgAt cx j then (if pos > 0 then (if lineAt cx j ≠ lineAt cx (pos - 1) then colAt cx j ≤ headCol else false) else false) else true) in
+      if stop then POk (reverse acc) st
+      else
+        match parseTypeAtom cx env (skipTo cx st j) with
+        | PErr e s => PErr e s
+        | POk arg s1 => typeArgs cx env start headCol s1 (Cons arg acc)
+
+  /// The value of a decimal literal (strconv.Atoi), or -1.
+  partial fn atoiFrom (s : String) (i : Int) (acc : Int) : Int
+    = if i ≥ string_len s then acc
+      else
+        let c = string_byte s i in
+        if c < 48 then -1
+        else if c > 57 then -1
+        else if acc > 922337203685477580 then -1
+        else if acc = 922337203685477580 then (if c > 55 then -1 else atoiFrom s (i + 1) (acc * 10 + (c - 48)))
+        else atoiFrom s (i + 1) (acc * 10 + (c - 48))
+
+  fn atoi (s : String) : Int = if string_len s = 0 then -1 else atoiFrom s 0 0
+
+  /// internal/syntax parseTypeAtom.
+  partial fn parseTypeAtom (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      if (if k = 8 then string_eq x "(" else false) then
+        (let s1 = adv cx st in
+         if atSym cx s1 ")" then (let s2 = adv cx s1 in POk (mk2 0 (spanFrom cx start s2) (fs fName "()")) s2)
+         else
+           match parseType cx env s1 with
+           | PErr e s => PErr e s
+           | POk first s2 =>
+             match expect cx s2 ")" with
+             | PErr e s => PErr e s
+             | POk z s3 => POk (mk2 10 (spanFrom cx start s3) (fn1 fResult first)) s3)
+      else if (if k = 8 then string_eq x "{" else false) then refineType cx env st
+      else if k = 3 then (let s1 = adv cx st in POk (mk2 16 (spanFrom cx start s1) (fs fName x)) s1)
+      else if string_eq x "Type" then
+        (let s1 = adv cx st in
+         if atKind cx s1 3 then
+           (let v = atoi (cText cx s1) in
+            let s2 = adv cx s1 in
+            if v < 0 then fail cx s2 (one "universe level") else POk (mk2 1 (spanFrom cx start s2) (fi fUniverse v)) s2)
+         else POk (mk1 1 (spanFrom cx start s1)) s1)
+      else if string_eq x "Prop" then (let s1 = adv cx st in POk (mk1 2 (spanFrom cx start s1)) s1)
+      else if string_eq x "SProp" then (let s1 = adv cx st in POk (mk1 3 (spanFrom cx start s1)) s1)
+      else if string_eq x "cap" then parseCapType cx env st
+      else if string_eq x "sess" then
+        (match parseName cx (adv cx st) (one "protocol role") with
+         | PErr e s => PErr e s
+         | POk name s1 => POk (mk2 12 (spanFrom cx start s1) (fs fName name)) s1)
+      else if string_eq x "lens" then
+        (match parseTypePrimary cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk left s1 =>
+           match parseTypePrimary cx env s1 with
+           | PErr e s => PErr e s
+           | POk right s2 => POk (mk3 14 (spanFrom cx start s2) (fn1 fLeft left) (fn1 fRight right)) s2)
+      else if (if string_eq x "Stream" then true else string_eq x "Array") then
+        (if string_eq (textAt cx (start + 1)) "<" then
+           (match parseAngleArgs cx env (adv cx st) with
+            | PErr e s => PErr e s
+            | POk args s1 => POk (mk3 15 (spanFrom cx start s1) (fs fName x) (fl fArgs args)) s1)
+         else (let s1 = adv cx st in POk (mk2 0 (spanFrom cx start s1) (fs fName x)) s1))
+      else if isNameKind k then (let s1 = adv cx st in POk (mk2 0 (spanFrom cx start s1) (fs fName x)) s1)
+      else fail cx st (one "type")
+
+  /// `{x : T | formula}`.
+  partial fn refineType (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match expect cx s1 ":" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseType cx env s2 with
+          | PErr e s => PErr e s
+          | POk ty s3 =>
+            match expect cx s3 "|" with
+            | PErr e s => PErr e s
+            | POk z4 s4 =>
+              match parseFormula cx nested s4 with
+              | PErr e s => PErr e s
+              | POk pred s5 =>
+                match expect cx s5 "}" with
+                | PErr e s => PErr e s
+                | POk z6 s6 => POk (mk4 4 (spanFrom cx start s6) (fs fName name) (fn1 fLeft ty) (fn1 fPred pred)) s6
+
+  /// internal/syntax parseAngleArgs, after the name.
+  partial fn parseAngleArgs (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc}
+    = match expect cx st "<" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        match angleItems cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk args s2 =>
+          match expect cx s2 ">" with
+          | PErr e s => PErr e s
+          | POk z3 s3 => POk args s3
+
+  partial fn angleItems (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atSym cx st ">" then POk (reverse acc) st
+      else if (if atKind cx st 3 then true else atKind cx st 5) then
+        angleNext cx env (adv cx st) (Cons (mk2 0 (tokSpan cx (posOf st)) (fs fName (cText cx st))) acc)
+      else
+        match parseType cx env st with
+        | PErr e s => PErr e s
+        | POk arg s1 => angleNext cx env s1 (Cons arg acc)
+
+  partial fn angleNext (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if atSym cx st "," then angleItems cx env (adv cx st) acc else POk (reverse acc) st
+
+  // ---- Rows and grades ----
+
+  /// internal/syntax parseRow.
+  partial fn parseRow (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      if atSym cx st "∅" then (let s1 = adv cx st in POk (mk1 2 (spanFrom cx start s1)) s1)
+      else if atSym cx st "{" then
+        (match rowItems cx env start (adv cx st) Nil with
+         | PErr e s => PErr e s
+         | POk row s1 =>
+           match expect cx s1 "}" with
+           | PErr e s => PErr e s
+           | POk z s2 => POk row s2)
+      else if atName cx st then (let s1 = adv cx st in POk (mk2 1 (spanFrom cx start s1) (fs fName (cText cx st))) s1)
+      else fail cx st (three "{" "row variable" "∅")
+
+  partial fn rowItems (cx : Cx) (env : Int) (start : Int) (st0 : Int) (acc : List Node) : Res Node ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atSym cx st "}" then POk (mk2 0 (spanFrom cx start st) (fl fItems (reverse acc))) st
+      else if atSym cx st "|" then
+        (match parseName cx (adv cx st) (one "IDENT") with
+         | PErr e s => POk (mk2 0 (spanFrom cx start s) (fl fItems (reverse acc))) s
+         | POk tail s1 => POk (mk3 0 (spanFrom cx start s1) (fs fTail tail) (fl fItems (reverse acc))) s1)
+      else if (if atName cx st then false else cKind cx st ≠ 7) then fail cx st (one "effect label")
+      else
+        let labelStart = posOf st in
+        let s1 = adv cx st in
+        let label = node2 (fs fName (cText cx st)) (fsp (spanFrom cx labelStart s1)) in
+        if atSym cx s1 "<" then
+          (match labelArgs cx env s1 with
+           | PErr e s => PErr e s
+           | POk args s2 => rowItems cx env start (if atSym cx s2 "," then adv cx s2 else s2) (Cons (set label (fl fArgs args)) acc))
+        else rowItems cx env start (if atSym cx s1 "," then adv cx s1 else s1) (Cons label acc)
+
+  /// internal/syntax parseLabelArgs.
+  partial fn labelArgs (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc}
+    = match expect cx st "<" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        match labelItems cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk args s2 =>
+          match expect cx s2 ">" with
+          | PErr e s => PErr e s
+          | POk z3 s3 => POk args s3
+
+  partial fn labelItems (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atSym cx st ">" then POk (reverse acc) st
+      else
+        match parseType cx env st with
+        | PErr e s => PErr e s
+        | POk arg s1 => if atSym cx s1 "," then labelItems cx env (adv cx s1) (Cons arg acc) else POk (reverse (Cons arg acc)) s1
+
+  fn parseGrade (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc} = parseGradePrec cx env st 0
+
+  partial fn parseGradePrec (cx : Cx) (env : Int) (st : Int) (minp : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parseGradeAtom cx env st with
+      | PErr e s => PErr e s
+      | POk lhs s1 => gradeInfix cx env start s1 lhs minp
+
+  partial fn gradeInfix (cx : Cx) (env : Int) (start : Int) (st0 : Int) (lhs : Node) (minp : Int) : Res Node ! {alloc}
+    = let st = skipTrivia cx st0 in
+      let x = cText cx st in
+      let prec = (if string_eq x "+" then 1 else if string_eq x "-" then 1 else if string_eq x "*" then 2 else 0) in
+      if prec = 0 then POk lhs st
+      else if prec < minp then POk lhs st
+      else
+        match parseGradePrec cx env (adv cx st) (prec + 1) with
+        | PErr e s => PErr e s
+        | POk rhs s1 =>
+          let kind = (if string_eq x "*" then 4 else if string_eq x "-" then 8 else 3) in
+          gradeInfix cx env start s1 (mk2 kind (spanFrom cx start s1) (fl fArgs (Cons lhs (Cons rhs Nil)))) minp
+
+  partial fn digitsIn (s : String) (i : Int) (base : Int) : Bool
+    = if i ≥ string_len s then true
+      else
+        let c = string_byte s i in
+        let d = (if c ≥ 97 then c - 87 else if c ≥ 65 then c - 55 else if c ≥ 48 then (if c ≤ 57 then c - 48 else 99) else 99) in
+        if d < base then digitsIn s (i + 1) base else false
+
+  partial fn firstNonZero (s : String) (i : Int) : Int = if i < string_len s then (if string_byte s i = 48 then firstNonZero s (i + 1) else i) else i
+
+  partial fn wrapValue (s : String) (i : Int) (base : Int) (acc : Int) : Int
+    = if i ≥ string_len s then acc
+      else
+        let c = string_byte s i in
+        let d = (if c ≥ 97 then c - 87 else if c ≥ 65 then c - 55 else c - 48) in
+        wrapValue s (i + 1) base (acc *% base +% d)
+
+  /// Whether the digits of s from i, in base, fit 64 unsigned bits.
+  fn fitsUint (s : String) (i : Int) (base : Int) : Bool ! {alloc}
+    = let j = firstNonZero s i in
+      let n = string_len s - j in
+      if base = 16 then n ≤ 16
+      else if base = 2 then n ≤ 64
+      else if base = 8 then (if n < 22 then true else if n > 22 then false else string_byte s j = 49)
+      else if n < 20 then true
+      else if n > 20 then false
+      else S::compare (string_slice s j (string_len s)) "18446744073709551615" ≤ 0
+
+  /// strconv.ParseUint(s, 0, 64) of an integer token: the value's bits,
+  /// and whether it parsed.
+  data UintParse where
+    MkUint : Bool -> Int -> UintParse
+
+  fn parseUint0 (s : String) : UintParse ! {alloc}
+    = let n = string_len s in
+      if n > 1 then
+        (if string_byte s 0 = 48 then
+           (let c = string_byte s 1 in
+            if (if c = 120 then true else c = 88) then radixValue s 2 16
+            else if (if c = 98 then true else c = 66) then radixValue s 2 2
+            else if (if c = 111 then true else c = 79) then radixValue s 2 8
+            else radixValue s 1 8)
+         else radixValue s 0 10)
+      else radixValue s 0 10
+
+  fn radixValue (s : String) (i : Int) (base : Int) : UintParse ! {alloc}
+    = if i ≥ string_len s then MkUint false 0
+      else if digitsIn s i base then (if fitsUint s i base then MkUint true (wrapValue s i base 0) else MkUint false 0)
+      else MkUint false 0
+
+  /// internal/syntax parseGradeAtom.
+  partial fn parseGradeAtom (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let x = cText cx st in
+      if atKind cx st 3 then
+        (match parseUint0 x with
+         | MkUint ok v => if ok then (let s1 = adv cx st in POk (mk2 0 (spanFrom cx start s1) (fi fValue v)) s1) else fail cx st (one "grade literal"))
+      else if string_eq x "ω" then (let s1 = adv cx st in POk (mk1 2 (spanFrom cx start s1)) s1)
+      else if string_eq x "⌈" then
+        (match parseExpr cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk ex s1 =>
+           match expect cx s1 "⌉" with
+           | PErr e s => PErr e s
+           | POk z s2 => POk (mk2 5 (spanFrom cx start s2) (fn1 fTerm ex)) s2)
+      else if string_eq x "(" then
+        (match parseGrade cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk g s1 =>
+           match expect cx s1 ")" with
+           | PErr e s => PErr e s
+           | POk z s2 => POk g s2)
+      else if (if (if string_eq x "min" then true else string_eq x "max") then string_eq (textAt cx (start + 1)) "(" else false) then
+        (let kind = (if string_eq x "max" then 7 else 6) in
+         match parseGrade cx env (adv cx (adv cx st)) with
+         | PErr e s => PErr e s
+         | POk first s1 =>
+           match expect cx s1 "," with
+           | PErr e s => PErr e s
+           | POk z s2 =>
+             match parseGrade cx env s2 with
+             | PErr e s => PErr e s
+             | POk second s3 =>
+               match expect cx s3 ")" with
+               | PErr e s => PErr e s
+               | POk z4 s4 => POk (mk2 kind (spanFrom cx start s4) (fl fArgs (Cons first (Cons second Nil)))) s4)
+      else if atName cx st then (let s1 = adv cx st in POk (mk2 1 (spanFrom cx start s1) (fs fName x)) s1)
+      else fail cx st (one "grade")
+
+  // ---- Contracts, proofs and tactics ----
+
+  fn contractNames : List String
+    = Cons "requires" (Cons "ensures" (Cons "decreases" (Cons "termination_by" (Cons "decreasing_by" (Cons "allocation" (Cons "stack"
+      (Cons "flow" (Cons "constant_time" (Cons "proof_budget" (Cons "solver" (Cons "no_race" (Cons "no_syscall" (Cons "no_alloc" Nil)))))))))))))
+
+  partial fn indexIn (s : String) (xs : List String) (i : Int) : Int
+    = match xs with
+      | Nil => -1
+      | Cons x rest => if string_eq s x then i else indexIn s rest (i + 1)
+
+  fn isContractLead (s : String) : Bool = indexIn s contractNames 0 ≥ 0
+
+  fn contractKind (s : String) : Int = (let k = indexIn s contractNames 0 in if k < 0 then 0 else k)
+
+  /// internal/syntax parseContract: in a line-limited context.
+  partial fn parseContract (cx : Cx) (env0 : Int) (st0 : Int) : Res Node ! {alloc}
+    = let start = posOf st0 in
+      let kind = contractKind (cText cx st0) in
+      let st = adv cx st0 in
+      let env = withLayout env0 lineLayout in
+      let c = mk1 kind (spanFrom cx start st) in
+      if kind ≤ 1 then
+        (match parseFormula cx env st with
+         | PErr e s => PErr e s
+         | POk pred s1 => POk (set (set c (fn1 fPred pred)) (fsp (spanFrom cx start s1))) s1)
+      else if kind ≤ 3 then
+        (match parseExpr cx env st with
+         | PErr e s => PErr e s
+         | POk t s1 => POk (set (set c (fn1 fTerm t)) (fsp (spanFrom cx start s1))) s1)
+      else if kind = 4 then
+        (let s1 = (if atKw cx st "by" then adv cx st else st) in
+         match (if atSym cx s1 "{" then parseProofTactics cx env s1 else parseTacticLine cx env s1 Nil) with
+         | PErr e s => PErr e s
+         | POk ts s2 => POk (set (set c (fl fTactics ts)) (fsp (spanFrom cx start s2))) s2)
+      else if kind ≤ 6 then
+        (match expect cx st "≤" with
+         | PErr e s => PErr e s
+         | POk z s1 =>
+           match parseGrade cx env s1 with
+           | PErr e s => PErr e s
+           | POk g s2 => POk (set (set c (fn1 fGrade g)) (fsp (spanFrom cx start s2))) s2)
+      else if kind = 7 then
+        (match expect cx st "{" with
+         | PErr e s => PErr e s
+         | POk z s1 =>
+           match rawText cx s1 (one "}") Nil 0 with
+           | RawText text s2 =>
+             match expect cx s2 "}" with
+             | PErr e s => PErr e s
+             | POk z3 s3 => POk (set (set c (fs fText text)) (fsp (spanFrom cx start s3))) s3)
+      else if kind = 8 then
+        (match expect cx st "(" with
+         | PErr e s => PErr e s
+         | POk z s1 =>
+           match parseExpr cx nested s1 with
+           | PErr e s => PErr e (skipToExpr cx s)
+           | POk t s2 =>
+             match expect cx (skipToExpr cx s2) ")" with
+             | PErr e s => PErr e s
+             | POk z3 s3 => POk (set (set c (fn1 fTerm t)) (fsp (spanFrom cx start s3))) s3)
+      else if kind ≤ 10 then
+        (if (if atKind cx st 3 then true else if atName cx st then true else atKind cx st 7) then
+           (let s1 = adv cx st in POk (set (set c (fs fText (cText cx st))) (fsp (spanFrom cx start s1))) s1)
+         else fail cx st (one "argument"))
+      else POk (set c (fsp (spanFrom cx start st))) st
+
+  /// internal/syntax parseProof.
+  partial fn parseProof (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      if atKw cx st "by" then
+        (match parseProofTactics cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk ts s1 => POk (mk2 0 (spanFrom cx start s1) (fl fTactics ts)) s1)
+      else
+        match parseExpr cx env st with
+        | PErr e s => PErr e s
+        | POk t s1 => POk (mk2 1 (spanFrom cx start s1) (fn1 fTerm t)) s1
+
+  /// internal/syntax parseProofTactics: `{ tactic… }`.
+  partial fn parseProofTactics (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc}
+    = match expect cx st "{" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        match tacticItems cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk ts s2 =>
+          match expect cx s2 "}" with
+          | PErr e s => PErr e s
+          | POk z3 s3 => POk ts s3
+
+  partial fn tacticItems (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipSeparators cx st0 in
+      if (if atSym cx st "}" then true else if atKind cx st 14 then true else atKind cx st 0) then POk (reverse acc) st
+      else
+        match parseTactic cx env st false with
+        | PErr e s => PErr e s
+        | POk t s1 => tacticItems cx env s1 (Cons t acc)
+
+  /// internal/syntax parseTacticLine.
+  partial fn parseTacticLine (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = match parseTactic cx env st true with
+      | PErr e s => PErr e s
+      | POk t s1 =>
+        let s2 = more cx env s1 in
+        if s2 < 0 then POk (reverse (Cons t acc)) s1
+        else if atSym cx s2 ";" then parseTacticLine cx env (adv cx s2) (Cons t acc)
+        else POk (reverse (Cons t acc)) s2
+
+  /// internal/syntax parseTactic.
+  partial fn parseTactic (cx : Cx) (env : Int) (st : Int) (line : Bool) : Res Node ! {alloc}
+    = let start = posOf st in
+      match name0 cx st with
+      | PErr e s => PErr e s
+      | POk name s1 => tacticArgs cx env start name line s1 Nil Nil
+
+  partial fn tacticArgs (cx : Cx) (env : Int) (start : Int) (name : String) (line : Bool) (st0 : Int) (args : List String) (terms : List Node) : Res Node ! {alloc}
+    = let st = (if line then more cx env st0 else skipTrivia cx st0) in
+      if st < 0 then POk (node4 (fs fName name) (FdSS fArgs (reverse args)) (fl fTerms (reverse terms)) (fsp (spanFrom cx start st0))) st0
+      else if atSym cx st "(" then
+        (match parseExpr cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk t s1 =>
+           match expect cx s1 ")" with
+           | PErr e s => PErr e s
+           | POk z s2 => tacticArgs cx env start name line s2 args (Cons t terms))
+      else if (if atName cx st then true else if atKind cx st 3 then true else atKind cx st 5) then
+        tacticArgs cx env start name line (adv cx st) (Cons (cText cx st) args) terms
+      else POk (node4 (fs fName name) (FdSS fArgs (reverse args)) (fl fTerms (reverse terms)) (fsp (spanFrom cx start st))) st
+
+  /// The raw text of a flow clause and the state after it.
+  data Raw where
+    RawText : String -> Int -> Raw
+
+  fn noSpaceAfter (x : String) : Bool
+    = if string_eq x "(" then true else if string_eq x "[" then true else if string_eq x "{" then true else if string_eq x "." then true
+      else if string_eq x ":" then true else if string_eq x "@" then true else if string_eq x "!" then true else string_eq x "?"
+
+  fn noSpaceBefore (x : String) : Bool
+    = if string_eq x ")" then true else if string_eq x "]" then true else if string_eq x "}" then true else if string_eq x "," then true
+      else if string_eq x "." then true else string_eq x ";"
+
+  partial fn joinFrom (1 b : S::Builder) (prev : String) (xs : List String) : S::Builder ! {alloc}
+    = match xs with
+      | Nil => b
+      | Cons x rest => joinFrom (S::addString (if noSpaceAfter prev then b else if noSpaceBefore x then b else S::addByte b 32) x) x rest
+
+  /// internal/syntax joinTokens (of tokens latest first).
+  fn joinTokens (rev : List String) : String ! {alloc}
+    = match reverse rev with
+      | Nil => ""
+      | Cons x rest => S::build (joinFrom (S::addString S::builder x) x rest)
+
+  /// internal/syntax rawText: tokens (latest first) up to the end of the
+  /// line or an unbracketed stop.
+  partial fn rawText (cx : Cx) (st : Int) (stops : List String) (toks : List String) (depth : Int) : Raw ! {alloc}
+    = let pos = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      let started = (match toks with
+                     | Nil => false
+                     | Cons t r => true) in
+      if (if k = 0 then true else if k ≥ 12 then (if k ≤ 14 then true else false) else if started then curLine cx pos > plOf st else false) then RawText (joinTokens toks) st
+      else if (if depth = 0 then (if k = 8 then member x stops else false) else false) then RawText (joinTokens toks) st
+      else
+        let d1 = (if isOpener3 x then depth + 1 else if isCloser3 x then depth - 1 else depth) in
+        if (if isCloser3 x then depth = 0 else false) then RawText (joinTokens toks) st
+        else rawText cx (adv cx st) stops (if isTrivia k then toks else Cons x toks) d1
+
+  fn isOpener3 (x : String) : Bool = if string_eq x "(" then true else if string_eq x "[" then true else string_eq x "{"
+
+  fn isCloser3 (x : String) : Bool = if string_eq x ")" then true else if string_eq x "]" then true else string_eq x "}"
+
+  // ---- Formulas (formula.go) ----
+
+  /// formulaInfix: the precedence of a formula operator, 0 for none.
+  fn formulaPrecOf (x : String) : Int
+    = if string_eq x "⇒" then 1 else if string_eq x "=>" then 1
+      else if string_eq x "∨" then 2 else if string_eq x "||" then 2
+      else if string_eq x "∧" then 3 else if string_eq x "&&" then 3
+      else if string_eq x "=" then 5 else if string_eq x "≠" then 5 else if string_eq x "<" then 5 else if string_eq x "≤" then 5
+      else if string_eq x ">" then 5 else if string_eq x "≥" then 5 else if string_eq x "≡" then 5 else if string_eq x "∈" then 5 else if string_eq x "∉" then 5
+      else if string_eq x "+" then 6 else if string_eq x "-" then 6 else if string_eq x "+%" then 6 else if string_eq x "-%" then 6
+      else if string_eq x "*" then 7 else if string_eq x "/" then 7 else if string_eq x "%" then 7 else if string_eq x "*%" then 7
+      else 0
+
+  fn canonicalOp (x : String) : String
+    = if string_eq x "=>" then "⇒" else if string_eq x "||" then "∨" else if string_eq x "&&" then "∧" else if string_eq x "!" then "¬" else x
+
+  fn parseFormula (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc} = formulaPrec cx env (skipToExpr cx st) 1
+
+  partial fn formulaPrec (cx : Cx) (env : Int) (st : Int) (minp : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match formulaPrefix cx env st with
+      | PErr e s => PErr e s
+      | POk lhs s1 => formulaInfix cx env start s1 lhs minp
+
+  partial fn formulaInfix (cx : Cx) (env : Int) (start : Int) (st0 : Int) (lhs : Node) (minp : Int) : Res Node ! {alloc}
+    = let st = more cx env st0 in
+      if st < 0 then POk lhs st0
+      else
+        let x = cText cx st in
+        let prec = formulaPrecOf x in
+        if prec = 0 then POk lhs st
+        else if cKind cx st ≠ 8 then POk lhs st
+        else if prec < minp then POk lhs st
+        else
+          match formulaPrec cx env (adv cx st) (if prec = 1 then prec else prec + 1) with
+          | PErr e s => PErr e s
+          | POk rhs s1 =>
+            let bin = mk3 5 (spanFrom cx start s1) (fs fOp (canonicalOp x)) (fl fArgs (Cons lhs (Cons rhs Nil))) in
+            if prec = 5 then
+              (let s2 = more cx env s1 in
+               if s2 < 0 then formulaInfix cx env start s1 bin minp
+               else if (if formulaPrecOf (cText cx s2) = 5 then cKind cx s2 = 8 else false) then fail cx s2 (three "∧" "∨" "⇒")
+               else formulaInfix cx env start s2 bin minp)
+            else formulaInfix cx env start s1 bin minp
+
+  partial fn formulaPrefix (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let start = posOf st in
+      if (if atSym cx st "¬" then true else atSym cx st "!") then
+        (match formulaPrec cx env (adv cx st) 4 with
+         | PErr e s => PErr e s
+         | POk inner s1 => POk (mk3 4 (spanFrom cx start s1) (fs fOp "¬") (fl fArgs (Cons inner Nil))) s1)
+      else if atSym cx st "-" then
+        (match formulaPrec cx env (adv cx st) 8 with
+         | PErr e s => PErr e s
+         | POk inner s1 => POk (mk3 4 (spanFrom cx start s1) (fs fOp "-") (fl fArgs (Cons inner Nil))) s1)
+      else if (if atSym cx st "∀" then true else atSym cx st "∃") then formulaQuant cx env st
+      else formulaApp cx env st
+
+  fn quantStops : List String = Cons ":" (Cons "," (Cons "<" (Cons "≤" (Cons ">" (Cons "≥" (Cons "∈" Nil))))))
+
+  partial fn quantVars (cx : Cx) (env : Int) (st : Int) (acc : List String) : Res (List String)
+    = let s1 = more cx env st in
+      if s1 < 0 then POk (reverse acc) st
+      else if atName cx s1 then quantVars cx env (adv cx s1) (Cons (cText cx s1) acc)
+      else POk (reverse acc) s1
+
+  /// internal/syntax formulaQuant.
+  partial fn formulaQuant (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let opx = cText cx st in
+      match quantVars cx env (adv cx st) Nil with
+      | PErr e s => PErr e s
+      | POk vars s1 =>
+        match vars with
+        | Nil => fail cx s1 (one "IDENT")
+        | Cons v r =>
+          let s2 = more cx env s1 in
+          if s2 < 0 then fail cx s1 quantStops
+          else
+            let x = cText cx s2 in
+            let q = node2 (kindF 6) (fs fOp opx) in
+            let q1 = set q (FdSS fVars vars) in
+            if string_eq x ":" then
+              (match parseType cx env (adv cx s2) with
+               | PErr e s => PErr e s
+               | POk ty s3 => quantBody cx env start (set q1 (fn1 fDomain ty)) s3)
+            else if (if string_eq x "<" then true else if string_eq x "≤" then true else if string_eq x ">" then true else if string_eq x "≥" then true else string_eq x "∈") then
+              (match formulaPrec cx env (adv cx s2) 6 with
+               | PErr e s => PErr e s
+               | POk bound s3 => quantBody cx env start (set (set q1 (fs fBoundOp x)) (fn1 fBound bound)) s3)
+            else if string_eq x "," then quantBody cx env start q1 s2
+            else fail cx s2 quantStops
+
+  partial fn quantBody (cx : Cx) (env : Int) (start : Int) (q : Node) (st : Int) : Res Node ! {alloc}
+    = let s1 = more cx env st in
+      if s1 < 0 then fail cx st (one ",")
+      else if atSym cx s1 "," then
+        (match formulaPrec cx env (adv cx s1) 1 with
+         | PErr e s => PErr e s
+         | POk body s2 => POk (set (set q (fl fArgs (Cons body Nil))) (fsp (spanFrom cx start s2))) s2)
+      else fail cx s1 (one ",")
+
+  fn startsFormulaAtom (cx : Cx) (st : Int) : Bool
+    = let k = cKind cx st in
+      if isNameKind k then true else if k = 3 then true else if k = 5 then true else if k = 6 then true
+      else if k = 7 then (if string_eq (cText cx st) "true" then true else string_eq (cText cx st) "false")
+      else if k = 8 then string_eq (cText cx st) "(" else false
+
+  /// internal/syntax formulaApp.
+  partial fn formulaApp (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match formulaAtom cx env st with
+      | PErr e s => PErr e s
+      | POk head s1 => if getI head fKind ≠ 0 then POk head s1 else formulaArgs cx env start head s1 Nil false
+
+  partial fn formulaArgs (cx : Cx) (env : Int) (start : Int) (head : Node) (st : Int) (acc : List Node) (applied : Bool) : Res Node ! {alloc}
+    = let s1 = more cx env st in
+      let go = (if s1 < 0 then false else startsFormulaAtom cx s1) in
+      if go then
+        (if (if atSym cx s1 "(" then curLo cx (posOf s1) = curHi cx (posOf s1 - 1) else false) then
+           (match formulaArgList cx s1 with
+            | PErr e s => PErr e s
+            | POk list s2 => formulaArgs cx env start head s2 (reverseOnto list acc) true)
+         else
+           match formulaAtom cx env s1 with
+           | PErr e s => PErr e s
+           | POk a s2 => formulaArgs cx env start head s2 (Cons a acc) true)
+      else
+        let s2 = (if s1 < 0 then st else s1) in
+        if applied then POk (mk3 3 (spanFrom cx start s2) (fs fName (getS head fName)) (fl fArgs (reverse acc))) s2
+        else POk head s2
+
+  /// internal/syntax formulaArgList at `(`.
+  partial fn formulaArgList (cx : Cx) (st : Int) : Res (List Node) ! {alloc}
+    = match formulaListItems cx (adv cx st) Nil with
+      | PErr e s => PErr e s
+      | POk args s1 =>
+        match expect cx s1 ")" with
+        | PErr e s => PErr e s
+        | POk z s2 => POk args s2
+
+  partial fn formulaListItems (cx : Cx) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipToExpr cx st0 in
+      if (if atSym cx st ")" then (match acc with
+                                    | Nil => true
+                                    | Cons a r => false) else false) then POk Nil st
+      else
+        match formulaPrec cx nested st 1 with
+        | PErr e s => PErr e s
+        | POk a s1 =>
+          let s2 = skipToExpr cx s1 in
+          if atSym cx s2 "," then formulaListItems cx (adv cx s2) (Cons a acc) else POk (reverse (Cons a acc)) s2
+
+  /// internal/syntax formulaAtom.
+  partial fn formulaAtom (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      let s1 = adv cx st in
+      if isNameKind k then POk (mk2 0 (spanFrom cx start s1) (fs fName x)) s1
+      else if k = 3 then POk (mk2 1 (spanFrom cx start s1) (fs fName x)) s1
+      else if k = 4 then POk (mk2 9 (spanFrom cx start s1) (fs fName x)) s1
+      else if (if k = 7 then (if string_eq x "true" then true else string_eq x "false") else false) then POk (mk2 2 (spanFrom cx start s1) (fs fName x)) s1
+      else if k = 5 then POk (mk2 7 (spanFrom cx start s1) (fs fName x)) s1
+      else if k = 6 then POk (mk2 8 (spanFrom cx start s1) (fs fName x)) s1
+      else if (if k = 8 then string_eq x "(" else false) then
+        (match formulaPrec cx nested s1 1 with
+         | PErr e s => PErr e s
+         | POk inner s2 =>
+           match expect cx (skipToExpr cx s2) ")" with
+           | PErr e s => PErr e s
+           | POk z s3 => POk inner s3)
+      else fail cx st (one "formula")
+
+  // ---- Expressions (expr.go) ----
+
+  /// infixPrec: the binding power of a binary operator, 0 for none.
+  fn infixPrec (x : String) : Int
+    = if string_eq x "=>" then 1 else if string_eq x "->" then 2
+      else if string_eq x "||" then 3 else if string_eq x "|" then 3 else if string_eq x "∨" then 3
+      else if string_eq x "&&" then 4 else if string_eq x "^" then 4 else if string_eq x "∧" then 4
+      else if string_eq x "=" then 5 else if string_eq x "≡" then 5 else if string_eq x "≠" then 5 else if string_eq x "≤" then 5
+      else if string_eq x "≥" then 5 else if string_eq x "<" then 5 else if string_eq x ">" then 5 else if string_eq x "∈" then 5
+      else if string_eq x "∉" then 5 else if string_eq x "&" then 5
+      else if string_eq x "+" then 6 else if string_eq x "-" then 6 else if string_eq x "+%" then 6 else if string_eq x "-%" then 6
+      else if string_eq x "++" then 6 else if string_eq x "<<" then 6 else if string_eq x ">>" then 6
+      else if string_eq x "*" then 7 else if string_eq x "*%" then 7 else if string_eq x "/" then 7 else if string_eq x "%" then 7
+      else if string_eq x "**" then 8
+      else 0
+
+  fn parseExpr (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc} = parseExprPrec cx env st 0
+
+  partial fn parseExprPrec (cx : Cx) (env : Int) (st : Int) (minp : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parsePrefix cx env st with
+      | PErr e s => PErr e s
+      | POk lhs s1 => exprInfix cx env start s1 lhs minp
+
+  partial fn exprInfix (cx : Cx) (env : Int) (start : Int) (st0 : Int) (lhs : Node) (minp : Int) : Res Node ! {alloc}
+    = let st = more cx env st0 in
+      if st < 0 then POk lhs st0
+      else if cKind cx st ≠ 8 then POk lhs st
+      else
+        let x = cText cx st in
+        if (if string_eq x "|" then inArm env else false) then POk lhs st
+        else
+          let prec = infixPrec x in
+          if prec = 0 then POk lhs st
+          else if prec < minp then POk lhs st
+          else
+            match parseExprPrec cx env (adv cx st) (prec + 1) with
+            | PErr e s => PErr e s
+            | POk rhs s1 => exprInfix cx env start s1 (mk4 33 (spanFrom cx start s1) (fs fName x) (fn1 fFn lhs) (fl fArgs (Cons rhs Nil))) minp
+
+  /// internal/syntax parsePrefix.
+  partial fn parsePrefix (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let start = posOf st in
+      match parsePrefixCore cx env st with
+      | PErr e s => PErr e s
+      | POk ex s1 => postfix cx env start ex s1
+
+  partial fn postfix (cx : Cx) (env : Int) (start : Int) (ex : Node) (st0 : Int) : Res Node ! {alloc}
+    = let st = more cx env st0 in
+      if st < 0 then POk ex st0
+      else if atKw cx st "as" then
+        (match parseType cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk ty s1 => postfix cx env start (mk3 22 (spanFrom cx start s1) (fn1 fValue ex) (fn1 fType ty)) s1)
+      else if atSym cx st "▹" then
+        (match parseType cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk ty s1 => postfix cx env start (mk3 24 (spanFrom cx start s1) (fn1 fValue ex) (fn1 fType ty)) s1)
+      else POk ex st
+
+  fn isLetKw (x : String) : Bool = if string_eq x "let" then true else if string_eq x "let0" then true else string_eq x "let1"
+
+  /// internal/syntax parsePrefixCore.
+  partial fn parsePrefixCore (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      if (if k = 7 then false else if k = 8 then false else if k = 1 then neg (string_eq x "throw") else true) then parseApp cx env st
+      else if (if string_eq x "-" then true else if string_eq x "¬" then true else string_eq x "!") then
+        (match parseExprPrec cx env (adv cx st) 8 with
+         | PErr e s => PErr e s
+         | POk inner s1 => POk (mk3 34 (spanFrom cx start s1) (fs fName x) (fn1 fValue inner)) s1)
+      else if isLetKw x then parseLet cx env st false
+      else if string_eq x "if" then parseIf cx env st
+      else if string_eq x "match" then parseMatch cx env st
+      else if (if string_eq x "fn" then true else string_eq x "λ") then parseLambda cx env st
+      else if string_eq x "by" then
+        (match parseProofTactics cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk ts s1 => POk (mk2 7 (spanFrom cx start s1) (fl fTactics ts)) s1)
+      else if (if string_eq x "atomic" then true else if string_eq x "comptime" then true else string_eq x "quote") then
+        (let kind = (if string_eq x "comptime" then 16 else if string_eq x "quote" then 17 else 8) in
+         let s1 = adv cx st in
+         if atSym cx s1 "{" then
+           (match parseBraceBlock cx s1 with
+            | PErr e s => PErr e s
+            | POk inner s2 => POk (mk2 kind (spanFrom cx start s2) (fn1 fBody inner)) s2)
+         else fail cx s1 (one "\"{\""))
+      else if string_eq x "unquote" then
+        (match parseAtom cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk inner s1 => POk (mk2 18 (spanFrom cx start s1) (fn1 fBody inner)) s1)
+      else if (if string_eq x "throw" then true else if string_eq x "drop" then true else if string_eq x "tick" then true else string_eq x "synchronous") then
+        (match parseExpr cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk inner s1 =>
+           let kind = (if string_eq x "drop" then 13 else if string_eq x "tick" then 30 else if string_eq x "synchronous" then 31 else 12) in
+           POk (mk2 kind (spanFrom cx start s1) (fn1 fBody inner)) s1)
+      else if string_eq x "handle" then
+        (match parseExpr cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk hnd s1 =>
+           let s2 = more cx env s1 in
+           if s2 < 0 then fail cx s1 (one "\"with\"")
+           else if atKw cx s2 "with" then
+             (match parseBody cx env (adv cx s2) with
+              | PErr e s => PErr e s
+              | POk body s3 => POk (mk3 9 (spanFrom cx start s3) (fn1 fValue hnd) (fn1 fBody body)) s3)
+           else fail cx s2 (one "\"with\""))
+      else if string_eq x "perform" then parsePerform cx env st
+      else if string_eq x "resume" then parseResume cx env st
+      else if (if string_eq x "revise" then true else if string_eq x "revoke" then true else string_eq x "consume") then parseConsume cx env st x
+      else if string_eq x "borrow" then
+        (match name0 cx (adv cx st) with
+         | PErr e s => PErr e s
+         | POk name s1 =>
+           match expectKw cx s1 "in" with
+           | PErr e s => PErr e s
+           | POk z s2 =>
+             if atSym cx s2 "{" then
+               (match parseBraceBlock cx s2 with
+                | PErr e s => PErr e s
+                | POk body s3 => POk (mk3 19 (spanFrom cx start s3) (fs fName name) (fn1 fBody body)) s3)
+             else fail cx s2 (one "\"{\""))
+      else if string_eq x "region" then
+        (match name0 cx (adv cx st) with
+         | PErr e s => PErr e s
+         | POk name s1 =>
+           match expectKw cx s1 "where" with
+           | PErr e s => PErr e s
+           | POk z s2 =>
+             match parseRegionBody cx env s2 with
+             | PErr e s => PErr e s
+             | POk body s3 => POk (mk3 21 (spanFrom cx start s3) (fs fName name) (fn1 fBody body)) s3)
+      else if (if string_eq x "inl" then true else if string_eq x "inr" then true else string_eq x "pure") then
+        (match parseExprPrec cx env (adv cx st) 8 with
+         | PErr e s => PErr e s
+         | POk value s1 =>
+           let kind = (if string_eq x "inr" then 27 else if string_eq x "pure" then 36 else 26) in
+           POk (mk2 kind (spanFrom cx start s1) (fn1 fValue value)) s1)
+      else if string_eq x "assume" then
+        (match parseFormula cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk f s1 => POk (mk2 29 (spanFrom cx start s1) (fn1 fPred f)) s1)
+      else parseApp cx env st
+
+  partial fn parseIf (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parseExpr cx env (adv cx st) with
+      | PErr e s => PErr e s
+      | POk cond s1 =>
+        let s2 = more cx env s1 in
+        let sThen = (if s2 < 0 then s1 else s2) in
+        if (if s2 < 0 then true else neg (atKw cx s2 "then")) then fail cx sThen (one "\"then\"")
+        else
+          match parseBody cx env (adv cx s2) with
+          | PErr e s => PErr e s
+          | POk th s3 =>
+            let s4 = more cx env s3 in
+            let sElse = (if s4 < 0 then s3 else s4) in
+            if (if s4 < 0 then true else neg (atKw cx s4 "else")) then fail cx sElse (one "\"else\"")
+            else
+              match parseBody cx env (adv cx s4) with
+              | PErr e s => PErr e s
+              | POk el s5 => POk (mk4 5 (spanFrom cx start s5) (fn1 fValue cond) (fn1 fThen th) (fn1 fElse el)) s5
+
+  partial fn parseLambda (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let s1 = adv cx st in
+      let unit = (if atSym cx s1 "(" then string_eq (textAt cx (posOf s1 + 1)) ")" else false) in
+      match (if unit then okNodes (adv cx (adv cx s1)) else binders cx env s1) with
+      | PErr e s => PErr e s
+      | POk bs s2 =>
+        let s3 = more cx env s2 in
+        if s3 < 0 then fail cx s2 (one "\"=>\"")
+        else if (if atSym cx s3 "=>" then true else if atSym cx s3 "->" then true else atSym cx s3 "→") then
+          (match parseBody cx env (adv cx s3) with
+           | PErr e s => PErr e s
+           | POk body s4 => POk (mk3 2 (spanFrom cx start s4) (fl fBinders bs) (fn1 fBody body)) s4)
+        else fail cx s3 (one "\"=>\"")
+
+  partial fn parsePerform (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match ((if atSym cx s1 "." then
+                 (match name0 cx (adv cx s1) with
+                  | PErr e s => PErr e s
+                  | POk opn s2 => POk (S::join "" (Cons name (Cons "." (Cons opn Nil)))) s2)
+               else POk name s1) as Res String) with
+        | PErr e s => PErr e s
+        | POk full s2 =>
+          if atSym cx s2 "(" then
+            (match parseParenArgs cx s2 with
+             | PErr e s => PErr e s
+             | POk args s3 => POk (mk3 10 (spanFrom cx start s3) (fs fName full) (fl fArgs args)) s3)
+          else POk (mk2 10 (spanFrom cx start s2) (fs fName full)) s2
+
+  partial fn parseResume (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match parseExpr cx env s1 with
+        | PErr e s => PErr e s
+        | POk value s2 =>
+          let s3 = more cx env s2 in
+          if (if s3 < 0 then false else atKw cx s3 "with") then
+            (match resumeParams cx env (adv cx s3) Nil with
+             | PErr e s => PErr e s
+             | POk ps s4 => POk (mk4 11 (spanFrom cx start s4) (fs fName name) (fn1 fValue value) (fl fArgs ps)) s4)
+          else
+            let s4 = (if s3 < 0 then s2 else s3) in
+            POk (mk3 11 (spanFrom cx start s4) (fs fName name) (fn1 fValue value)) s4
+
+  partial fn resumeParams (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = match parseExpr cx env st with
+      | PErr e s => PErr e s
+      | POk p s1 =>
+        let s2 = more cx env s1 in
+        if s2 < 0 then POk (reverse (Cons p acc)) s1
+        else if atSym cx s2 "," then resumeParams cx env (adv cx s2) (Cons p acc)
+        else POk (reverse (Cons p acc)) s2
+
+  partial fn parseConsume (cx : Cx) (env : Int) (st : Int) (x : String) : Res Node ! {alloc}
+    = let start = posOf st in
+      match expect cx (adv cx st) "(" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        let vstart = posOf s1 in
+        match parseName cx s1 (one "variable") with
+        | PErr e s => PErr e s
+        | POk name s2 =>
+          let arg = mk2 0 (spanFrom cx vstart s2) (fs fName name) in
+          let kind = (if string_eq x "revoke" then 15 else if string_eq x "revise" then 14 else 20) in
+          match ((if kind = 14 then
+                   (match expect cx s2 "," with
+                    | PErr e s => PErr e s
+                    | POk z3 s3 =>
+                      match parseType cx env s3 with
+                      | PErr e s => PErr e s
+                      | POk ty s4 => POk (Cons (fn1 fType ty) Nil) s4)
+                 else okFlds s2) as Res (List Fld)) with
+          | PErr e s => PErr e s
+          | POk extra s4 =>
+            match expect cx s4 ")" with
+            | PErr e s => PErr e s
+            | POk z5 s5 => POk (Nd (Cons (fsp (spanFrom cx start s5)) (Cons (fl fArgs (Cons arg Nil)) (Cons (kindF kind) extra)))) s5
+
+  /// internal/syntax parseRegionBody.
+  partial fn parseRegionBody (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let i = nextSig cx st in
+      if kindAt cx i ≠ 13 then parseBody cx env st
+      else
+        let s1 = skipTo cx st (i + 1) in
+        match parseBlock cx env s1 (curCol cx (posOf s1)) with
+        | PErr e s => PErr e s
+        | POk body s2 =>
+          let j = nextSig cx s2 in
+          if kindAt cx j = 14 then POk body (skipTo cx s2 (j + 1)) else POk body s2
+
+  /// internal/syntax parseLet; stmt allows `let x ← e` and a let
+  /// without `in`.
+  partial fn parseLet (cx : Cx) (env : Int) (st : Int) (stmt : Bool) : Res Node ! {alloc}
+    = let start = posOf st in
+      let kw = cText cx st in
+      let s1 = adv cx st in
+      let mult0 = (if string_eq kw "let0" then 0 else if string_eq kw "let1" then 1 else 2) in
+      let explicit = (if isMultText (cText cx s1) then isNameKind (kindAt cx (posOf s1 + 1)) else false) in
+      let mult = (if explicit then multFromText (cText cx s1) else mult0) in
+      let s2 = (if explicit then adv cx s1 else s1) in
+      match name0 cx s2 with
+      | PErr e s => PErr e s
+      | POk name s3 =>
+        if atSym cx s3 "←" then
+          (if stmt then
+             (match parseBody cx env (adv cx s3) with
+              | PErr e s => PErr e s
+              | POk value s4 => POk (mk4 35 (spanFrom cx start s4) (fs fName name) (fi fMult mult) (fn1 fValue value)) s4)
+           else fail cx s3 (one "\"=\""))
+        else if atSym cx s3 "=" then
+          (match parseBody cx env (adv cx s3) with
+           | PErr e s => PErr e s
+           | POk value s4 =>
+             let i = nextSig cx s4 in
+             if (if kindAt cx i = 7 then string_eq (textAt cx i) "in" else false) then
+               (match parseBody cx env (skipTo cx s4 (i + 1)) with
+                | PErr e s => PErr e s
+                | POk body s5 => POk (mk5 4 (spanFrom cx start s5) (fs fName name) (fi fMult mult) (fn1 fValue value) (fn1 fBody body)) s5)
+             else if stmt then POk (mk4 4 (spanFrom cx start s4) (fs fName name) (fi fMult mult) (fn1 fValue value)) s4
+             else fail cx s4 (one "\"in\""))
+        else if stmt then fail cx s3 (two "\"=\"" "\"←\"")
+        else fail cx s3 (one "\"=\"")
+
+  /// internal/syntax parseBody.
+  fn parseBody (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let i = nextSig cx st in
+      let k = kindAt cx i in
+      let newLine = lineAt cx i > plOf st in
+      let s1 = skipTo cx st i in
+      if (if k = 0 then true else if k = 14 then true else if k = 13 then true else if newLine then colAt cx i < layoutOf env else false) then fail cx s1 (one "expression")
+      else if (if newLine then true else if k = 7 then isLetKw (textAt cx i) else false) then parseBlock cx env s1 (colAt cx i)
+      else parseExpr cx env s1
+
+  fn startsStatement (cx : Cx) (i : Int) : Bool
+    = let k = kindAt cx i in
+      if k = 0 then false else if k = 14 then false else if k = 13 then false
+      else if k = 8 then
+        (let x = textAt cx i in
+         if string_eq x ")" then false else if string_eq x "]" then false else if string_eq x "}" then false
+         else if string_eq x ";" then false else if string_eq x "," then false else if string_eq x "|" then false else true)
+      else true
+
+  /// internal/syntax parseBlock: statements aligned at col.
+  partial fn parseBlock (cx : Cx) (env : Int) (st : Int) (col : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match blockStmts cx (withLayout env col) col st Nil with
+      | PErr e s => PErr e s
+      | POk stmts s1 =>
+        match stmts with
+        | Nil => fail cx s1 (one "expression")
+        | Cons last earlier =>
+          let lk = getI last fKind in
+          if (if lk = 35 then true else if lk = 4 then neg (hasN last fBody) else false) then
+            (let lo = spanLo (spanOf last) in
+             match U::lineColumn (cxSrc cx) lo with
+             | U::LC line column => PErr (L::spanError "a block must end with an expression" line column lo (spanHi (spanOf last)) (one "expression")) s1)
+          else
+            match earlier with
+            | Nil => POk last s1
+            | Cons e r => POk (mk2 32 (spanFrom cx start s1) (fl fArgs (reverse stmts))) s1
+
+  /// The statements of a block, latest first.
+  partial fn blockStmts (cx : Cx) (env : Int) (col : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = match parseStmt cx env st with
+      | PErr e s => PErr e s
+      | POk s0 s1 =>
+        let acc1 = Cons s0 acc in
+        let i = nextSig cx s1 in
+        let k = kindAt cx i in
+        if (if k = 8 then (if string_eq (textAt cx i) ";" then (if lineAt cx i = plOf s1 then true else colAt cx i ≥ col) else false) else false) then
+          (let s2 = adv cx (skipTo cx s1 i) in
+           let j = nextSig cx s2 in
+           if (if startsStatement cx j then (if lineAt cx j > plOf s2 then colAt cx j ≠ col else false) else true) then POk acc1 s2
+           else blockStmts cx env col (skipTo cx s2 j) acc1)
+        else if (if isSignificant k then (if k = 0 then true else if lineAt cx i = plOf s1 then true else colAt cx i ≠ col) else true) then POk acc1 s1
+        else blockStmts cx env col (skipTo cx s1 i) acc1
+
+  partial fn parseStmt (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let st = skipToExpr cx st0 in
+      if (if cKind cx st = 7 then isLetKw (cText cx st) else false) then parseLet cx env st true else parseExpr cx env st
+
+  /// internal/syntax parseBraceBlock at `{`.
+  partial fn parseBraceBlock (cx : Cx) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let s1 = skipToExpr cx (adv cx st) in
+      match parseBlock cx nested s1 (curCol cx (posOf s1)) with
+      | PErr e s => PErr e s
+      | POk body s2 =>
+        match expect cx (skipToExpr cx s2) "}" with
+        | PErr e s => PErr e s
+        | POk z s3 => if getI body fKind = 32 then POk (set body (fsp (spanFrom cx start s3))) s3 else POk body s3
+
+  /// internal/syntax parseMatch.
+  partial fn parseMatch (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parseExpr cx (withArm env true) (adv cx st) with
+      | PErr e s => PErr e s
+      | POk scrut s1 =>
+        let s2 = more cx env s1 in
+        if (if s2 < 0 then true else neg (atKw cx s2 "with")) then fail cx (if s2 < 0 then s1 else s2) (one "\"with\"")
+        else
+          let s3 = adv cx s2 in
+          let i = nextSig cx s3 in
+          let bad = (if kindAt cx i ≠ 8 then true else if neg (string_eq (textAt cx i) "|") then true else if lineAt cx i > plOf s3 then colAt cx i < layoutOf env else false) in
+          if bad then fail cx s3 (one "\"|\"")
+          else
+            let aligned = lineAt cx i > plOf s3 in
+            let armLayout = (if aligned then colAt cx i else layoutOf env) in
+            match matchArms cx env aligned armLayout (skipTo cx s3 i) Nil with
+            | PErr e s => PErr e s
+            | POk cases s4 => POk (mk3 6 (spanFrom cx start s4) (fn1 fScrut scrut) (fl fCases cases)) s4
+
+  partial fn matchArms (cx : Cx) (env : Int) (aligned : Bool) (armLayout : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let armStart = posOf st in
+      let armEnv = withLayout (withArm env true) armLayout in
+      match parsePatternList cx armEnv (adv cx st) with
+      | PErr e s => PErr e s
+      | POk pats s1 =>
+        let s2 = more cx armEnv s1 in
+        if (if s2 < 0 then true else neg (atSym cx s2 "=>")) then fail cx (if s2 < 0 then s1 else s2) (one "\"=>\"")
+        else
+          match parseBody cx armEnv (adv cx s2) with
+          | PErr e s => PErr e s
+          | POk body s3 =>
+            let c = node3 (fl fPatterns pats) (fn1 fBody body) (fsp (spanFrom cx armStart s3)) in
+            let acc1 = Cons c acc in
+            let i = nextSig cx s3 in
+            if (if kindAt cx i ≠ 8 then true else neg (string_eq (textAt cx i) "|")) then POk (reverse acc1) s3
+            else if lineAt cx i > plOf s3 then
+              (if (if aligned then colAt cx i > armLayout else false) then
+                 PErr (L::spanError "match arm is not aligned with the first arm" (lineAt cx i) (colAt cx i) (curLo cx i) (curHi cx i) Nil) s3
+               else if (if aligned then colAt cx i < armLayout else (if layoutOf env > 0 then colAt cx i ≤ layoutOf env else false)) then POk (reverse acc1) s3
+               else matchArms cx env aligned armLayout (skipTo cx s3 i) acc1)
+            else matchArms cx env aligned armLayout (skipTo cx s3 i) acc1
+
+  fn startsExprAtom (cx : Cx) (st : Int) : Bool
+    = let k = cKind cx st in
+      let x = cText cx st in
+      if isNameKind k then true else if k = 3 then true else if k = 4 then true else if k = 5 then true else if k = 6 then true
+      else if k = 8 then (if string_eq x "(" then true else string_eq x "{")
+      else if k = 7 then
+        (if string_eq x "true" then true else if string_eq x "false" then true else if string_eq x "refl" then true
+         else if string_eq x "Type" then true else if string_eq x "Prop" then true else string_eq x "SProp")
+      else false
+
+  /// internal/syntax atTypeArg: `@` directly followed by a type atom.
+  fn atTypeArg (cx : Cx) (st : Int) : Bool
+    = let pos = posOf st in
+      if atSym cx st "@" then (if lineAt cx (pos + 1) = curLine cx pos then (if colAt cx (pos + 1) = curCol cx pos + 1 then startsTypeArgAt cx (pos + 1) else false) else false)
+      else false
+
+  /// internal/syntax parseApp.
+  partial fn parseApp (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match parseAtom cx env st with
+      | PErr e s => PErr e s
+      | POk first s1 => appArgs cx env start first s1 Nil
+
+  partial fn appArgs (cx : Cx) (env : Int) (start : Int) (first : Node) (st : Int) (acc : List Node) : Res Node ! {alloc}
+    = let s1 = more cx env st in
+      let go = (if s1 < 0 then false else if startsExprAtom cx s1 then true else atTypeArg cx s1) in
+      if go then
+        (if atTypeArg cx s1 then
+           (let at = posOf s1 in
+            match parseTypeAtom cx env (adv cx s1) with
+            | PErr e s => PErr e s
+            | POk ty s2 => appArgs cx env start first s2 (Cons (mk2 39 (spanFrom cx at s2) (fn1 fType ty)) acc))
+         else
+           match parseAtom cx env s1 with
+           | PErr e s => PErr e s
+           | POk arg s2 => appArgs cx env start first s2 (Cons arg acc))
+      else
+        let s2 = (if s1 < 0 then st else s1) in
+        match acc with
+        | Nil => POk first s2
+        | Cons a r => POk (mk3 3 (spanFrom cx start s2) (fn1 fFn first) (fl fArgs (reverse acc))) s2
+
+  /// internal/syntax parseParenArgs at `(`.
+  partial fn parseParenArgs (cx : Cx) (st : Int) : Res (List Node) ! {alloc}
+    = match parenItems cx (adv cx st) Nil with
+      | PErr e s => PErr e s
+      | POk args s1 =>
+        match expect cx s1 ")" with
+        | PErr e s => PErr e s
+        | POk z s2 => POk args s2
+
+  partial fn parenItems (cx : Cx) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipToExpr cx st0 in
+      if atSym cx st ")" then POk (reverse acc) st
+      else
+        match parseExpr cx nested st with
+        | PErr e s => PErr e s
+        | POk ex s1 =>
+          let s2 = skipToExpr cx s1 in
+          if atSym cx s2 "," then parenItems cx (adv cx s2) (Cons ex acc) else POk (reverse (Cons ex acc)) s2
+
+  /// internal/syntax parseAtom: an atom and its field accesses.
+  partial fn parseAtom (cx : Cx) (env : Int) (st0 : Int) : Res Node ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let start = posOf st in
+      match parseAtomCore cx env st with
+      | PErr e s => PErr e s
+      | POk ex s1 => fieldAccess cx start ex s1
+
+  partial fn fieldAccess (cx : Cx) (start : Int) (ex : Node) (st : Int) : Res Node ! {alloc}
+    = if (if atSym cx st "." then curLine cx (posOf st) = plOf st else false) then
+        (let s1 = adv cx st in
+         if (if atKind cx s1 3 then true else atName cx s1) then
+           (let s2 = adv cx s1 in fieldAccess cx start (mk3 23 (spanFrom cx start s2) (fn1 fValue ex) (fs fName (cText cx s1))) s2)
+         else fail cx s1 (two "field name" "INT"))
+      else POk ex st
+
+  fn litNode (cx : Cx) (st : Int) (start : Int) (lit : Int) : Res Node
+    = let s1 = adv cx st in POk (mk3 1 (spanFrom cx start s1) (fi fLit lit) (fs fText (cText cx st))) s1
+
+  /// internal/syntax parseAtomCore.
+  partial fn parseAtomCore (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      if isNameKind k then (let s1 = adv cx st in POk (mk2 0 (spanFrom cx start s1) (fs fName x)) s1)
+      else if k = 3 then litNode cx st start 0
+      else if k = 4 then litNode cx st start 1
+      else if k = 5 then litNode cx st start 2
+      else if k = 6 then litNode cx st start 3
+      else if (if k = 7 then (if string_eq x "true" then true else string_eq x "false") else false) then litNode cx st start 4
+      else if (if k = 7 then string_eq x "refl" else false) then (let s1 = adv cx st in POk (mk1 28 (spanFrom cx start s1)) s1)
+      else if (if k = 7 then (if string_eq x "Type" then true else if string_eq x "Prop" then true else string_eq x "SProp") else false) then
+        (match parseTypeAtom cx env st with
+         | PErr e s => PErr e s
+         | POk sort s1 => POk (mk2 38 (spanFrom cx start s1) (fn1 fType sort)) s1)
+      else if (if k = 8 then string_eq x "{" else false) then
+        (if (if isNameKind (kindAt cx (start + 1)) then string_eq (textAt cx (start + 2)) ":=" else false) then parseRecord cx st else parseBraceBlock cx st)
+      else if (if k = 8 then string_eq x "(" else false) then parenExpr cx st
+      else fail cx st (one "expression")
+
+  /// A parenthesized expression, unit or tuple at `(`.
+  partial fn parenExpr (cx : Cx) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let s1 = skipToExpr cx (adv cx st) in
+      if atSym cx s1 ")" then
+        (let s2 = adv cx s1 in POk (mk4 1 (spanFrom cx start s2) (fi fLit 0) (fs fName "()") (fs fText "()")) s2)
+      else
+        match parseBody cx nested s1 with
+        | PErr e s => PErr e s
+        | POk first s2 =>
+          let s3 = skipToExpr cx s2 in
+          if atSym cx s3 "," then
+            (match tupleItems cx s3 (Cons first Nil) with
+             | PErr e s => PErr e s
+             | POk args s4 =>
+               match expect cx s4 ")" with
+               | PErr e s => PErr e s
+               | POk z s5 => POk (mk2 25 (spanFrom cx start s5) (fl fArgs args)) s5)
+          else
+            match expect cx s3 ")" with
+            | PErr e s => PErr e s
+            | POk z s4 => POk first s4
+
+  partial fn tupleItems (cx : Cx) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if atSym cx st "," then
+        (match parseExpr cx nested (adv cx st) with
+         | PErr e s => PErr e s
+         | POk next s1 => tupleItems cx (skipToExpr cx s1) (Cons next acc))
+      else POk (reverse acc) st
+
+  /// internal/syntax parseRecord at `{`.
+  partial fn parseRecord (cx : Cx) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match recordInits cx (adv cx st) Nil with
+      | PErr e s => PErr e s
+      | POk inits s1 => POk (mk2 37 (spanFrom cx start s1) (fl fInits inits)) s1
+
+  partial fn recordInits (cx : Cx) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipToExpr cx st0 in
+      let fieldStart = posOf st in
+      match parseName cx st (one "field name") with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match expect cx s1 ":=" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseBody cx nested s2 with
+          | PErr e s => PErr e s
+          | POk value s3 =>
+            let init = node3 (fs fName name) (fn1 fValue value) (fsp (spanFrom cx fieldStart s3)) in
+            let s4 = skipToExpr cx s3 in
+            if atSym cx s4 "," then recordInits cx (adv cx s4) (Cons init acc)
+            else
+              match expect cx s4 "}" with
+              | PErr e s => PErr e s
+              | POk z5 s5 => POk (reverse (Cons init acc)) s5
+
+  // ---- Patterns ----
+
+  fn startsPatternAtom (cx : Cx) (st : Int) : Bool
+    = let k = cKind cx st in
+      let x = cText cx st in
+      if isNameKind k then true else if k = 3 then true else if k = 4 then true else if k = 5 then true else if k = 6 then true
+      else if k = 8 then (if string_eq x "(" then true else if string_eq x "_" then true else string_eq x "-")
+      else if k = 7 then (if string_eq x "inl" then true else if string_eq x "inr" then true else if string_eq x "true" then true else string_eq x "false")
+      else false
+
+  /// internal/syntax parsePatternList (arg: parseArgPatterns).
+  partial fn patternsFrom (cx : Cx) (env : Int) (st : Int) (arg : Bool) (acc : List Node) : Res (List Node) ! {alloc}
+    = match (if arg then parsePatternArg cx env st else parsePattern cx env st) with
+      | PErr e s => PErr e s
+      | POk p s1 =>
+        let s2 = more cx env s1 in
+        if s2 < 0 then POk (reverse (Cons p acc)) s1
+        else if startsPatternAtom cx s2 then patternsFrom cx env s2 arg (Cons p acc)
+        else POk (reverse (Cons p acc)) s2
+
+  fn parsePatternList (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc} = patternsFrom cx env (skipTrivia cx st) false Nil
+
+  fn parseArgPatterns (cx : Cx) (env : Int) (st : Int) : Res (List Node) ! {alloc} = patternsFrom cx env (skipTrivia cx st) true Nil
+
+  partial fn parsePatternArg (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = if atName cx st then (let start = posOf st in let s1 = adv cx st in POk (mk2 0 (spanFrom cx start s1) (fs fName (cText cx st))) s1)
+      else parsePattern cx env st
+
+  fn literalKind (cx : Cx) (st : Int) : Int
+    = let k = cKind cx st in
+      if k = 3 then 0 else if k = 4 then 1 else if k = 5 then 2 else if k = 6 then 3
+      else if k = 7 then (if string_eq (cText cx st) "true" then 4 else if string_eq (cText cx st) "false" then 4 else -1)
+      else -1
+
+  /// internal/syntax parsePattern.
+  partial fn parsePattern (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      if (if k = 8 then string_eq x "_" else false) then (let s1 = adv cx st in POk (mk2 1 (spanFrom cx start s1) (fs fName "_")) s1)
+      else if (if k = 8 then (if string_eq x "-" then kindAt cx (start + 1) = 3 else false) else false) then
+        (let s1 = adv cx st in
+         let s2 = adv cx s1 in
+         POk (mk3 2 (spanFrom cx start s2) (fi fLit 0) (fs fName (S::concat "-" (cText cx s1)))) s2)
+      else if (if k = 8 then string_eq x "(" else false) then parenPattern cx st
+      else if (if k = 7 then (if string_eq x "inl" then true else string_eq x "inr") else false) then
+        (let kind = (if string_eq x "inr" then 6 else 5) in
+         let s1 = adv cx st in
+         let s2 = more cx env s1 in
+         if s2 < 0 then fail cx s1 (one "pattern")
+         else
+           match parsePatternArg cx env s2 with
+           | PErr e s => PErr e s
+           | POk inner s3 => POk (mk3 kind (spanFrom cx start s3) (fs fName x) (fl fArgs (Cons inner Nil))) s3)
+      else if literalKind cx st ≥ 0 then (let s1 = adv cx st in POk (mk3 2 (spanFrom cx start s1) (fi fLit (literalKind cx st)) (fs fName x)) s1)
+      else if neg (isNameKind k) then fail cx st (one "pattern")
+      else
+        let s1 = adv cx st in
+        let sp = spanFrom cx start s1 in
+        match ctorArgs cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk args s2 =>
+          match args with
+          | Nil => POk (mk2 0 sp (fs fName x)) s2
+          | Cons a r => POk (mk3 3 (spanFrom cx start s2) (fs fName x) (fl fArgs args)) s2
+
+  partial fn ctorArgs (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let s1 = more cx env st in
+      if s1 < 0 then POk (reverse acc) st
+      else if startsPatternAtom cx s1 then
+        (match parsePatternArg cx env s1 with
+         | PErr e s => PErr e s
+         | POk a s2 => ctorArgs cx env s2 (Cons a acc))
+      else POk (reverse acc) s1
+
+  partial fn parenPattern (cx : Cx) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let s1 = skipToExpr cx (adv cx st) in
+      if atSym cx s1 ")" then (let s2 = adv cx s1 in POk (mk3 2 (spanFrom cx start s2) (fi fLit 0) (fs fName "()")) s2)
+      else
+        match parsePattern cx nested s1 with
+        | PErr e s => PErr e s
+        | POk first s2 =>
+          let s3 = skipToExpr cx s2 in
+          if atSym cx s3 "," then
+            (match tuplePatterns cx s3 (Cons first Nil) with
+             | PErr e s => PErr e s
+             | POk pats s4 =>
+               match expect cx s4 ")" with
+               | PErr e s => PErr e s
+               | POk z s5 => POk (mk2 4 (spanFrom cx start s5) (fl fArgs pats)) s5)
+          else
+            match expect cx s3 ")" with
+            | PErr e s => PErr e s
+            | POk z s4 => POk first s4
+
+  partial fn tuplePatterns (cx : Cx) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if atSym cx st "," then
+        (match parsePattern cx nested (skipToExpr cx (adv cx st)) with
+         | PErr e s => PErr e s
+         | POk next s1 => tuplePatterns cx (skipToExpr cx s1) (Cons next acc))
+      else POk (reverse acc) st
+
+  // ---- Capabilities and sessions (capsess.go) ----
+
+  fn rightOf (x : String) : Int = if string_eq x "R" then 1 else if string_eq x "W" then 2 else if string_eq x "X" then 4 else 0
+
+  fn isCapRole (x : String) : Bool
+    = if string_eq x "iso" then true else if string_eq x "trn" then true else if string_eq x "ref" then true
+      else if string_eq x "val" then true else if string_eq x "box" then true else string_eq x "tag"
+
+  fn startsRights (cx : Cx) (i : Int) : Bool
+    = let k = kindAt cx i in
+      if k = 3 then string_eq (textAt cx i) "0" else if k = 1 then rightOf (textAt cx i) ≠ 0 else false
+
+  /// internal/syntax parseCapType at `cap`.
+  partial fn parseCapType (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match expect cx (adv cx st) "<" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        match parseName cx s1 (one "capability resource") with
+        | PErr e s => PErr e s
+        | POk resource s2 =>
+          match (if atSym cx s2 "(" then capIndex cx env (adv cx s2) Nil else okNodes s2) with
+          | PErr e s => PErr e s
+          | POk index s3 =>
+            match ((if (if atSym cx s3 "," then startsRights cx (posOf s3 + 1) else false) then
+                     (match parseRights cx (adv cx s3) 0 with
+                      | PErr e s => PErr e s
+                      | POk r s4 => POk (r + 8) s4)
+                   else POk 7 s3) as Res Int) with
+            | PErr e s => PErr e s
+            | POk rights s4 =>
+              match ((if atSym cx s4 "," then
+                       (let s5 = adv cx s4 in
+                        if (if cKind cx s5 = 1 then isCapRole (cText cx s5) else false) then POk (cText cx s5) (adv cx s5)
+                        else fail cx s5 (two "capability rights (R|W|X or 0)" "capability role (iso, trn, ref, val, box, tag)"))
+                     else POk "" s4) as Res String) with
+              | PErr e s => PErr e s
+              | POk role s6 =>
+                match expect cx s6 ">" with
+                | PErr e s => PErr e s
+                | POk z7 s7 =>
+                  let capn = node5 (fs fResource resource) (fl fIndex index) (fi fRights (rights % 8)) (fi fHasRights (rights / 8)) (fs fRole role) in
+                  POk (mk2 11 (spanFrom cx start s7) (fn1 fCap capn)) s7
+
+  partial fn capIndex (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = match parseType cx env st with
+      | PErr e s => PErr e s
+      | POk arg s1 =>
+        if atSym cx s1 "," then capIndex cx env (adv cx s1) (Cons arg acc)
+        else
+          match expect cx s1 ")" with
+          | PErr e s => PErr e s
+          | POk z s2 => POk (reverse (Cons arg acc)) s2
+
+  /// internal/syntax parseRights.
+  partial fn parseRights (cx : Cx) (st : Int) (out : Int) : Res Int ! {alloc}
+    = if (if out = 0 then (if atKind cx st 3 then string_eq (cText cx st) "0" else false) else false) then POk 0 (adv cx st)
+      else
+        let bit = (if atKind cx st 1 then rightOf (cText cx st) else 0) in
+        if (if bit = 0 then true else (out & bit) ≠ 0) then fail cx st (one "a right R, W or X not already listed")
+        else
+          let s1 = adv cx st in
+          if atSym cx s1 "|" then parseRights cx (adv cx s1) (out | bit) else POk (out | bit) s1
+
+  fn isSessionAction (x : String) : Bool = if string_eq x "!" then true else if string_eq x "?" then true else if string_eq x "⊕" then true else string_eq x "&"
+
+  /// The index of the first ! or ? in x, or -1.
+  partial fn bangIndex (x : String) (i : Int) : Int
+    = if i ≥ string_len x then -1 else if string_byte x i = 33 then i else if string_byte x i = 63 then i else bangIndex x (i + 1)
+
+  fn startsWithMu (x : String) : Bool = if string_len x ≥ 2 then (if string_byte x 0 = 206 then string_byte x 1 = 188 else false) else false
+
+  /// internal/syntax parseSessionType.
+  partial fn parseSessionType (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      let k = cKind cx st in
+      let x = cText cx st in
+      if (if k = 8 then string_eq x "(" else false) then
+        (match parseSessionType cx env (adv cx st) with
+         | PErr e s => PErr e s
+         | POk s0 s1 =>
+           match expect cx s1 ")" with
+           | PErr e s => PErr e s
+           | POk z s2 => POk s0 s2)
+      else if (if k = 1 then string_eq x "end" else false) then (let s1 = adv cx st in POk (mk1 0 (spanFrom cx start s1)) s1)
+      else if (if k = 1 then startsWithMu x else false) then
+        (let s1 = adv cx st in
+         let rest = string_slice x 2 (string_len x) in
+         match (if string_len rest = 0 then parseName cx s1 (one "recursion variable") else POk rest s1) with
+         | PErr e s => PErr e s
+         | POk name s2 =>
+           match expect cx s2 "." with
+           | PErr e s => PErr e s
+           | POk z s3 =>
+             match parseSessionType cx env s3 with
+             | PErr e s => PErr e s
+             | POk body s4 => POk (mk3 5 (spanFrom cx start s4) (fs fName name) (fn1 fNext body)) s4)
+      else if (if k = 8 then isSessionAction x else false) then parseSessionAction cx env start st ""
+      else if (if k = 1 then (if kindAt cx (start + 1) = 8 then isSessionAction (textAt cx (start + 1)) else false) else false) then
+        parseSessionAction cx env start (adv cx st) x
+      else if (if k = 1 then bangIndex x 0 > 0 else false) then
+        (let i = bangIndex x 0 in
+         let s1 = adv cx st in
+         let rest = string_slice x (i + 1) (string_len x) in
+         let payload = ((if string_len rest = 0 then None else Some (mk2 0 (spanFrom cx start s1) (fs fName rest))) as Option Node) in
+         parseMessage cx env start s1 (string_slice x 0 i) (string_slice x i (i + 1)) payload)
+      else if k = 1 then (let s1 = adv cx st in POk (mk2 6 (spanFrom cx start s1) (fs fName x)) s1)
+      else fail cx st (one "session type (end, !A.S, ?A.S, ⊕{…}, &{…}, μX.S or X)")
+
+  partial fn parseSessionAction (cx : Cx) (env : Int) (start : Int) (st : Int) (peer : String) : Res Node ! {alloc}
+    = let opx = cText cx st in
+      let s1 = adv cx st in
+      if (if string_eq opx "!" then true else string_eq opx "?") then parseMessage cx env start s1 peer opx None
+      else
+        let kind = (if string_eq opx "&" then 4 else 3) in
+        match expect cx s1 "{" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match sessionBranches cx env s2 Nil with
+          | PErr e s => PErr e s
+          | POk bs s3 =>
+            match expect cx s3 "}" with
+            | PErr e s => PErr e s
+            | POk z4 s4 => POk (mk3 kind (spanFrom cx start s4) (fs fPeer peer) (fl fBranches bs)) s4
+
+  partial fn sessionBranches (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      let bstart = posOf st in
+      match parseName cx st (one "branch label") with
+      | PErr e s => PErr e s
+      | POk label s1 =>
+        match expect cx s1 ":" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseSessionType cx env s2 with
+          | PErr e s => PErr e s
+          | POk body s3 =>
+            let b = node3 (fs fLabel label) (fn1 fBody body) (fsp (spanFrom cx bstart s3)) in
+            let s4 = skipNewlinesOnly cx s3 in
+            if atSym cx s4 "," then sessionBranches cx env (adv cx s4) (Cons b acc) else POk (reverse (Cons b acc)) s4
+
+  /// internal/syntax parseMessage.
+  partial fn parseMessage (cx : Cx) (env : Int) (start : Int) (st : Int) (peer : String) (opx : String) (payload : Option Node) : Res Node ! {alloc}
+    = match (match payload with
+             | Some p => POk p st
+             | None => parseTypeAtom cx env st) with
+      | PErr e s => PErr e s
+      | POk pl s1 =>
+        match expect cx s1 "." with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseSessionType cx env s2 with
+          | PErr e s => PErr e s
+          | POk next s3 => POk (mk4 (if string_eq opx "?" then 2 else 1) (spanFrom cx start s3) (fs fPeer peer) (fn1 fPayload pl) (fn1 fNext next)) s3
+
+  // ---- Declarations (parser.go) ----
+
+  /// internal/syntax parseAttribute at `@`.
+  partial fn parseAttribute (cx : Cx) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match expect cx st "@" with
+      | PErr e s => PErr e s
+      | POk z s1 =>
+        match expect cx s1 "[" with
+        | PErr e s => PErr e s
+        | POk z2 s2 =>
+          match attrArgs cx s2 Nil with
+          | PErr e s => PErr e s
+          | POk args s3 =>
+            match expect cx s3 "]" with
+            | PErr e s => PErr e s
+            | POk z4 s4 =>
+              let name = (match args with
+                          | Nil => "attr"
+                          | Cons a r => getS a fName) in
+              POk (node3 (fs fName name) (fl fArgs args) (fsp (spanFrom cx start s4))) s4
+
+  partial fn attrArgs (cx : Cx) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atSym cx st "]" then POk (reverse acc) st
+      else
+        let argStart = posOf st in
+        match (if atKind cx st 7 then POk (cText cx st) (adv cx st) else name0 cx st) with
+        | PErr e s => PErr e s
+        | POk name s1 =>
+          match ((if atSym cx s1 "(" then
+                   (match attrValues cx (adv cx s1) Nil Nil with
+                    | PErr e s => PErr e s
+                    | POk vals s2 =>
+                      match expect cx s2 ")" with
+                      | PErr e s => PErr e s
+                      | POk z s3 => POk vals s3)
+                 else POk (Nd Nil) s1) as Res Node) with
+          | PErr e s => PErr e s
+          | POk vals s3 =>
+            let arg = set (set vals (fs fName name)) (fsp (spanFrom cx argStart s3)) in
+            attrArgs cx (if atSym cx s3 "," then adv cx s3 else s3) (Cons arg acc)
+
+  /// The values of an attribute argument up to `)`: a node with Values
+  /// and ValueSpans.
+  partial fn attrValues (cx : Cx) (st0 : Int) (vals : List String) (spans : List Node) : Res Node ! {alloc}
+    = let st = skipTrivia cx st0 in
+      if atSym cx st ")" then POk (node2 (FdSS fValues (reverse vals)) (fl fValueSpans (reverse spans))) st
+      else
+        let k = cKind cx st in
+        if (if isNameKind k then false else if k = 3 then false else if k = 5 then false else k ≠ 7) then fail cx st (one "attribute value")
+        else
+          let s1 = adv cx st in
+          let vals1 = Cons (cText cx st) vals in
+          let spans1 = Cons (node1 (fsp (tokSpan cx (posOf st)))) spans in
+          attrValues cx (if atSym cx s1 "," then adv cx s1 else s1) vals1 spans1
+
+  fn declStart : List String
+    = Cons "@" (Cons "partial" (Cons "pure" (Cons "total" (Cons "import" (Cons "effect" (Cons "handler" (Cons "data" (Cons "type" (Cons "fn"
+      (Cons "theorem" (Cons "lemma" (Cons "protocol" (Cons "macro" (Cons "instance" (Cons "measure" (Cons "structure" (Cons "class" (Cons "mutual" Nil))))))))))))))))))
+
+  /// The attributes leading a declaration, with the line and column of the
+  /// first one on the declaration's own line (line -1 for none).
+  data Lead where
+    MkLead : List Node -> Int -> Int -> Lead
+
+  partial fn leadAttrs (cx : Cx) (st : Int) (acc : List Node) (line : Int) (col : Int) : Res Lead ! {alloc}
+    = let k = cKind cx st in
+      if (if k = 12 then true else if k = 13 then true else if k = 10 then true else if k = 11 then true else k = 9) then leadAttrs cx (adv cx st) acc line col
+      else if (if k = 8 then string_eq (cText cx st) "@" else false) then
+        (let pos = posOf st in
+         let same = curLine cx pos = line in
+         match parseAttribute cx st with
+         | PErr e s => PErr e s
+         | POk a s1 => leadAttrs cx s1 (Cons a acc) (if same then line else curLine cx pos) (if same then col else curCol cx pos))
+      else POk (MkLead (reverse acc) line col) st
+
+  partial fn declModifiers (cx : Cx) (st : Int) (acc : List String) : Res (List String)
+    = if (if atKw cx st "total" then true else if atKw cx st "partial" then true else atKw cx st "pure") then
+        declModifiers cx (skipTrivia cx (adv cx st)) (Cons (cText cx st) acc)
+      else POk (reverse acc) st
+
+  /// internal/syntax parseDecl.
+  partial fn parseDecl (cx : Cx) (env0 : Int) (st0 : Int) : Res Node ! {alloc}
+    = let start = posOf st0 in
+      match leadAttrs cx st0 Nil (-1) 0 with
+      | PErr e s => PErr e s
+      | POk lead st =>
+        match lead with
+        | MkLead attrs attrLine attrCol =>
+          let pos = posOf st in
+          let env = withLayout env0 (if curLine cx pos = attrLine then attrCol else curCol cx pos) in
+          match declModifiers cx st Nil with
+          | PErr e s => PErr e s
+          | POk mods s1 =>
+            let d0 = Nd (Cons (FdSS fModifiers mods) (Cons (fl fAttributes attrs) Nil)) in
+            let hasMods = (match mods with
+                           | Nil => false
+                           | Cons m r => true) in
+            if (if hasMods then neg (atKw cx s1 "fn") else false) then fail cx s1 (Cons "fn" (Cons "partial" (Cons "pure" (Cons "total" Nil))))
+            else if (if cKind cx s1 ≠ 7 then cKind cx s1 ≠ 1 else false) then fail cx s1 declStart
+            else
+              match declBody cx env s1 d0 (cText cx s1) with
+              | PErr e s => PErr e s
+              | POk d s2 => POk (set d (fsp (spanFrom cx start s2))) s2
+
+  fn withKind (d : Node) (k : Int) : Node = set d (kindF k)
+
+  partial fn declBody (cx : Cx) (env : Int) (st : Int) (d : Node) (x : String) : Res Node ! {alloc}
+    = if string_eq x "import" then parseImport cx st (withKind d 0)
+      else if string_eq x "effect" then parseEffect cx env st (withKind d 1)
+      else if string_eq x "handler" then parseHandler cx env st (withKind d 2)
+      else if string_eq x "data" then parseData cx env st (withKind d 3)
+      else if string_eq x "type" then parseTypeDecl cx env st (withKind d 4)
+      else if string_eq x "fn" then parseFn cx env st (withKind d 5)
+      else if string_eq x "theorem" then parseTheoremBody cx env (adv cx st) (withKind d 6)
+      else if string_eq x "lemma" then parseTheoremBody cx env (adv cx st) (withKind d 7)
+      else if string_eq x "protocol" then parseProtocol cx env st (withKind d 8)
+      else if string_eq x "measure" then parseMeasure cx env st (withKind d 11)
+      else if string_eq x "macro" then parseMacro cx env st (withKind d 9)
+      else if string_eq x "instance" then parseInstance cx env st (withKind d 10)
+      else if string_eq x "structure" then parseFieldDecl cx env st (withKind d 12)
+      else if string_eq x "class" then parseFieldDecl cx env st (withKind d 13)
+      else if string_eq x "mutual" then parseMutual cx env (adv cx st) (withKind d 14) Nil
+      else fail cx st declStart
+
+  partial fn parseImport (cx : Cx) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match parseName cx (adv cx st) (one "QIDENT") with
+      | PErr e s => PErr e s
+      | POk path s1 =>
+        let d1 = set (set d (fs fPath path)) (fs fName path) in
+        match ((if atKw cx s1 "as" then
+                 (match name0 cx (adv cx s1) with
+                  | PErr e s => PErr e s
+                  | POk alias s2 => POk (set d1 (fs fAlias alias)) s2)
+               else POk d1 s1) as Res Node) with
+        | PErr e s => PErr e s
+        | POk d2 s2 =>
+          if atKw cx s2 "hash" then
+            (let s3 = adv cx s2 in
+             if atKind cx s3 5 then POk (set d2 (fs fHash (cText cx s3))) (adv cx s3) else fail cx s3 (one "STRING"))
+          else POk d2 s2
+
+  partial fn effectParams (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if (if atSym cx st "(" then isBinderStart cx (posOf st) else false) then
+        (match parseBinderGroup cx st "(" with
+         | PErr e s => PErr e s
+         | POk g s1 => effectParams cx env s1 (reverseOnto g acc))
+      else POk (reverse acc) st
+
+  partial fn parseEffect (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match effectParams cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          let s3 = skipSeparators cx s2 in
+          let s4 = skipSeparators cx (if atKw cx s3 "where" then adv cx s3 else s3) in
+          match expect cx s4 "{" with
+          | PErr e s => PErr e s
+          | POk z s5 =>
+            match effectOps cx env s5 Nil with
+            | PErr e s => PErr e s
+            | POk ops s6 =>
+              match expect cx s6 "}" with
+              | PErr e s => PErr e s
+              | POk z7 s7 => POk (set (set (set d (fs fName name)) (fl fBinders bs)) (fl fOps ops)) s7
+
+  partial fn effectOps (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if (if atSym cx st "}" then true else atKind cx st 0) then POk (reverse acc) st
+      else
+        let start = posOf st in
+        match name0 cx st with
+        | PErr e s => PErr e s
+        | POk opName s1 =>
+          match expect cx s1 ":" with
+          | PErr e s => PErr e s
+          | POk z s2 =>
+            match parseType cx env s2 with
+            | PErr e s => PErr e s
+            | POk ty s3 =>
+              let o = node3 (fs fName opName) (fn1 fType ty) (fsp (spanFrom cx start s3)) in
+              effectOps cx env (if atSym cx s3 ";" then adv cx s3 else s3) (Cons o acc)
+
+  partial fn handlerMods (cx : Cx) (st : Int) (acc : List String) : Res (List String)
+    = if (if atKw cx st "multishot" then true else atKw cx st "oneshot") then handlerMods cx (adv cx st) (Cons (cText cx st) acc)
+      else POk (reverse acc) st
+
+  partial fn typeArgList (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if startsTypeArgAt cx (posOf st) then
+        (match parseTypeAtom cx env st with
+         | PErr e s => PErr e s
+         | POk a s1 => typeArgList cx env s1 (Cons a acc))
+      else POk (reverse acc) st
+
+  partial fn parseHandler (cx : Cx) (env : Int) (st : Int) (d0 : Node) : Res Node ! {alloc}
+    = match handlerMods cx (adv cx st) (getSS d0 fModifiers) with
+      | PErr e s => PErr e s
+      | POk mods s1 =>
+        match name0 cx s1 with
+        | PErr e s => PErr e s
+        | POk name s2 =>
+          match binders cx env s2 with
+          | PErr e s => PErr e s
+          | POk bs s3 =>
+            let d = set (set (set d0 (FdSS fModifiers mods)) (fs fName name)) (fl fBinders bs) in
+            match (if atSym cx s3 ":" then handlerEffect cx env (adv cx s3) d else POk d s3) with
+            | PErr e s => PErr e s
+            | POk d1 s4 =>
+              match expectKw cx (skipSeparators cx s4) "where" with
+              | PErr e s => PErr e s
+              | POk z s5 =>
+                match openBlock cx s5 with
+                | PErr e s => PErr e s
+                | POk brace s6 =>
+                  match handlerClauses cx env s6 Nil with
+                  | PErr e s => PErr e s
+                  | POk cs s7 =>
+                    match closeBlock cx s7 brace with
+                    | PErr e s => PErr e s
+                    | POk z8 s8 => POk (set d1 (fl fClauses cs)) s8
+
+  partial fn handlerEffect (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match parseName cx st (one "QIDENT") with
+      | PErr e s => PErr e s
+      | POk path s1 =>
+        match (if atSym cx s1 "<" then parseAngleArgs cx env s1 else okNodes s1) with
+        | PErr e s => PErr e s
+        | POk angle s2 =>
+          match typeArgList cx env s2 (reverse angle) with
+          | PErr e s => PErr e s
+          | POk args s3 => POk (set (set d (fs fPath path)) (fl fTypeArgs args)) s3
+
+  partial fn handlerClauses (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if (if atSym cx st "}" then true else if atKind cx st 14 then true else atKind cx st 0) then POk (reverse acc) st
+      else if neg (atKw cx st "op") then fail cx st (one "op")
+      else
+        let start = posOf st in
+        let col = curCol cx start in
+        match name0 cx (adv cx st) with
+        | PErr e s => PErr e s
+        | POk opName s1 =>
+          let cenv = withLayout env col in
+          match (if atSym cx s1 "=>" then okNodes s1 else parseArgPatterns cx cenv s1) with
+          | PErr e s => PErr e s
+          | POk pats s2 =>
+            let s3 = more cx cenv s2 in
+            if (if s3 < 0 then true else neg (atSym cx s3 "=>")) then fail cx (if s3 < 0 then s2 else s3) (one "\"=>\"")
+            else
+              match parseBody cx cenv (adv cx s3) with
+              | PErr e s => PErr e s
+              | POk body s4 =>
+                let c = node4 (fs fName opName) (fl fPatterns pats) (fn1 fBody body) (fsp (spanFrom cx start s4)) in
+                handlerClauses cx env s4 (Cons c acc)
+
+  /// internal/syntax openBlock: 1 after `{`, 0 after INDENT.
+  fn openBlock (cx : Cx) (st0 : Int) : Res Int ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if atSym cx st "{" then POk 1 (adv cx st)
+      else if atKind cx st 13 then POk 0 (adv cx st)
+      else fail cx st (two "{" "INDENT")
+
+  fn closeBlock (cx : Cx) (st : Int) (brace : Int) : Res Int ! {alloc}
+    = if brace = 1 then expect cx (skipNewlinesOnly cx st) "}"
+      else if atKind cx st 14 then POk 0 (adv cx st)
+      else POk 0 st
+
+  partial fn parseData (cx : Cx) (env : Int) (st : Int) (d0 : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match parseTelescope cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          let d = set (set d0 (fs fName name)) (fl fBinders bs) in
+          let s3 = more cx env s2 in
+          match ((if (if s3 < 0 then false else atSym cx s3 ":") then
+                   (match parseType cx env (adv cx s3) with
+                    | PErr e s => PErr e s
+                    | POk ty s4 => POk (set d (fn1 fResult ty)) s4)
+                 else POk d (if s3 < 0 then s2 else s3)) as Res Node) with
+          | PErr e s => PErr e s
+          | POk d1 s4 =>
+            match expectKw cx (skipSeparators cx s4) "where" with
+            | PErr e s => PErr e s
+            | POk z s5 =>
+              match openBlock cx s5 with
+              | PErr e s => PErr e s
+              | POk brace s6 =>
+                match dataCtors cx env s6 Nil with
+                | PErr e s => PErr e s
+                | POk cs s7 =>
+                  match closeBlock cx s7 brace with
+                  | PErr e s => PErr e s
+                  | POk z8 s8 => POk (set d1 (fl fCtors cs)) s8
+
+  partial fn dataCtors (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if (if atSym cx st "}" then true else if atKind cx st 14 then true else atKind cx st 0) then POk (reverse acc) st
+      else
+        let start = posOf st in
+        match name0 cx st with
+        | PErr e s => PErr e s
+        | POk name s1 =>
+          match expect cx s1 ":" with
+          | PErr e s => PErr e s
+          | POk z s2 =>
+            match parseType cx env s2 with
+            | PErr e s => PErr e s
+            | POk ty s3 => dataCtors cx env s3 (Cons (node3 (fs fName name) (fn1 fType ty) (fsp (spanFrom cx start s3))) acc)
+
+  /// internal/syntax parseTelescope.
+  partial fn parseTelescope (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let next = textAt cx (nextSig cx st) in
+      if (if string_eq next "(" then false else neg (string_eq next "{")) then POk (reverse acc) st
+      else
+        let s1 = more cx env st in
+        if s1 < 0 then POk (reverse acc) st
+        else if neg (isBinderStart cx (posOf s1)) then fail cx s1 (two "(x : T)" "{x : T}")
+        else
+          match parseBinderGroup cx s1 (cText cx s1) with
+          | PErr e s => PErr e s
+          | POk g s2 => parseTelescope cx env s2 (reverseOnto g acc)
+
+  partial fn parseTypeDecl (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match binders cx env s1 with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          match expect cx s2 "=" with
+          | PErr e s => PErr e s
+          | POk z s3 =>
+            match parseType cx env s3 with
+            | PErr e s => PErr e s
+            | POk ty s4 => POk (set (set (set d (fs fName name)) (fl fBinders bs)) (fn1 fResult ty)) s4
+
+  partial fn fnMods (cx : Cx) (st : Int) (acc : List String) : Res (List String)
+    = if (if atKw cx st "total" then true else if atKw cx st "partial" then true else if atKw cx st "pure" then true
+          else if atKw cx st "linear" then true else if atKw cx st "erased" then true else atKw cx st "unrestricted") then
+        fnMods cx (adv cx st) (Cons (cText cx st) acc)
+      else POk (reverse acc) st
+
+  partial fn parseFn (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match fnMods cx (adv cx st) (reverse (getSS d fModifiers)) with
+      | PErr e s => PErr e s
+      | POk mods s1 =>
+        match name0 cx s1 with
+        | PErr e s => PErr e s
+        | POk name s2 => parseDeclTail cx env s2 (set (set d (FdSS fModifiers mods)) (fs fName name))
+
+  /// internal/syntax parseDeclTail.
+  partial fn parseDeclTail (cx : Cx) (env : Int) (st : Int) (d0 : Node) : Res Node ! {alloc}
+    = match ((if (if atSym cx st "(" then string_eq (textAt cx (posOf st + 1)) ")" else false) then POk d0 (adv cx (adv cx st))
+             else
+               (match binders cx env st with
+                | PErr e s => PErr e s
+                | POk bs s1 => POk (set d0 (fl fBinders bs)) s1)) as Res Node) with
+      | PErr e s => PErr e s
+      | POk d1 s1 =>
+        let r1 = more cx env s1 in
+        match ((if (if r1 < 0 then false else if atSym cx r1 ":" then true else atArrowR cx r1) then
+                 (match parseType cx env (adv cx r1) with
+                  | PErr e s => PErr e s
+                  | POk ty s2 => POk (set d1 (fn1 fResult ty)) s2)
+               else POk d1 (if r1 < 0 then s1 else r1)) as Res Node) with
+        | PErr e s => PErr e s
+        | POk d2 s2 =>
+          let r2 = more cx env s2 in
+          match ((if (if r2 < 0 then false else atSym cx r2 "!") then
+                   (match parseRow cx env (adv cx r2) with
+                    | PErr e s => PErr e s
+                    | POk row s3 => POk (set d2 (fn1 fEffect row)) s3)
+                 else POk d2 (if r2 < 0 then s2 else r2)) as Res Node) with
+          | PErr e s => PErr e s
+          | POk d3 s3 =>
+            let r3 = more cx env s3 in
+            match ((if (if r3 < 0 then false else if atSym cx r3 "[" then neg (isBinderStart cx (posOf r3)) else false) then
+                     (match parseGrade cx env (adv cx r3) with
+                      | PErr e s => PErr e s
+                      | POk g s4 =>
+                        match expect cx s4 "]" with
+                        | PErr e s => PErr e s
+                        | POk z s5 => POk (set d3 (fn1 fGrade g)) s5)
+                   else POk d3 (if r3 < 0 then s3 else r3)) as Res Node) with
+            | PErr e s => PErr e s
+            | POk d4 s4 =>
+              match declContracts cx env s4 Nil with
+              | PErr e s => PErr e s
+              | POk cs s5 =>
+                let d5 = set d4 (fl fContracts cs) in
+                let r5 = more cx env s5 in
+                if (if r5 < 0 then false else atSym cx r5 "=") then
+                  (match parseBody cx env (adv cx r5) with
+                   | PErr e s => PErr e s
+                   | POk body s6 => POk (set d5 (fn1 fBody body)) s6)
+                else POk d5 (if r5 < 0 then s5 else r5)
+
+  fn atArrowR (cx : Cx) (st : Int) : Bool = if atSym cx st "->" then true else atSym cx st "→"
+
+  partial fn declContracts (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let s1 = more cx env st in
+      if s1 < 0 then POk (reverse acc) st
+      else if neg (isContractLead (cText cx s1)) then POk (reverse acc) s1
+      else
+        match parseContract cx env s1 with
+        | PErr e s => PErr e s
+        | POk c s2 =>
+          let s3 = more cx env s2 in
+          if (if s3 < 0 then false else atSym cx s3 ",") then
+            (let s4 = adv cx s3 in
+             let s5 = more cx env s4 in
+             if (if s5 < 0 then true else neg (isContractLead (cText cx s5))) then fail cx (if s5 < 0 then s4 else s5) (one "contract")
+             else declContracts cx env s5 (Cons c acc))
+          else declContracts cx env (if s3 < 0 then s2 else s3) (Cons c acc)
+
+  /// internal/syntax parseTheoremBody, after the keyword.
+  partial fn parseTheoremBody (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match parseTheoremStatement cx env st d with
+      | PErr e s => PErr e s
+      | POk d1 s1 =>
+        let r = more cx env s1 in
+        let s2 = (if r < 0 then s1 else r) in
+        if (if atSym cx s2 ":=" then true else atSym cx s2 "=") then
+          (match parseProof cx env (adv cx s2) with
+           | PErr e s => PErr e s
+           | POk pr s3 => POk (set d1 (fn1 fProof pr)) s3)
+        else fail cx s2 (two ":=" "=")
+
+  /// internal/syntax parseTheoremStatement: name, binders and statement.
+  partial fn parseTheoremStatement (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx st with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match binders cx env s1 with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          match expect cx s2 ":" with
+          | PErr e s => PErr e s
+          | POk z s3 =>
+            let lenv = withLayout env lineLayout in
+            let d1 = set (set d (fs fName name)) (fl fBinders bs) in
+            if statementIsFormula cx s3 then
+              (let at = tokSpan cx (posOf s3) in
+               match parseFormula cx lenv s3 with
+               | PErr e s => PErr e s
+               | POk f s4 =>
+                 let ty = mk4 4 (spanOf f) (fs fName "_") (fn1 fLeft (mk2 0 at (fs fName "Prop"))) (fn1 fPred f) in
+                 POk (set d1 (fn1 fResult ty)) s4)
+            else
+              match parseType cx lenv s3 with
+              | PErr e s => PErr e s
+              | POk ty s4 => POk (set d1 (fn1 fResult ty)) s4
+
+  /// internal/syntax statementIsFormula.
+  partial fn formulaAhead (cx : Cx) (i : Int) (formula : Bool) : Bool
+    = if i ≥ ntoks cx then formula
+      else
+        let k = kindAt cx i in
+        let x = textAt cx i in
+        if (if k = 12 then true else if k = 13 then true else if k = 14 then true else string_eq x ":=") then formula
+        else if (if string_eq x "->" then true else if string_eq x "→" then true else string_eq x "Π") then false
+        else if (if k = 8 then (let p = formulaPrecOf x in if p > 0 then p ≤ 5 else false) else false) then formulaAhead cx (i + 1) true
+        else formulaAhead cx (i + 1) formula
+
+  fn statementIsFormula (cx : Cx) (st : Int) : Bool
+    = let first = cText cx st in
+      formulaAhead cx (posOf st) (if string_eq first "∀" then true else if string_eq first "∃" then true else string_eq first "¬")
+
+  /// internal/syntax parseClassLaw.
+  partial fn parseClassLaw (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match lawAttrs cx st Nil with
+      | PErr e s => PErr e s
+      | POk attrs s1 =>
+        let d = Nd (Cons (fl fAttributes attrs) (Cons (kindF 6) Nil)) in
+        if neg (atKw cx s1 "theorem") then fail cx s1 (one "theorem")
+        else
+          match parseTheoremStatement cx env (adv cx s1) d with
+          | PErr e s => PErr e s
+          | POk d1 s2 =>
+            let r = more cx env s2 in
+            if (if r < 0 then false else if atSym cx r ":=" then true else atSym cx r "=") then
+              (let pos = posOf r in
+               PErr (L::spanError "a class law has no proof: each instance proves it" (curLine cx pos) (curCol cx pos) (curLo cx pos) (curHi cx pos) Nil) r)
+            else
+              let s3 = (if r < 0 then s2 else r) in
+              POk (set d1 (fsp (spanFrom cx start s3))) s3
+
+  partial fn lawAttrs (cx : Cx) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = if atSym cx st "@" then
+        (match parseAttribute cx st with
+         | PErr e s => PErr e s
+         | POk a s1 => lawAttrs cx (skipNewlinesOnly cx s1) (Cons a acc))
+      else POk (reverse acc) st
+
+  /// internal/syntax parseLawProof at `theorem`.
+  partial fn parseLawProof (cx : Cx) (env : Int) (st : Int) : Res Node ! {alloc}
+    = let start = posOf st in
+      match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        let r = more cx env s1 in
+        match expect cx (if r < 0 then s1 else r) ":=" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseProof cx env s2 with
+          | PErr e s => PErr e s
+          | POk pr s3 => POk (node4 (kindF 6) (fs fName name) (fn1 fProof pr) (fsp (spanFrom cx start s3))) s3
+
+  partial fn parseMacro (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match binders cx env s1 with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          match expect cx s2 "=" with
+          | PErr e s => PErr e s
+          | POk z s3 =>
+            match parseBody cx env s3 with
+            | PErr e s => PErr e s
+            | POk body s4 => POk (set (set (set d (fs fName name)) (fl fBinders bs)) (fn1 fBody body)) s4
+
+  partial fn parseMeasure (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match expect cx s1 ":" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseType cx env s2 with
+          | PErr e s => PErr e s
+          | POk ty s3 => POk (set (set d (fs fName name)) (fn1 fResult ty)) s3
+
+  partial fn parseProtocol (cx : Cx) (env : Int) (st : Int) (d : Node) : Res Node ! {alloc}
+    = match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match expect cx s1 "{" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match protocolRoles cx env s2 Nil with
+          | PErr e s => PErr e s
+          | POk roles s3 => POk (set (set d (fs fName name)) (fl fFields roles)) s3
+
+  partial fn protocolRoles (cx : Cx) (env : Int) (st0 : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      let start = posOf st in
+      match name0 cx st with
+      | PErr e s => PErr e s
+      | POk role s1 =>
+        match expect cx s1 ":" with
+        | PErr e s => PErr e s
+        | POk z s2 =>
+          match parseSessionType cx env s2 with
+          | PErr e s => PErr e s
+          | POk sessn s3 =>
+            let f = node3 (fs fName role) (fn1 fSession sessn) (fsp (spanFrom cx start s3)) in
+            let s4 = skipNewlinesOnly cx (if atSym cx s3 ";" then adv cx s3 else s3) in
+            if atSym cx s4 "}" then POk (reverse (Cons f acc)) (adv cx s4) else protocolRoles cx env s4 (Cons f acc)
+
+  /// internal/syntax parseFieldDecl: a structure or a class.
+  partial fn parseFieldDecl (cx : Cx) (env : Int) (st : Int) (d0 : Node) : Res Node ! {alloc}
+    = let class = string_eq (cText cx st) "class" in
+      match name0 cx (adv cx st) with
+      | PErr e s => PErr e s
+      | POk name s1 =>
+        match parseTelescope cx env s1 Nil with
+        | PErr e s => PErr e s
+        | POk bs s2 =>
+          let s3 = skipSeparators cx s2 in
+          let d = set (set d0 (fs fName name)) (fl fBinders bs) in
+          match ((if (if class then (if atKind cx s3 1 then string_eq (cText cx s3) "extends" else false) else false) then
+                   (match superclasses cx env (adv cx s3) Nil with
+                    | PErr e s => PErr e s
+                    | POk sups s4 => POk (set d (fl fExtends sups)) (skipSeparators cx s4))
+                 else POk d s3) as Res Node) with
+          | PErr e s => PErr e s
+          | POk d1 s4 =>
+            match expectKw cx s4 "where" with
+            | PErr e s => PErr e s
+            | POk z s5 =>
+              match openBlock cx s5 with
+              | PErr e s => PErr e s
+              | POk brace s6 =>
+                match fieldItems cx env class s6 Nil Nil Nil with
+                | PErr e s => PErr e s
+                | POk body s7 =>
+                  match closeBlock cx s7 brace with
+                  | PErr e s => PErr e s
+                  | POk z8 s8 => POk (set (set (set d1 (fl fWhere (getL body fWhere))) (fl fClauses (getL body fClauses))) (fl fFields (getL body fFields))) s8
+
+  partial fn superclasses (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = match parseType cx env st with
+      | PErr e s => PErr e s
+      | POk sup s1 => if atSym cx s1 "," then superclasses cx env (adv cx s1) (Cons sup acc) else POk (reverse (Cons sup acc)) s1
+
+  /// The laws, default methods and fields of a structure or class body,
+  /// as a node with Where, Clauses and Fields.
+  partial fn fieldItems (cx : Cx) (env : Int) (class : Bool) (st0 : Int) (laws : List Node) (clauses : List Node) (fields : List Node) : Res Node ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if (if atSym cx st "}" then true else if atKind cx st 14 then true else atKind cx st 0) then
+        POk (node3 (fl fWhere (reverse laws)) (fl fClauses (reverse clauses)) (fl fFields (reverse fields))) st
+      else if (if class then (if atSym cx st "@" then true else atKw cx st "theorem") else false) then
+        (match parseClassLaw cx env st with
+         | PErr e s => PErr e s
+         | POk law s1 => fieldItems cx env class s1 (Cons law laws) clauses fields)
+      else
+        let start = posOf st in
+        let col = curCol cx (posOf st) in
+        match name0 cx st with
+        | PErr e s => PErr e s
+        | POk field s1 =>
+          if (if class then neg (atSym cx s1 ":") else false) then
+            (match parseMethodDef cx env field col start s1 with
+             | PErr e s => PErr e s
+             | POk c s2 => fieldItems cx env class s2 laws (Cons c clauses) fields)
+          else
+            match expect cx s1 ":" with
+            | PErr e s => PErr e s
+            | POk z s2 =>
+              match parseType cx env s2 with
+              | PErr e s => PErr e s
+              | POk ty s3 => fieldItems cx env class s3 laws clauses (Cons (node3 (fs fName field) (fn1 fType ty) (fsp (spanFrom cx start s3))) fields)
+
+  /// internal/syntax parseMethodDef after the method's name.
+  partial fn parseMethodDef (cx : Cx) (env : Int) (method : String) (col : Int) (start : Int) (st : Int) : Res Node ! {alloc}
+    = let menv = withLayout env col in
+      match methodPatterns cx menv st Nil with
+      | PErr e s => PErr e s
+      | POk pats s1 =>
+        let s2 = more cx menv s1 in
+        if (if s2 < 0 then true else neg (atSym cx s2 "=")) then fail cx (if s2 < 0 then s1 else s2) (one "\"=\"")
+        else
+          match parseBody cx menv (adv cx s2) with
+          | PErr e s => PErr e s
+          | POk body s3 => POk (node4 (fs fName method) (fl fPatterns pats) (fn1 fBody body) (fsp (spanFrom cx start s3))) s3
+
+  partial fn methodPatterns (cx : Cx) (env : Int) (st : Int) (acc : List Node) : Res (List Node) ! {alloc}
+    = let s1 = more cx env st in
+      if s1 < 0 then POk (reverse acc) st
+      else if startsPatternAtom cx s1 then
+        (match parsePatternArg cx env s1 with
+         | PErr e s => PErr e s
+         | POk p s2 => methodPatterns cx env s2 (Cons p acc))
+      else POk (reverse acc) s1
+
+  /// internal/syntax parseInstance.
+  partial fn parseInstance (cx : Cx) (env : Int) (st : Int) (d0 : Node) : Res Node ! {alloc}
+    = let s0 = adv cx st in
+      let named = atName cx s0 in
+      let d = (if named then set d0 (fs fName (cText cx s0)) else d0) in
+      let s1 = (if named then adv cx s0 else s0) in
+      match binders cx env s1 with
+      | PErr e s => PErr e s
+      | POk bs s2 =>
+        let r = more cx env s2 in
+        match expect cx (if r < 0 then s2 else r) ":" with
+        | PErr e s => PErr e s
+        | POk z s3 =>
+          match parseType cx env s3 with
+          | PErr e s => PErr e s
+          | POk ty s4 =>
+            match expectKw cx (skipSeparators cx s4) "where" with
+            | PErr e s => PErr e s
+            | POk z5 s5 =>
+              match openBlock cx s5 with
+              | PErr e s => PErr e s
+              | POk brace s6 =>
+                match instanceItems cx env s6 Nil Nil with
+                | PErr e s => PErr e s
+                | POk body s7 =>
+                  match closeBlock cx s7 brace with
+                  | PErr e s => PErr e s
+                  | POk z8 s8 => POk (set (set (set (set d (fl fBinders bs)) (fn1 fResult ty)) (fl fWhere (getL body fWhere))) (fl fClauses (getL body fClauses))) s8
+
+  partial fn instanceItems (cx : Cx) (env : Int) (st0 : Int) (proofs : List Node) (clauses : List Node) : Res Node ! {alloc}
+    = let st = skipNewlinesOnly cx st0 in
+      if (if atSym cx st "}" then true else if atKind cx st 14 then true else atKind cx st 0) then
+        POk (node2 (fl fWhere (reverse proofs)) (fl fClauses (reverse clauses))) st
+      else if atKw cx st "theorem" then
+        (match parseLawProof cx env st with
+         | PErr e s => PErr e s
+         | POk pr s1 => instanceItems cx env s1 (Cons pr proofs) clauses)
+      else
+        let start = posOf st in
+        let col = curCol cx (posOf st) in
+        match name0 cx st with
+        | PErr e s => PErr e s
+        | POk method s1 =>
+          match parseMethodDef cx env method col start s1 with
+          | PErr e s => PErr e s
+          | POk c s2 => instanceItems cx env s2 proofs (Cons c clauses)
+
+  /// internal/syntax skipToDecl.
+  partial fn skipToDecl (cx : Cx) (st : Int) (dedent : Bool) : Int
+    = let k = cKind cx st in
+      if (if k = 12 then true else if k = 13 then true else k = 9) then skipToDecl cx (adv cx st) dedent
+      else if k = 14 then (if dedent then st else skipToDecl cx (adv cx st) dedent)
+      else if k = 8 then (if string_eq (cText cx st) ";" then skipToDecl cx (adv cx st) dedent else st)
+      else st
+
+  /// internal/syntax parseMutual after `mutual`.
+  partial fn parseMutual (cx : Cx) (env : Int) (st0 : Int) (d : Node) (acc : List Node) : Res Node ! {alloc}
+    = let st = skipToDecl cx st0 false in
+      let pos = posOf st in
+      if (if atKind cx st 1 then string_eq (cText cx st) "end" else false) then
+        (match acc with
+         | Nil => PErr (L::spanError "mutual block declares nothing" (curLine cx pos) (curCol cx pos) (curLo cx pos) (curHi cx pos) declStart) (adv cx st)
+         | Cons a r => POk (set d (fl fWhere (reverse acc))) (adv cx st))
+      else if atKind cx st 0 then fail cx st (one "\"end\"")
+      else
+        match parseDecl cx env st with
+        | PErr e s => PErr e s
+        | POk inner s1 => parseMutual cx env s1 d (Cons inner acc)
+
+  // ---- Files ----
+
+  /// A parsed file: the module name, its header's packed span (-1 without
+  /// a header), the declarations, the file attributes, and the errors
+  /// (latest first).
+  data Parsed where
+    MkParsed : String -> Int -> List Node -> List Node -> List L::Err -> Parsed
+
+  /// internal/syntax recover: past the failed declaration, to the first
+  /// token beginning a line at or left of its column.
+  partial fn recoverFrom (cx : Cx) (st : Int) (col : Int) : Int
+    = let pos = posOf st in
+      if pos ≥ ntoks cx then st
+      else if (if isSignificant (kindAt cx pos) then (if lineAt cx pos > plOf st then colAt cx pos ≤ col else false) else false) then st
+      else recoverFrom cx (adv cx st) col
+
+  fn recoverAt (cx : Cx) (startPos : Int) (st : Int) : Int
+    = recoverFrom cx (if posOf st = startPos then adv cx st else st) (curCol cx startPos)
+
+  /// internal/syntax parseFile from st: separators, then its loop.
+  partial fn parseFile (cx : Cx) (st : Int) (modName : String) (modSpan : Int) (decls : List Node) (attrs : List Node) (errs : List L::Err) : Parsed ! {alloc}
+    = parseFileLoop cx (skipToDecl cx st false) modName modSpan decls attrs errs
+
+  /// parseFile's loop condition: a recovered error continues here,
+  /// without skipping separators first.
+  partial fn parseFileLoop (cx : Cx) (st : Int) (modName : String) (modSpan : Int) (decls : List Node) (attrs : List Node) (errs : List L::Err) : Parsed ! {alloc}
+    = if cKind cx st = 0 then MkParsed modName modSpan (reverse decls) (reverse attrs) errs
+      else parseFileStep cx st modName modSpan decls attrs errs
+
+  /// One iteration of parseFile's loop at a token that is not EOF.
+  partial fn parseFileStep (cx : Cx) (st : Int) (modName : String) (modSpan : Int) (decls : List Node) (attrs : List Node) (errs : List L::Err) : Parsed ! {alloc}
+    = let pos = posOf st in
+      let k = cKind cx st in
+      let noModule = string_len modName = 0 in
+      if (if noModule then (if k = 10 then true else k = 11) else false) then parseFile cx (adv cx st) modName modSpan decls attrs errs
+      else if (if noModule then (if k = 8 then string_eq (cText cx st) "@" else false) else false) then
+        (match parseAttribute cx st with
+         | PErr e s => parseFileLoop cx (recoverAt cx pos s) modName modSpan decls attrs (Cons e errs)
+         | POk a s1 => parseFile cx s1 modName modSpan decls (Cons a attrs) errs)
+      else if (if k = 7 then string_eq (cText cx st) "module" else false) then
+        (match parseName cx (adv cx st) (one "QIDENT") with
+         | PErr e s => parseFileLoop cx (recoverAt cx pos s) modName modSpan decls attrs (Cons e errs)
+         | POk name s1 =>
+           let s2 = (if atKw cx s1 "where" then adv cx s1 else s1) in
+           parseFile cx s2 name (packSpan (curLo cx pos) (curHi cx (posOf s2 - 1))) decls attrs errs)
+      else
+        match parseDecl cx 0 st with
+        | PErr e s => parseFileLoop cx (recoverAt cx pos s) modName modSpan decls attrs (Cons e errs)
+        | POk d s1 => parseFile cx s1 modName modSpan (Cons d decls) attrs errs
+
+  /// The first token index at or after lo.
+  partial fn firstAt (cx : Cx) (lo : Int) (a : Int) (b : Int) : Int
+    = if a ≥ b then a
+      else
+        let mid = (a + b) / 2 in
+        if curLo cx mid ≥ lo then firstAt cx lo a mid else firstAt cx lo (mid + 1) b
+
+  /// The documentation and proof notes directly above token j + 1.
+  partial fn docsAbove (cx : Cx) (j : Int) (docs : List String) (notes : List String) : Node
+    = if j < 0 then node2 (FdSS fDocs docs) (FdSS fNotes notes)
+      else
+        let k = kindAt cx j in
+        if (if k = 12 then true else if k = 13 then true else k = 14) then docsAbove cx (j - 1) docs notes
+        else if k = 10 then docsAbove cx (j - 1) (Cons (textAt cx j) docs) notes
+        else if k = 11 then docsAbove cx (j - 1) docs (Cons (textAt cx j) notes)
+        else node2 (FdSS fDocs docs) (FdSS fNotes notes)
+
+  /// internal/syntax attachDocs.
+  partial fn attachDocs (cx : Cx) (ds : List Node) : List Node
+    = match ds with
+      | Nil => Nil
+      | Cons d rest =>
+        let first = firstAt cx (spanLo (spanOf d)) 0 (ntoks cx) in
+        let dn = docsAbove cx (first - 1) Nil Nil in
+        let d1 = set (set d (FdSS fDocs (getSS dn fDocs))) (FdSS fNotes (getSS dn fNotes)) in
+        Cons (set d1 (fl fWhere (attachDocs cx (getL d fWhere)))) (attachDocs cx rest)
+
+  /// A token list as the parser's arrays.
+  partial fn fillTokens (ts : List L::Tok) (i : Int) (1 k : Array Int) (1 x : Array String) (1 l : Array Int) (1 c : Array Int) (1 lo : Array Int) (1 hi : Array Int) (n : Int) (el : Int) (e : Int) (src : String) (u : U::Uni) : Cx ! {alloc}
+    = match ts with
+      | Nil => MkCx k x l c lo hi n el e src u
+      | Cons t rest =>
+        (match t with
+         | L::MkTok tk tx tl tc tlo thi =>
+           fillTokens rest (i + 1) (array_set k i tk) (array_set x i tx) (array_set l i tl) (array_set c i tc) (array_set lo i tlo) (array_set hi i thi) n el e src u)
+
+  partial fn lastLine (ts : List L::Tok) (line : Int) : Int
+    = match ts with
+      | Nil => line
+      | Cons t rest => lastLine rest (L::tokLine t)
+
+  /// The parser's context for the tokens of the normalized source src.
+  fn context (u : U::Uni) (src : String) (ts : List L::Tok) : Cx ! {alloc}
+    = let n = length ts in
+      fillTokens ts 0 (array_new n 0) (array_new n "") (array_new n 0) (array_new n 0) (array_new n 0) (array_new n 0) n (lastLine ts 1 + 1) (string_len src) src u
+
+  /// internal/syntax Parse after normalization and lexing: the file, the
+  /// lexical errors (latest first) joined by the syntax errors.
+  fn parse (cx : Cx) (lexErrs : List L::Err) : Parsed ! {alloc}
+    = match parseFile cx 0 "" (-1) Nil Nil lexErrs with
+      | MkParsed modName modSpan decls attrs errs => MkParsed modName modSpan (attachDocs cx decls) attrs errs

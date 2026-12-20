@@ -1,0 +1,8 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=7 message="linear variable a used more than once"
+module kernel::linear_array_reuse where
+  // A linear array is updated, then updated again through the old name.
+  fn twice : Int =
+    let 1 a = array_new 4 0 in
+    let b = array_set a 0 1 in
+    let c = array_set a 1 2 in
+    0

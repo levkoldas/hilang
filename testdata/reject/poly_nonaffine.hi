@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-poly line=5 message="row: the subscript (i * j) is not affine in the parameters and indices"
 module example::poly_nonaffine where
   // The subscript i · j is not affine: the nest stays out of POLY.
   total fn row (1 a : Array Int) (i : Int) (j : Int) (n : Int) : Array Int

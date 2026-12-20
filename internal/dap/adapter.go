@@ -1,14 +1,20 @@
 // Package dap implements the Debug Adapter Protocol adapter hidap.
 //
-// A program the host can run is debugged natively: hidap compiles a HILANG
-// source (or takes a compiled ELF executable), runs it under ptrace, and
-// reads its DWARF 5 debug information and .eh_frame call frame
-// information. Breakpoints are int3 instructions at the addresses the line
-// table gives for a line or at a function's entry; stepping single-steps
-// the machine code using the line table and the call frame information;
-// variables are read from the registers and stack slots their location
-// lists name. The HILANG scopes (proof obligations, effect row, grade,
+// A program the host can run (an x86-64 or AArch64 Linux host) is
+// debugged natively: hidap compiles a HILANG source (or takes a compiled
+// ELF executable), runs it under ptrace, and reads its DWARF 5 debug
+// information and .eh_frame call frame information. Breakpoints are trap
+// instructions (int3, brk #0) at the addresses the line table gives for a
+// line or at a function's entry; stepping single-steps the machine code
+// using the line table and the call frame information; variables are read
+// from the registers and stack slots their location lists name, and
+// assigned there. The HILANG scopes (proof obligations, effect row, grade,
 // regions) come from the manifest embedded in the binary.
+//
+// Breakpoints may carry a condition, a hit condition and a log message
+// (a log point writes it instead of stopping); conditions, log messages,
+// evaluate requests and assigned values are HILANG expressions over the
+// frame's variables (eval.go).
 //
 // A program for a target the host cannot run (Wasm, another ISA, a
 // freestanding image) runs under the backend's reference interpreter,
@@ -25,6 +31,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"hilang/internal/syntax"
 )
 
 // Options configures the adapter transport.
@@ -124,7 +132,12 @@ type session interface {
 	threads() []threadInfo
 	stackTrace(thread int) ([]stackFrame, error)
 	scopes(frame int) ([]scopeGroup, error)
-	evaluate(frame int, expr string) (string, error)
+	// evalIn runs f with the variables of frame (0: the innermost frame
+	// of the stop), on the thread that may read the program.
+	evalIn(frame int, f func(scopeOf) error) error
+	// setVariable assigns the value of an expression to a runtime
+	// parameter of frame and returns the variable as it now is.
+	setVariable(frame int, name, value string) (variable, error)
 	// stop ends the session and the program.
 	stop()
 }
@@ -164,6 +177,50 @@ type Adapter struct {
 	resumes sync.WaitGroup
 	refs    map[int][]variable
 	nextRef int
+	// locals maps the variables reference of each Locals scope to its
+	// frame, for setVariable.
+	locals map[int]int
+	// rules are the conditions, hit conditions and log messages of the
+	// breakpoints, by id; lineRules and funcRules are the ids with a rule
+	// of each source's line breakpoints and of the function breakpoints.
+	rules     map[int]*bpRule
+	lineRules map[string][]int
+	funcRules []int
+	// funcBPs are the ids of the function breakpoints.
+	funcBPs map[int]bool
+}
+
+// bpRule decides whether a breakpoint hit stops the program: its
+// condition must hold, then its hit condition (over the hits whose
+// condition held); a log point writes its message instead of stopping.
+type bpRule struct {
+	cond *syntax.Expr
+	hit  *hitCondition
+	log  *logTemplate
+	hits int
+}
+
+// parseRule is the rule of a breakpoint, nil for one that always stops.
+func parseRule(cond, hit, logMessage string) (*bpRule, error) {
+	if strings.TrimSpace(cond) == "" && strings.TrimSpace(hit) == "" && logMessage == "" {
+		return nil, nil
+	}
+	r := &bpRule{}
+	var err error
+	if strings.TrimSpace(cond) != "" {
+		if r.cond, err = parseExpr(cond); err != nil {
+			return nil, fmt.Errorf("condition %w", err)
+		}
+	}
+	if r.hit, err = parseHitCondition(hit); err != nil {
+		return nil, err
+	}
+	if logMessage != "" {
+		if r.log, err = parseLogMessage(logMessage); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 // New creates an adapter with the given transport options.
@@ -174,7 +231,8 @@ func New(opt Options) (*Adapter, error) {
 	if opt.Port < 0 || opt.Port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", opt.Port)
 	}
-	return &Adapter{opt: opt, refs: map[int][]variable{}, nextRef: 1}, nil
+	return &Adapter{opt: opt, refs: map[int][]variable{}, nextRef: 1, locals: map[int]int{},
+		rules: map[int]*bpRule{}, lineRules: map[string][]int{}, funcBPs: map[int]bool{}}, nil
 }
 
 // Serve handles messages until disconnect or EOF.
@@ -207,8 +265,9 @@ func (a *Adapter) reset() bool {
 	a.mu.Lock()
 	s, running := a.sess, a.running
 	a.sess = nil
-	a.refs = map[int][]variable{}
+	a.refs, a.locals = map[int][]variable{}, map[int]int{}
 	a.nextRef = 1
+	a.rules, a.lineRules, a.funcRules, a.funcBPs = map[int]*bpRule{}, map[string][]int{}, nil, map[int]bool{}
 	a.mu.Unlock()
 	if s != nil {
 		s.stop()
@@ -370,11 +429,15 @@ func (a *Adapter) handle(m message) (bool, error) {
 	switch m.Command {
 	case "initialize":
 		body := map[string]any{
-			"supportsConfigurationDoneRequest": true,
-			"supportsFunctionBreakpoints":      true,
-			"supportsEvaluateForHovers":        true,
-			"supportsTerminateRequest":         true,
-			"exceptionBreakpointFilters":       []any{},
+			"supportsConfigurationDoneRequest":  true,
+			"supportsFunctionBreakpoints":       true,
+			"supportsConditionalBreakpoints":    true,
+			"supportsHitConditionalBreakpoints": true,
+			"supportsLogPoints":                 true,
+			"supportsSetVariable":               true,
+			"supportsEvaluateForHovers":         true,
+			"supportsTerminateRequest":          true,
+			"exceptionBreakpointFilters":        []any{},
 		}
 		if err := a.respond(m, body, ""); err != nil {
 			return false, err
@@ -403,7 +466,10 @@ func (a *Adapter) handle(m message) (bool, error) {
 				Path string `json:"path"`
 			} `json:"source"`
 			Breakpoints []struct {
-				Line int `json:"line"`
+				Line         int    `json:"line"`
+				Condition    string `json:"condition"`
+				HitCondition string `json:"hitCondition"`
+				LogMessage   string `json:"logMessage"`
 			} `json:"breakpoints"`
 		}
 		if err := arguments(m, &p); err != nil {
@@ -413,15 +479,38 @@ func (a *Adapter) handle(m message) (bool, error) {
 		if s == nil {
 			return false, a.respond(m, nil, why)
 		}
-		lines := make([]int, len(p.Breakpoints))
+		out := make([]breakpoint, len(p.Breakpoints))
+		var lines, sent []int
+		var rules []*bpRule
 		for i, bp := range p.Breakpoints {
-			lines[i] = bp.Line
+			rule, err := parseRule(bp.Condition, bp.HitCondition, bp.LogMessage)
+			if err != nil {
+				out[i] = breakpoint{Line: bp.Line, Message: err.Error(), Source: map[string]any{"path": p.Source.Path}}
+				continue
+			}
+			lines, sent, rules = append(lines, bp.Line), append(sent, i), append(rules, rule)
 		}
-		return false, a.respond(m, map[string]any{"breakpoints": s.setBreakpoints(p.Source.Path, lines)}, "")
+		set := s.setBreakpoints(p.Source.Path, lines)
+		a.mu.Lock()
+		for _, id := range a.lineRules[p.Source.Path] {
+			delete(a.rules, id)
+		}
+		a.lineRules[p.Source.Path] = nil
+		for j, bp := range set {
+			out[sent[j]] = bp
+			if rules[j] != nil && bp.ID != 0 {
+				a.rules[bp.ID] = rules[j]
+				a.lineRules[p.Source.Path] = append(a.lineRules[p.Source.Path], bp.ID)
+			}
+		}
+		a.mu.Unlock()
+		return false, a.respond(m, map[string]any{"breakpoints": out}, "")
 	case "setFunctionBreakpoints":
 		var p struct {
 			Breakpoints []struct {
-				Name string `json:"name"`
+				Name         string `json:"name"`
+				Condition    string `json:"condition"`
+				HitCondition string `json:"hitCondition"`
 			} `json:"breakpoints"`
 		}
 		if err := arguments(m, &p); err != nil {
@@ -431,11 +520,34 @@ func (a *Adapter) handle(m message) (bool, error) {
 		if s == nil {
 			return false, a.respond(m, nil, why)
 		}
-		names := make([]string, len(p.Breakpoints))
+		out := make([]breakpoint, len(p.Breakpoints))
+		var names []string
+		var sent []int
+		var rules []*bpRule
 		for i, bp := range p.Breakpoints {
-			names[i] = bp.Name
+			rule, err := parseRule(bp.Condition, bp.HitCondition, "")
+			if err != nil {
+				out[i] = breakpoint{Message: err.Error()}
+				continue
+			}
+			names, sent, rules = append(names, bp.Name), append(sent, i), append(rules, rule)
 		}
-		return false, a.respond(m, map[string]any{"breakpoints": s.setFunctionBreakpoints(names)}, "")
+		set := s.setFunctionBreakpoints(names)
+		a.mu.Lock()
+		for _, id := range a.funcRules {
+			delete(a.rules, id)
+		}
+		a.funcRules, a.funcBPs = nil, map[int]bool{}
+		for j, bp := range set {
+			out[sent[j]] = bp
+			a.funcBPs[bp.ID] = true
+			if rules[j] != nil && bp.ID != 0 {
+				a.rules[bp.ID] = rules[j]
+				a.funcRules = append(a.funcRules, bp.ID)
+			}
+		}
+		a.mu.Unlock()
+		return false, a.respond(m, map[string]any{"breakpoints": out}, "")
 	case "setExceptionBreakpoints":
 		return false, a.respond(m, map[string]any{"breakpoints": []any{}}, "")
 	case "configurationDone":
@@ -486,6 +598,9 @@ func (a *Adapter) handle(m message) (bool, error) {
 			ref := a.nextRef
 			a.nextRef++
 			a.refs[ref] = g.vars
+			if g.name == "Locals" {
+				a.locals[ref] = p.FrameID
+			}
 			scopes = append(scopes, scope{Name: g.name, PresentationHint: g.hint, VariablesReference: ref})
 		}
 		a.mu.Unlock()
@@ -543,11 +658,47 @@ func (a *Adapter) handle(m message) (bool, error) {
 		if s == nil {
 			return false, a.respond(m, nil, why)
 		}
-		value, err := s.evaluate(p.FrameID, strings.TrimSpace(p.Expression))
+		var v dval
+		err := s.evalIn(p.FrameID, func(sc scopeOf) error {
+			var err error
+			v, err = evalString(strings.TrimSpace(p.Expression), sc)
+			return err
+		})
 		if err != nil {
 			return false, a.respond(m, nil, err.Error())
 		}
-		return false, a.respond(m, map[string]any{"result": value, "variablesReference": 0}, "")
+		return false, a.respond(m, map[string]any{"result": v.String(), "type": v.typeName(), "variablesReference": 0}, "")
+	case "setVariable":
+		var p struct {
+			VariablesReference int    `json:"variablesReference"`
+			Name               string `json:"name"`
+			Value              string `json:"value"`
+		}
+		if err := arguments(m, &p); err != nil {
+			return false, a.respond(m, nil, err.Error())
+		}
+		s, why := a.stopped()
+		if s == nil {
+			return false, a.respond(m, nil, why)
+		}
+		a.mu.Lock()
+		frame, ok := a.locals[p.VariablesReference]
+		a.mu.Unlock()
+		if !ok {
+			return false, a.respond(m, nil, "only the variables of a Locals scope can be set")
+		}
+		v, err := s.setVariable(frame, p.Name, p.Value)
+		if err != nil {
+			return false, a.respond(m, nil, err.Error())
+		}
+		a.mu.Lock()
+		for i := range a.refs[p.VariablesReference] {
+			if vars := a.refs[p.VariablesReference]; vars[i].Name == v.Name {
+				vars[i] = v
+			}
+		}
+		a.mu.Unlock()
+		return false, a.respond(m, map[string]any{"value": v.Value, "type": v.Type, "variablesReference": 0}, "")
 	case "disconnect":
 		a.reset()
 		return true, a.respond(m, nil, "")
@@ -572,7 +723,7 @@ func (a *Adapter) resume(m message, mode stepMode, thread int) error {
 	}
 	a.mu.Lock()
 	a.running = true
-	a.refs = map[int][]variable{}
+	a.refs, a.locals = map[int][]variable{}, map[int]int{}
 	a.nextRef = 1
 	a.resumes.Add(1)
 	a.mu.Unlock()
@@ -590,12 +741,88 @@ func (a *Adapter) resume(m message, mode stepMode, thread int) error {
 	go func() {
 		defer a.resumes.Done()
 		st := s.resume(mode, thread)
+		// A breakpoint whose rule says not to stop lets the program run
+		// on; a step it interrupts ends there.
+		for st.done == nil && len(st.hits) > 0 {
+			if stopping := a.stops(s, st); len(stopping) > 0 {
+				st.hits, st.reason = stopping, a.reason(stopping)
+				break
+			}
+			if mode != modeStart && mode != modeContinue {
+				st.reason, st.hits = "step", nil
+				break
+			}
+			st = s.resume(modeContinue, st.thread)
+		}
 		a.mu.Lock()
 		a.running = false
 		a.mu.Unlock()
 		a.report(st)
 	}()
 	return nil
+}
+
+// stops applies the rules of the breakpoints a stop hit and returns those
+// that stop the program: one without a rule, or whose condition holds (or
+// fails to evaluate, which is reported) and whose hit condition holds,
+// unless it is a log point, whose message is written instead.
+func (a *Adapter) stops(s session, st stopState) []int {
+	var stop []int
+	for _, id := range st.hits {
+		a.mu.Lock()
+		rule := a.rules[id]
+		a.mu.Unlock()
+		if rule == nil {
+			stop = append(stop, id)
+			continue
+		}
+		if rule.cond != nil {
+			var holds bool
+			err := s.evalIn(0, func(sc scopeOf) error {
+				var err error
+				holds, err = evalBool(rule.cond, sc)
+				return err
+			})
+			if err != nil {
+				a.output("console", fmt.Sprintf("breakpoint %d: condition: %v\n", id, err))
+				stop = append(stop, id)
+				continue
+			}
+			if !holds {
+				continue
+			}
+		}
+		a.mu.Lock()
+		rule.hits++
+		hits := rule.hits
+		a.mu.Unlock()
+		if rule.hit != nil && !rule.hit.holds(hits) {
+			continue
+		}
+		if rule.log != nil {
+			var msg string
+			if err := s.evalIn(0, func(sc scopeOf) error { msg = rule.log.render(sc); return nil }); err != nil {
+				msg = "<" + err.Error() + ">"
+			}
+			a.output("console", msg+"\n")
+			continue
+		}
+		stop = append(stop, id)
+	}
+	return stop
+}
+
+// reason is the reason of a stop at breakpoints ids: function breakpoints
+// only, or some line breakpoint.
+func (a *Adapter) reason(ids []int) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, id := range ids {
+		if !a.funcBPs[id] {
+			return "breakpoint"
+		}
+	}
+	return "function breakpoint"
 }
 
 // report sends a stop, or the program's output, exit and termination; it

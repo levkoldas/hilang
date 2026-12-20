@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"hilang/internal/core/track"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 )
@@ -71,7 +72,7 @@ func Monomorphize(md ModuleData) (ModuleData, error) {
 			}
 		case d.Body != nil && (len(m.typeParams(d)) > 0 || m.onDemand(d)):
 			continue // instantiated on demand
-		case (d.Kind == "law" || d.Kind == "theorem" || d.Kind == "lemma") && m.mentionsPolymorphic(d):
+		case (d.Kind == "theorem" || d.Kind == "lemma") && m.mentionsPolymorphic(d):
 			continue
 		default:
 			nd, err := m.decl(d, nil, d.Name)
@@ -125,7 +126,7 @@ func (m *mono) onDemand(d *Decl) bool {
 // telescope).
 func (m *mono) typeParams(d *Decl) []int {
 	if d.Kind == "data" {
-		info := m.k.data[d.Name]
+		info := m.k.data.At(d.Name)
 		if info == nil {
 			return nil
 		}
@@ -253,7 +254,7 @@ func (m *mono) mentionsPolymorphic(d *Decl) bool {
 		if g := m.decls[name]; g != nil && g != d && len(m.typeParams(g)) > 0 {
 			return true
 		}
-		if ci := m.k.ctorInfo[name]; ci != nil && len(m.typeParams(m.decls[ci.data.name])) > 0 {
+		if ci := m.k.ctorInfo.At(name); ci != nil && len(m.typeParams(m.decls[ci.data.name])) > 0 {
 			return true
 		}
 	}
@@ -316,7 +317,7 @@ func (m *mono) family(name string, args []*Term) (string, error) {
 // their runtime fields, at the concrete types.
 func (m *mono) instance(name string, args []*Term) error {
 	d := m.decls[name]
-	info := m.k.data[name]
+	info := m.k.data.At(name)
 	if d == nil || info == nil {
 		return fmt.Errorf("core: monomorphize: %s is not a declared family", name)
 	}
@@ -331,7 +332,7 @@ func (m *mono) instance(name string, args []*Term) error {
 	nd.Params = nil
 	nd.Ctors = make([]*Ctor, len(d.Ctors))
 	for i, c := range d.Ctors {
-		ci := m.k.ctorInfo[c.Name]
+		ci := m.k.ctorInfo.At(c.Name)
 		var fields []*Binding
 		for _, f := range ci.fields {
 			if f.Mult == ir.Erased {
@@ -391,7 +392,7 @@ func (m *mono) typ(t *Term) (*Term, error) {
 	}
 	switch t.Kind {
 	case KCon:
-		if info := m.k.data[t.Name]; info != nil {
+		if info := m.k.data.At(t.Name); info != nil {
 			var args []*Term
 			for _, p := range m.typeParams(m.decls[t.Name]) {
 				if p >= len(t.Args) {
@@ -433,6 +434,23 @@ func (m *mono) typ(t *Term) (*Term, error) {
 		c := *t
 		c.Binds, c.Args = binds, []*Term{body}
 		return &c, nil
+	case KSigma:
+		// A pair with an erased witness is its second component.
+		b, second, ok := sigmaParts(t)
+		if !ok {
+			return nil, fmt.Errorf("core: monomorphize: malformed Σ type %s", t)
+		}
+		body, err := m.typ(second)
+		if err != nil || b.Mult == ir.Erased {
+			return body, err
+		}
+		first, err := m.typ(b.Type)
+		if err != nil {
+			return nil, err
+		}
+		nb := *b
+		nb.Type = first
+		return &Term{Kind: KSigma, Binds: []*Binding{&nb}, Args: []*Term{body}, Span: t.Span}, nil
 	}
 	c := *t
 	if len(t.Args) > 0 {
@@ -601,7 +619,7 @@ func (m *mono) node(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 	case KApp:
 		return m.app(k, t, sigma)
 	case KVar:
-		if ci := m.k.ctorInfo[t.Name]; ci != nil && !hasLocal(k, t.Name) {
+		if ci := m.k.ctorInfo.At(t.Name); ci != nil && !hasLocal(k, t.Name) {
 			// A constructor without arguments (its family has no
 			// parameters, or they were all inferred as arguments).
 			return m.app(k, &Term{Kind: KApp, Args: []*Term{t}, Span: t.Span, Type: t.Type}, sigma)
@@ -613,6 +631,30 @@ func (m *mono) node(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 		c := *t
 		c.Type = nil
 		return &c, nil
+	case KProd:
+		// A pair with an erased witness is its second component.
+		if len(t.Args) == 2 {
+			st, err := m.sigmaOf(k, t, t.Type)
+			if err != nil {
+				return nil, err
+			}
+			if erasedWitness(st) {
+				return m.term(k, t.Args[1], sigma)
+			}
+		}
+	case KProj:
+		if len(t.Args) == 1 {
+			st, err := m.sigmaOf(k, t.Args[0], t.Args[0].Type)
+			if err != nil {
+				return nil, err
+			}
+			if erasedWitness(st) {
+				if t.Value != 2 {
+					return nil, fmt.Errorf("core: monomorphize: %s projects an erased witness at run time", t)
+				}
+				return m.term(k, t.Args[0], sigma)
+			}
+		}
 	case KLet:
 		if len(t.Binds) == 0 || len(t.Args) < 2 {
 			break
@@ -845,8 +887,8 @@ func (m *mono) app(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 	}
 	if fn.Kind == KVar && !hasLocal(k, fn.Name) {
 		switch {
-		case m.k.ctorInfo[fn.Name] != nil:
-			ci := m.k.ctorInfo[fn.Name]
+		case m.k.ctorInfo.At(fn.Name) != nil:
+			ci := m.k.ctorInfo.At(fn.Name)
 			// The family's type arguments are the constructor's
 			// leading (parameter) arguments of sort type.
 			var famArgs []*Term
@@ -893,7 +935,7 @@ func (m *mono) app(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 func (m *mono) instanceArg(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 	t = subst(t, sigma)
 	for {
-		r, ok := projectInstance(m.k, m.decls, t)
+		r, ok := projectInstance(m.k, track.Wrap(m.decls), t)
 		if !ok {
 			break
 		}
@@ -949,7 +991,7 @@ func (m *mono) projectInstance(k *kenv, t *Term, sigma map[string]*Term) (*Term,
 	c := *t
 	c.Args = slices.Clone(t.Args)
 	c.Args[at] = inst
-	return projectInstance(m.k, m.decls, &c)
+	return projectInstance(m.k, track.Wrap(m.decls), &c)
 }
 
 // match specializes constructor patterns to the scrutinee's instance and
@@ -962,7 +1004,7 @@ func (m *mono) match(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 	var scrutTy *Term
 	needType := false
 	for _, cs := range t.Cases {
-		if patternHasCtor(cs.Pattern) {
+		if patternNeedsType(cs.Pattern) {
 			needType = true
 		}
 	}
@@ -1008,15 +1050,19 @@ func (m *mono) match(k *kenv, t *Term, sigma map[string]*Term) (*Term, error) {
 	return &c, nil
 }
 
-func patternHasCtor(p *Pattern) bool {
+// patternNeedsType reports whether specializing p needs the scrutinee's
+// type: it has a constructor (renamed to the instance), a pair (whose
+// erased witness is dropped) or an injection pattern in it.
+func patternNeedsType(p *Pattern) bool {
 	if p == nil {
 		return false
 	}
-	if p.Kind == PatCtor {
+	switch p.Kind {
+	case PatCtor, PatTuple, PatInl, PatInr:
 		return true
 	}
 	for _, a := range p.Args {
-		if patternHasCtor(a) {
+		if patternNeedsType(a) {
 			return true
 		}
 	}
@@ -1032,7 +1078,7 @@ func (m *mono) pattern(k *kenv, p *Pattern, ty *Term, sigma map[string]*Term) (*
 	np := *p
 	switch p.Kind {
 	case PatCtor:
-		ci := m.k.ctorInfo[p.Name]
+		ci := m.k.ctorInfo.At(p.Name)
 		if ci == nil {
 			return nil, fmt.Errorf("unknown constructor %s in pattern", p.Name)
 		}
@@ -1060,25 +1106,44 @@ func (m *mono) pattern(k *kenv, p *Pattern, ty *Term, sigma map[string]*Term) (*
 			}
 			np.Args = append(np.Args, na)
 		}
-	case PatTuple, PatInl, PatInr:
+	case PatTuple:
 		st := whnfType(k, ty)
-		np.Args = make([]*Pattern, len(p.Args))
-		for i, a := range p.Args {
-			var at *Term
-			switch {
-			case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInl:
-				at = st.Args[0]
-			case st != nil && st.Kind == KSum && len(st.Args) == 2 && p.Kind == PatInr:
-				at = st.Args[1]
-			case st != nil && i < len(st.Args):
-				at = st.Args[i]
-			}
-			na, err := m.pattern(k, a, at, sigma)
-			if err != nil {
-				return nil, err
-			}
-			np.Args[i] = na
+		var fst *Term
+		inner := k
+		if a := p.Args[0]; a.Kind == PatVar && a.Name != "" {
+			fst = &Term{Kind: KVar, Name: a.Name, Span: a.Span}
 		}
+		first, second, ok := pairTypes(st, fst)
+		if !ok || len(p.Args) != 2 {
+			return nil, fmt.Errorf("core: monomorphize: pair pattern against %s", ty)
+		}
+		if fst != nil {
+			inner = k.bind(fst.Name, first, st.Binds[0].Mult)
+		}
+		snd, err := m.pattern(inner, p.Args[1], second, sigma)
+		if err != nil || erasedWitness(st) {
+			// A pair with an erased witness is its second component.
+			return snd, err
+		}
+		fp, err := m.pattern(k, p.Args[0], first, sigma)
+		if err != nil {
+			return nil, err
+		}
+		np.Args = []*Pattern{fp, snd}
+	case PatInl, PatInr:
+		st := whnfType(k, ty)
+		if st == nil || st.Kind != KSum || len(st.Args) != 2 || len(p.Args) != 1 {
+			return nil, fmt.Errorf("core: monomorphize: injection pattern against %s", ty)
+		}
+		at := st.Args[0]
+		if p.Kind == PatInr {
+			at = st.Args[1]
+		}
+		na, err := m.pattern(k, p.Args[0], at, sigma)
+		if err != nil {
+			return nil, err
+		}
+		np.Args = []*Pattern{na}
 	}
 	return &np, nil
 }

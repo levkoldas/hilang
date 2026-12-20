@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-driver line=20 message="send: uart ends in state enabled, not its goal idle"
 /// Rejected by driver-verify: every access is one the UART accepts, but
 /// the driver never disables the device, which ends enabled, not idle.
 module example::driver_goal where

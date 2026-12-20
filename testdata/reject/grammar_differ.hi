@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-grammar line=12 message="claim: withB and withoutB differ on \"\""
 /// a* b and a* claimed equal: grammar-equiv-check finds b in one only.
 module example::grammar_differ where
   @[open] import std::grammar

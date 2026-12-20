@@ -3,6 +3,9 @@ package core
 import (
 	"strings"
 	"testing"
+
+	"hilang/internal/hash"
+	"hilang/internal/ir"
 )
 
 func TestMidendRewrites(t *testing.T) {
@@ -20,6 +23,12 @@ func TestMidendRewrites(t *testing.T) {
   total fn guess (a : Array Int) (i : Int) : Int
     requires 0 ≤ i ∧ i < len(a)
     = at a i
+
+  total fn index (n : Int) : {v : Int | 0 ≤ v ∧ v < 2}
+    = if n < 0 then 0 else 1
+
+  total fn guarded (n : Int) : Int
+    = let a = array_new 2 n in let i = index n in at a i
 
   total fn twice (a : Array Int) : Int
     = if array_len a ≤ 3 then 0 else let x = array_get a 3 in x + array_get a 3
@@ -46,16 +55,100 @@ func TestMidendRewrites(t *testing.T) {
 			t.Fatalf("%s: want %q in %s", name, want, bodies[name])
 		}
 	}
-	check("fill", ArraySetInPlace)                                                        // linear array updated in place
-	check("at%spec", ArrayGetUnchecked)                                                   // clone trusts its precondition
-	check("at", "(array_get a i)")                                                        // the original keeps its check
-	check("safe", "at%spec")                                                              // caller proves the precondition
-	check("guess", "if ((0 ≤ i) ∧ (i < (array_len a))) then (at%spec a i) else (at a i)") // not known in the body: guarded multi-version
+	check("fill", ArraySetInPlace)      // linear array updated in place
+	check("at$spec", ArrayGetUnchecked) // clone trusts its precondition
+	check("at", "(array_get a i)")      // the original keeps its check
+	check("safe", "at$spec")            // caller proves the precondition
+	check("guess$spec", "(at$spec a i)")
+	if bodies["guess"] != "(at a i)" {
+		t.Fatalf("redundant dispatch in unspecialized caller: %s", bodies["guess"])
+	}
+	check("guarded", "if ((0 ≤ i) ∧ (i < (array_len a))) then (at$spec a i) else (at a i)")
 	if rep.ValuesReused != 1 || rep.BranchesDecided < 1 || rep.Specialized < 2 || rep.Versioned != 1 {
 		t.Fatalf("report %+v", rep)
 	}
+	var again MidendReport
+	midendPass("pre-minversion", out, &again)
+	if again.Versioned != 0 {
+		t.Fatalf("inserted %d redundant guards on slow paths", again.Versioned)
+	}
 	if strings.Contains(bodies["decided"], "9") {
 		t.Fatalf("n ≤ 9 under n ≤ 5 was not decided: %s", bodies["decided"])
+	}
+}
+
+func TestMidendUsesEstablishedPostconditions(t *testing.T) {
+	md, err := elaborateText(t, `@[no_prelude]
+module test where
+  total fn preserve (a : Array Int) : Array Int
+    ensures len(result) = len(a)
+    = a
+
+  total fn read (n : Int) : Int
+    = let a = preserve (array_new (n + 1) 7) in if n < 0 then 0 else array_get a n
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep MidendReport
+	out := midendPass("bce", md, &rep)
+	if body := functionDecls(out)["read"].Body.String(); !strings.Contains(body, ArrayGetUnchecked) {
+		t.Fatalf("lost length of returned array: %s", body)
+	}
+	d := functionDecls(md)["preserve"]
+	pre, err := decodeFormula("0 < len(a)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Contracts = append(d.Contracts, &Contract{Kind: "requires", Formula: pre})
+	o := optimizer{fns: functionDecls(md)}
+	call := &Term{Kind: KApp, Args: []*Term{{Kind: KVar, Name: d.Name}, {Kind: KVar, Name: "x"}}}
+	o.assumeCallResult("v", call)
+	if len(o.facts) != 0 {
+		t.Fatalf("assumed a conditional postcondition without its premise: %v", o.facts)
+	}
+	o.facts = []string{"0 < len(x)"}
+	o.assumeCallResult("v", call)
+	if !o.proves("len(v) = len(x)") {
+		t.Fatalf("did not propagate established postcondition: %v", o.facts)
+	}
+}
+
+func TestMidendPreservesShadowedAndTrappingConditions(t *testing.T) {
+	x := &Term{Kind: KVar, Name: "x", Type: con("Int")}
+	less := func(lhs, rhs *Term) *Term { return &Term{Kind: KPrim, Name: "<", Args: []*Term{lhs, rhs}} }
+	cond := less(x, intLit(0))
+	let := &Term{Kind: KLet, Binds: []*Binding{{Name: "x", Type: x.Type}}, Args: []*Term{{Kind: KVar, Name: "y", Type: x.Type}, cond}}
+	match := &Term{Kind: KMatch, Args: []*Term{{Kind: KVar, Name: "y"}}, Cases: []*Case{{Pattern: &Pattern{Kind: PatVar, Name: "x"}, Body: cond}}}
+	inc := &Term{Kind: KPrim, Name: "+", Type: x.Type, Args: []*Term{x, intLit(1)}}
+	trap := less(x, inc)
+	for _, inner := range []*Term{let, match, trap} {
+		body := &Term{Kind: KIf, Args: []*Term{cond, cond, inner}}
+		decl := Decl{Kind: "fn", Name: "test", Params: []*Binding{{Name: "x", Type: x.Type}, {Name: "y", Type: x.Type}}, Body: body}
+		var rep MidendReport
+		out := midendPass("smt-peephole", ModuleData{Decls: []Decl{decl}}, &rep).Decls[0].Body
+		if out.Args[1].Text != "true" || out.Args[2] != inner {
+			t.Fatalf("unsound branch rewrite: %s became %s", body, out)
+		}
+	}
+}
+
+func TestSpecializationGuardChecksIntermediateArithmetic(t *testing.T) {
+	for _, tc := range []struct {
+		guard string
+		facts []string
+		want  bool
+	}{
+		{"2*x < y", nil, false},
+		{"x + 1 < y", nil, false},
+		{"x + y + z < 0", []string{"x + y + z = 0"}, false},
+		{"2*x + y < 10", []string{"0 ≤ x", "x ≤ 9", "0 ≤ y", "y ≤ 9"}, true},
+	} {
+		o := optimizer{facts: tc.facts, ints: map[string]bool{"x": true, "y": true, "z": true}}
+		_, ok := formulaTerm(tc.guard, nil, func(l *LinExpr) bool { return o.provesWithRanges(inRange(l).String()) })
+		if ok != tc.want {
+			t.Errorf("guard %s under %v: generated=%t, want %t", tc.guard, tc.facts, ok, tc.want)
+		}
 	}
 }
 
@@ -340,11 +433,11 @@ func TestPreconditionThroughClosureAndArrayArguments(t *testing.T) {
 			bodies[d.Name] = d.Body.String()
 		}
 	}
-	if !strings.Contains(bodies["scaled"], "scaledLoop%spec s xs n") {
+	if !strings.Contains(bodies["scaled"], "scaledLoop$spec s xs n") {
 		t.Fatalf("entry does not call the specialized loop: %s", bodies["scaled"])
 	}
-	loop := bodies["scaledLoop%spec"]
-	for _, want := range []string{"(scaledLoop%spec s xs n", ArrayGetUnchecked + " xs i", ArraySetInPlaceUnchecked + " d i"} {
+	loop := bodies["scaledLoop$spec"]
+	for _, want := range []string{"(scaledLoop$spec s xs n", ArrayGetUnchecked + " xs i", ArraySetInPlaceUnchecked + " d i"} {
 		if !strings.Contains(loop, want) {
 			t.Fatalf("want %q in %s", want, loop)
 		}
@@ -388,5 +481,47 @@ func TestKnownClosuresAreSpecialized(t *testing.T) {
 	main := bodies["main"].Body.String()
 	if !strings.Contains(main, "twice%k1 k n") || !strings.Contains(main, "keep Clo%1") {
 		t.Fatalf("main = %s", main)
+	}
+}
+
+// A law proved by unfolding a function whose array update the mid-end
+// makes in place still replays on the rewritten module: the in-place and
+// unchecked variants mean their pure builtin in the logic (regression:
+// the re-admission failed with "no application of sz to unfold", refusing
+// in-place updates module-wide).
+func TestInPlaceRewriteKeepsProofs(t *testing.T) {
+	md, err := elaborateText(t, `module t::ip where
+  data B where
+    Bx : (1 a : Array Int) -> Nat -> B
+
+  total fn sz (b : B) : Nat
+    = match b with
+      | Bx a n => n
+
+  total fn put (1 b : B) (x : Int) : B ! {alloc}
+    = match b with
+      | Bx a n => Bx (array_set a 0 x) (n + 1)
+
+  theorem sz_put (b : B) (x : Int) : sz (put b x) = sz b + 1 := by { cases b }
+
+  fn main : Int = sz (put (Bx (array_new 1 0) 0) 5)
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := NewPassInput(&md)
+	out, artifact, changed, err := input.Run("inplace-update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed || artifact.(map[string]any)["rewrites"] == uint64(0) {
+		t.Fatalf("no in-place update: changed=%t, artifact=%v", changed, artifact)
+	}
+	if body := declNamed(out, "put").Body; !mentions(body, ArraySetInPlace) && !mentions(body, ArraySetInPlaceUnchecked) {
+		t.Fatal("put does not update its array in place")
+	}
+	data := Encode(out)
+	if err := Check(ir.Module{IR: ir.CORE, Hash: hash.Bytes(data), Data: data}); err != nil {
+		t.Fatalf("the kernel refuses the in-place module: %v", err)
 	}
 }

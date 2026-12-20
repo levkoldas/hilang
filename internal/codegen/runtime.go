@@ -11,7 +11,7 @@ import (
 	"hilang/internal/link"
 )
 
-// The freestanding runtime (IMPLEMENTABLE-SPEC §5.5) is the object every
+// The freestanding runtime (specification.md §5.5) is the object every
 // -none-elf program is linked with, first, so a raw image starts with it:
 //
 //   - _start sets the stack pointer to the top of the runtime's stack,
@@ -24,7 +24,8 @@ import (
 //   - hi_write(fd, buf, len) writes the bytes to the console and returns
 //     len: what print_string and print_int become without an OS;
 //   - __hi_arena_start/__hi_arena_end delimit the arena (choices.md C6:
-//     here a fixed region in .bss, exhaustion traps with 71);
+//     here a region in .bss of the program's size, Unit.Arena;
+//     exhaustion traps with 71);
 //   - on RISC-V, hi_sbi_call(eid, fid, a0, a1, a2) and hi_sbi_value make
 //     one SBI call (ecall) and return its error (a0) or value (a1): the
 //     sbi_call and sbi_value builtins.
@@ -59,7 +60,12 @@ import (
 // There is no system call anywhere in a freestanding image.
 const (
 	rtStackSize = 1 << 20
-	rtArenaSize = 16 << 20
+	// DefaultArenaBytes is the arena of a freestanding program with no
+	// proved allocation bound and no size of its own (choices.md C6):
+	// 64 MiB, so the image, its stack and arena fit the 128 MiB of RAM a
+	// QEMU machine (x86-64 pc, AArch64 and RISC-V virt) has by default
+	// above its load address.
+	DefaultArenaBytes = 64 << 20
 	// rtIDTSize is the x86-64 IDT: 256 16-byte gates, then the 10-byte
 	// IDTR lidt loads (rounded up to 16).
 	rtIDTSize = 256*16 + 16
@@ -96,6 +102,22 @@ func declaredInterrupts(objs []*link.Object, vectors int) ([]bool, error) {
 		}
 	}
 	return declared, nil
+}
+
+// arenaBytesSymbol is the absolute symbol whose value is the program's
+// arena size, defined by the object of the program's entry (elf.go).
+const arenaBytesSymbol = "__hi_arena_bytes"
+
+// arenaBytes is the arena size the program's object among objs gives.
+func arenaBytes(objs []*link.Object) (uint64, error) {
+	for _, o := range objs {
+		for _, s := range o.Symbols {
+			if s.Name == arenaBytesSymbol && s.Section == link.Abs && s.Global {
+				return s.Value, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("codegen: no object gives the freestanding arena size (%s)", arenaBytesSymbol)
 }
 
 // asm is a minimal assembler for the runtime: bytes, local labels and
@@ -178,8 +200,13 @@ func (a *asm) resolve() error {
 }
 
 // runtimeObject assembles the freestanding runtime for t, with the
-// vector table of the interrupt handlers objs define.
+// vector table of the interrupt handlers objs define and the arena the
+// program's object sizes.
 func runtimeObject(t *target, objs []*link.Object) (*link.Object, error) {
+	arena, err := arenaBytes(objs)
+	if err != nil {
+		return nil, err
+	}
 	var a, v asm
 	vectors, align := 0, uint64(16)
 	switch t.machine {
@@ -219,7 +246,8 @@ func runtimeObject(t *target, objs []*link.Object) (*link.Object, error) {
 	}
 	text := o.AddSection(&link.Section{Name: ".text", Type: link.SHTProgBits, Flags: link.SHFAlloc | link.SHFExec, Data: a.code, Align: 16})
 	vec := o.AddSection(&link.Section{Name: ".text.vectors", Type: link.SHTProgBits, Flags: link.SHFAlloc | link.SHFExec, Data: v.code, Align: align})
-	bssSize := uint64(rtStackSize + rtArenaSize)
+	arena = (arena + 15) &^ 15
+	bssSize := rtStackSize + arena
 	if t.machine == link.EMX86_64 {
 		bssSize += rtIDTSize
 	}
@@ -238,10 +266,10 @@ func runtimeObject(t *target, objs []*link.Object) (*link.Object, error) {
 	define("__hi_vectors", vec, 0, true, link.STTObject)
 	define("__hi_stack_top", bss, rtStackSize, false, link.STTObject)
 	define("__hi_arena_start", bss, rtStackSize, true, link.STTObject)
-	define("__hi_arena_end", bss, rtStackSize+rtArenaSize, true, link.STTObject)
+	define("__hi_arena_end", bss, rtStackSize+arena, true, link.STTObject)
 	if t.machine == link.EMX86_64 {
-		define("__hi_idt", bss, rtStackSize+rtArenaSize, false, link.STTObject)
-		define("__hi_idtr", bss, rtStackSize+rtArenaSize+256*16, false, link.STTObject)
+		define("__hi_idt", bss, rtStackSize+arena, false, link.STTObject)
+		define("__hi_idtr", bss, rtStackSize+arena+256*16, false, link.STTObject)
 	}
 	for _, part := range []struct {
 		a   *asm

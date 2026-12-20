@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-parallel line=21 message="parallel: training: grad cannot become a partial sum"
 module example::parallel_reshard where
   @[open] import std::list
   @[open] import std::nn

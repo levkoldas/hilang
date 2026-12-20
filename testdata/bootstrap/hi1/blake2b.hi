@@ -1,0 +1,108 @@
+/// HILANG's content digest (internal/hash): BLAKE2b-256, unkeyed, with
+/// 128 as the offset of every non-final block and the total length as the
+/// offset of the final one. The front end names a source file by the
+/// digest of its bytes.
+module bootstrap::hi1::blake2b where
+  import std::string as S
+
+  /// Four words: the lanes one mixing step updates.
+  data Q4 where
+    MkQ4 : Int -> Int -> Int -> Int -> Q4
+
+  /// The sixteen words of the compression state.
+  data V16 where
+    MkV16 : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> V16
+
+  /// The chaining value: eight words.
+  data H8 where
+    MkH8 : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> H8
+
+  fn iv0 : Int = 7640891576956012808
+  fn iv1 : Int = -4942790177534073029
+  fn iv2 : Int = 4354685564936845355
+  fn iv3 : Int = -6534734903238641935
+  fn iv4 : Int = 5840696475078001361
+  fn iv5 : Int = -7276294671716946913
+  fn iv6 : Int = 2270897969802886507
+  fn iv7 : Int = 6620516959819538809
+
+  /// The message schedule of RFC 7693 §2.7: round r takes word
+  /// sigma[r mod 10][i] as its i-th input, one hexadecimal digit each.
+  fn sigma : String = "0123456789abcdefea489fd61c02b753b8c052fdae3671947931dcbe265a40f8905724afe1bc683d2c6a0b834d75fe19c51fed4a0763928bdb7ec13950f4862a6fe9b308c2d714a5a2847615fb9e3cd0"
+
+  fn hexValue (c : Int) : Int = if c ≥ 97 then c - 87 else c - 48
+
+  /// x rotated right by n (0 < n < 64) as an unsigned word.
+  fn rotr (x : Int) (n : Int) : Int = ((x >> n) & ((1 << (64 - n)) - 1)) | (x << (64 - n))
+
+  fn mix (a : Int) (b : Int) (c : Int) (d : Int) (x : Int) (y : Int) : Q4
+    = let a1 = a +% b +% x in
+      let d1 = rotr (d ^ a1) 32 in
+      let c1 = c +% d1 in
+      let b1 = rotr (b ^ c1) 24 in
+      let a2 = a1 +% b1 +% y in
+      let d2 = rotr (d1 ^ a2) 16 in
+      let c2 = c1 +% d2 in
+      MkQ4 a2 (rotr (b1 ^ c2) 63) c2 d2
+
+  /// Message word sigma[r][i] of the block m.
+  fn word (m : Array Int) (r : Int) (i : Int) : Int = array_get m (hexValue (string_byte sigma (16 * (r % 10) + i)))
+
+  /// One round: the column steps, then the diagonal steps.
+  fn round (v : V16) (m : Array Int) (r : Int) : V16
+    = match v with
+      | MkV16 v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 =>
+        match mix v0 v4 v8 v12 (word m r 0) (word m r 1) with
+        | MkQ4 a0 a4 a8 a12 =>
+          match mix v1 v5 v9 v13 (word m r 2) (word m r 3) with
+          | MkQ4 a1 a5 a9 a13 =>
+            match mix v2 v6 v10 v14 (word m r 4) (word m r 5) with
+            | MkQ4 a2 a6 a10 a14 =>
+              match mix v3 v7 v11 v15 (word m r 6) (word m r 7) with
+              | MkQ4 a3 a7 a11 a15 =>
+                match mix a0 a5 a10 a15 (word m r 8) (word m r 9) with
+                | MkQ4 b0 b5 b10 b15 =>
+                  match mix a1 a6 a11 a12 (word m r 10) (word m r 11) with
+                  | MkQ4 b1 b6 b11 b12 =>
+                    match mix a2 a7 a8 a13 (word m r 12) (word m r 13) with
+                    | MkQ4 b2 b7 b8 b13 =>
+                      match mix a3 a4 a9 a14 (word m r 14) (word m r 15) with
+                      | MkQ4 b3 b4 b9 b14 => MkV16 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+
+  partial fn rounds (v : V16) (m : Array Int) (r : Int) : V16 = if r ≥ 12 then v else rounds (round v m r) m (r + 1)
+
+  /// The little-endian word of the 8 bytes of s at off, zero past limit.
+  partial fn leWord (s : String) (off : Int) (limit : Int) (k : Int) (acc : Int) : Int
+    = if k < 0 then acc
+      else leWord s off limit (k - 1) ((acc << 8) | (if off + k < limit then string_byte s (off + k) else 0))
+
+  /// The sixteen message words of the block of s at off.
+  partial fn blockWords (s : String) (off : Int) (limit : Int) (i : Int) (1 m : Array Int) : Array Int
+    = if i ≥ 16 then m else blockWords s off limit (i + 1) (array_set m i (leWord s (off + 8 * i) limit 7 0))
+
+  /// h after compressing the block of s at off (bytes past limit are
+  /// zero) with offset t, as the final block when last.
+  fn compress (h : H8) (s : String) (off : Int) (limit : Int) (t : Int) (last : Bool) : H8
+    = let m = blockWords s off limit 0 (array_new 16 0) in
+      match h with
+      | MkH8 h0 h1 h2 h3 h4 h5 h6 h7 =>
+        match rounds (MkV16 h0 h1 h2 h3 h4 h5 h6 h7 iv0 iv1 iv2 iv3 (iv4 ^ t) iv5 (if last then iv6 ^ (-1) else iv6) iv7) m 0 with
+        | MkV16 v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 =>
+          MkH8 (h0 ^ v0 ^ v8) (h1 ^ v1 ^ v9) (h2 ^ v2 ^ v10) (h3 ^ v3 ^ v11) (h4 ^ v4 ^ v12) (h5 ^ v5 ^ v13) (h6 ^ v6 ^ v14) (h7 ^ v7 ^ v15)
+
+  partial fn blocks (h : H8) (s : String) (off : Int) (end : Int) : H8
+    = if off ≥ end then h else blocks (compress h s off end 128 false) s (off + 128) end
+
+  partial fn addHexWord (1 b : S::Builder) (w : Int) (k : Int) : S::Builder
+    = if k ≥ 8 then b
+      else addHexWord (S::addByte (S::addByte b (hexDigit ((w >> (8 * k + 4)) & 15))) (hexDigit ((w >> (8 * k)) & 15))) w (k + 1)
+
+  fn hexDigit (x : Int) : Int = if x < 10 then 48 + x else 87 + x
+
+  /// The digest of s in lowercase hexadecimal (64 digits).
+  fn digestHex (s : String) : String
+    = let n = string_len s in
+      let full = (if n = 0 then 0 else ((n - 1) / 128) * 128) in
+      let h = blocks (MkH8 7640891576939301160 iv1 iv2 iv3 iv4 iv5 iv6 iv7) s 0 full in
+      match compress h s full n n true with
+      | MkH8 h0 h1 h2 h3 h4 h5 h6 h7 => S::build (addHexWord (addHexWord (addHexWord (addHexWord S::builder h0 0) h1 0) h2 0) h3 0)

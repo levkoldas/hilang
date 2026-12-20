@@ -230,14 +230,16 @@ func checkShader(in domainInput) (domainReport, int) {
 		for _, k := range ks {
 			r.Metrics["kernels"]++
 			module, err := k.SPIRV()
+			var ext domains.External
 			if err == nil {
-				err = shader.Validate(module)
+				ext, err = shader.Validate(module)
 			}
 			if err != nil {
 				r.Findings = append(r.Findings, domainFindingOf(src, k.Decl, "E.SHADER.LOWER", err))
 				continue
 			}
 			r.Metrics["lowered"]++
+			r.Evidence = append(r.Evidence, fmt.Sprintf("%s: %s: %s %s", src.Path, k.Decl, ext.Tool, ext.Status))
 			r.Evidence = append(r.Evidence, fmt.Sprintf("%s: %s: %d-byte SPIR-V module", src.Path, k.Decl, len(module)))
 		}
 		ws, err := shader.Workgroups(v)
@@ -256,7 +258,7 @@ func checkShader(in domainInput) (domainReport, int) {
 }
 
 func checkProto(in domainInput) (domainReport, int) {
-	r := domainReport{Metrics: map[string]int{"protocols": 0, "verified": 0, "implementations": 0}}
+	r := domainReport{Metrics: map[string]int{"protocols": 0, "verified": 0, "implementations": 0, "sessions": 0, "states": 0}}
 	eachView(in, &r, "E.PROTO.ELABORATE", func(src Source, v *domains.View) {
 		ps, err := protocol.Extract(v)
 		if err != nil {
@@ -265,14 +267,26 @@ func checkProto(in domainInput) (domainReport, int) {
 		}
 		for _, p := range ps {
 			r.Metrics["protocols"]++
-			_, leak := p.CheckNoLeak()
+			if err := p.Typecheck(); err != nil {
+				r.Findings = append(r.Findings, domainFindingOf(src, p.Name, "E.PROTO.MODEL", err))
+				continue
+			}
+			a, err := p.CheckSecrecyAndAuthentication()
+			if err == nil {
+				_, _, err = p.CheckNoLeak()
+			}
+			if err == nil {
+				_, err = p.CheckForwardSecrecy()
+			}
 			n, impl := p.CheckImplementation()
-			if err := errors.Join(p.Typecheck(), p.CheckSecrecyAndAuthentication(), leak, p.CheckForwardSecrecy(), impl); err != nil {
+			if err := errors.Join(err, impl); err != nil {
 				r.Findings = append(r.Findings, domainFindingOf(src, p.Name, "E.PROTO.CHECK", err))
 				continue
 			}
 			r.Metrics["verified"]++
 			r.Metrics["implementations"] += n
+			r.Metrics["sessions"] += a.Sessions
+			r.Metrics["states"] += a.Runs
 		}
 	})
 	return r, domainExitCode(r)

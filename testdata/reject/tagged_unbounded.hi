@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-layout line=3 message="Wide: no word representation is provable from the refinements"
 module reject::tagged_unbounded where
   @[layout(tagged)]
   data Wide where

@@ -40,13 +40,11 @@ func HotFields(v *domains.View) (*core.ModuleData, []Hot, error) {
 	var out *core.ModuleData
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		hot, ok := attr(d, "hot_fields")
+		hot, ok := d.Attr("hot_fields")
 		if !ok {
 			continue
 		}
-		if d.Kind != "data" || !slices.Contains(d.Modifiers, "structure") || len(d.Ctors) != 1 {
-			return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[hot_fields] applies to structures", d.Name)
-		}
+		// The registry admits @[hot_fields] on structures only.
 		var names []string
 		var types []*core.Term
 		erased := 0

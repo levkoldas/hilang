@@ -61,7 +61,6 @@ type cstHeader struct {
 
 type cstTrailer struct {
 	FileHash   hash.Hash
-	Directives []Directive
 	Comments   []Comment
 	ProofNotes []string
 	Attributes []Attribute
@@ -89,7 +88,7 @@ func encodeCST(f *File) (*bytes.Buffer, error) {
 	buf.Write(appendFileSpans(buf.AvailableBuffer(), f))
 
 	trailer := buf.Len()
-	t := cstTrailer{f.FileHash, f.Directives, f.Comments, f.ProofNotes, f.Attributes, f.Source}
+	t := cstTrailer{f.FileHash, f.Comments, f.ProofNotes, f.Attributes, f.Source}
 	if err := jsonv2.MarshalWrite(buf, &t, json.DefaultOptionsV1()); err != nil {
 		releaseCST(buf)
 		return nil, err

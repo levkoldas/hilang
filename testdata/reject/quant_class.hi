@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quant line=14 message="goal: on sample [1050 960] the quantized network gives class 0, the network 1"
 module example::quant_class where
   @[open] import std::list
   @[open] import std::nn

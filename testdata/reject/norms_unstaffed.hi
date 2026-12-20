@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-norms line=9 message="hospital: mission audit has no agent in role auditor"
 module example::norms_unstaffed where
   @[open] import std::norms
 

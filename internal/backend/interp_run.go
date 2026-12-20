@@ -15,6 +15,10 @@ type Interpretation struct {
 	// Steps is the number of IR blocks the run executed: its dynamic
 	// cost in the interpreter's unit.
 	Steps int
+	// Spawned is the number of tasks the run spawned. With threads,
+	// Stdout is the writes of one schedule (interp_threads.go); a native
+	// run may interleave them otherwise.
+	Spawned int
 }
 
 // ErrFuel reports a run that exceeded its step budget.
@@ -26,14 +30,16 @@ var ErrFuel = errFuel
 // arguments, which the program sees in decimal (OpArgv).
 // onCall, when non-nil, observes every function call (backend function
 // name, call depth with the entry at 0, and argument words) before the
-// callee's body runs; an error it returns aborts the run and is returned.
+// callee's body runs, and may replace argument words in args, which the
+// callee then reads (a debugger assigning a parameter); an error it
+// returns aborts the run and is returned.
 func Interpret(m *Module, args []uint64, fuel int, onCall func(fn string, depth int, args []uint64) error) (Interpretation, error) {
 	var res Interpretation
 	in := newInterpreter(m, args)
 	in.fuel, in.onCall, in.stdout, in.host = fuel, onCall, &res.Stdout, &hostFiles{}
 	defer in.host.closeAll()
 	exit, err := in.run()
-	res.Steps = fuel - max(in.fuel, 0)
+	res.Steps, res.Spawned = fuel-max(in.fuel, 0), in.spawned
 	switch {
 	case err == nil:
 		res.Exit = exit

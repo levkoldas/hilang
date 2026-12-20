@@ -9,6 +9,9 @@
 //
 //   - pure operations named as MIR opcodes ("add", "setlt", "fmul", …),
 //     constant-folded through bv.EvalOp;
+//   - "funcaddr" (Text = function): a function's code address, a leaf;
+//     an indirect call through one is the effect "calli" (Text = its
+//     signature and declared row), a call to an unknown function;
 //   - "param" (Imm = index), "const" (Imm = value), "none" (an absent
 //     operand of an effect), "world0" (the initial world), "entry"
 //     (Imm = register: a machine register's value at function entry);
@@ -20,12 +23,21 @@
 //     termination observable;
 //   - "load" (world, base, index) is the word at base + 8·index: it
 //     reads the world without changing it;
+//   - "callv" (operands…; Text = callee) is a call of a function that
+//     always returns and writes, allocates and performs nothing, a value
+//     of its operands; "callr" (world, operands…) such a call that reads
+//     memory: it reads the world without changing it (calls.go);
 //   - other effects ("store", "call", "div", …; Imm = condition, Text =
-//     target) take the world first and yield ("proj", Imm 0) their result
+//     target; a call's Imm with bit 63 set lists the operands whose
+//     blocks it may write and its operand 1 the arguments it may retain,
+//     calls.go) take the world first and yield ("proj", Imm 0) their result
 //     and ("proj", Imm 1) the next world (allocated code: "idiv" (world,
 //     dividend, divisor) and the registers an effect clobbers as
 //     ("proj", Imm 2 + register)); "slotload" (world, offset) and
-//     "slotstore" (world, offset, value) model stack slots;
+//     "slotstore" (world, offset, value) model stack slots; "atomic"
+//     (world, none×4, block, word, operands…; Text = get, set, add or
+//     cas) is a sequentially consistent access of a Shared word, Imm 1
+//     when it is the runtime's output lock (passesAtomic);
 //   - "choice" (c₁, x₁, c₂, x₂, …): the xᵢ whose cᵢ holds, of conditions
 //     exactly one of which holds (choice.go); text "w" for worlds;
 //   - "outcome" (kind, value, world).
@@ -37,6 +49,7 @@ package vg
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -116,6 +129,50 @@ func (g *Graph) Placeholder(op string, imm uint64, text string) int32 {
 
 // Patch sets the operands of placeholder id.
 func (g *Graph) Patch(id int32, kids []int32) { g.Nodes[id].Kids = kids }
+
+// Reachable is the subgraph of the nodes roots reach, in g's order, and
+// the roots' IDs in it. A proof of two roots needs no other node, and the
+// prover normalizes every node it loads: a value one program computes and
+// never uses (a lifted lea's address) joins classes the bisimulation must
+// then match member by member. The subgraph has no construction index:
+// it is for proving and encoding.
+func (g *Graph) Reachable(roots ...int32) (*Graph, []int32) {
+	id := make([]int32, len(g.Nodes))
+	for i := range id {
+		id[i] = -1
+	}
+	stack := slices.Clone(roots)
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if id[x] >= 0 {
+			continue
+		}
+		id[x] = 0
+		stack = append(stack, g.Nodes[x].Kids...)
+	}
+	out := &Graph{}
+	for i := range g.Nodes {
+		if id[i] >= 0 {
+			id[i] = int32(len(out.Nodes))
+			out.Nodes = append(out.Nodes, g.Nodes[i])
+		}
+	}
+	kids := make([]int32, 0, len(out.Nodes)*2)
+	for i := range out.Nodes {
+		n := &out.Nodes[i]
+		start := len(kids)
+		for _, k := range n.Kids {
+			kids = append(kids, id[k])
+		}
+		n.Kids = kids[start:len(kids):len(kids)]
+	}
+	mapped := make([]int32, len(roots))
+	for i, r := range roots {
+		mapped[i] = id[r]
+	}
+	return out, mapped
+}
 
 const magic = "HILVG1"
 

@@ -46,6 +46,42 @@ func TestFloatsUseShortestExactEncoding(t *testing.T) {
 	}
 }
 
+// RFC 8949 Appendix A vectors for integers, including the 64-bit heads of
+// negative integers below -2^32.
+func TestIntegersUseShortestHead(t *testing.T) {
+	for _, tc := range []struct {
+		n    int64
+		want string
+	}{
+		{0, "00"},
+		{23, "17"},
+		{24, "1818"},
+		{1000000, "1a000f4240"},
+		{1000000000000, "1b000000e8d4a51000"},
+		{math.MaxInt64, "1b7fffffffffffffff"},
+		{-1, "20"},
+		{-1000, "3903e7"},
+		{-1 << 32, "3affffffff"},
+		{-1<<32 - 1, "3b0000000100000000"},
+		{math.MinInt64, "3b7fffffffffffffff"},
+	} {
+		var e Encoder
+		e.Int(tc.n)
+		if got := hex.EncodeToString(e); got != tc.want {
+			t.Errorf("Int(%d) = %s, want %s", tc.n, got, tc.want)
+		}
+		v, err := Decode(e)
+		if err != nil {
+			t.Fatalf("Decode(%x): %v", []byte(e), err)
+		}
+		if got, ok := v.(int64); ok && got != tc.n {
+			t.Errorf("Decode(Int(%d)) = %d", tc.n, got)
+		} else if u, ok := v.(uint64); ok && (tc.n < 0 || u != uint64(tc.n)) {
+			t.Errorf("Decode(Int(%d)) = %d", tc.n, u)
+		}
+	}
+}
+
 func TestDecodeRoundTripsCanonicalMaps(t *testing.T) {
 	type rec struct {
 		Name  string

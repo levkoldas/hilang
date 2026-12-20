@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-clp line=12 message="answer: the problem has no solution"
 /// x + y = 20 with both digits has no solution: solve-lower rejects the
 /// problem at its perform.
 module example::clp_unsat where

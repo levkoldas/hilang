@@ -41,7 +41,7 @@ func TestScheduleHoistsLongLatency(t *testing.T) {
 	if use < 0 || redef < use {
 		t.Fatalf("r2 redefined before its use: %v", got)
 	}
-	if _, ok := valueGraphProof(before, fn); !ok {
+	if _, ok := valueGraphProof(before, fn, nil); !ok {
 		t.Fatal("the value graph does not prove the schedule")
 	}
 }

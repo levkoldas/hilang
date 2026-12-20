@@ -107,6 +107,22 @@ const (
 	// a function: the code after it has the frame the code before it had.
 	CFIRemember
 	CFIRestoreState
+	// CFIRegister: register Reg's value is in DWARF register Value (a
+	// tail call holds its return address in a scratch register while it
+	// moves its stack arguments).
+	CFIRegister
+	// CFISameValue: register Reg holds its caller's value again (a tail
+	// call restored it before freeing the slot it was saved in).
+	CFISameValue
+)
+
+// DWARF return-address columns of the native targets, which CFIOffset
+// and CFIRegister rows name when a callee-pops frame moves its return
+// address (regFile.popped).
+const (
+	x86DwarfRA = 16
+	armDwarfRA = 30
+	rvDwarfRA  = 1
 )
 
 // CFIRow applies Op at function offset Offset (after the instruction that
@@ -238,8 +254,9 @@ func (e *x86Encoder) debugInfo(fn *Function, isEntry bool, rf *regFile, fragStar
 		points[i] = debugPoint{at(p.mark), p.bi, p.ii}
 	}
 	// A slot is at rsp + slotBase + slot, with rsp = CFA − pushed in the
-	// body; the entry's CFA is the CIE's rsp + 8 throughout.
-	pushed := int64(8 + 8*len(e.saved) + e.frame)
+	// body (the CFA lies above the stack parameters the function pops);
+	// the entry's CFA is the CIE's rsp + 8 throughout.
+	pushed := e.cfaOffset()
 	if isEntry {
 		pushed = 8
 	}
@@ -462,7 +479,7 @@ func paramDebug(fn *Function, rf *regFile, points []debugPoint, moved, prologueE
 		return nil
 	}
 	head := armParamHead(&fn.Blocks[0])
-	locs := rf.argLocs(nil, fn.Params)
+	locs := rf.argLocs(nil, fn.Signature())
 	index := make(map[string]int, len(fn.Blocks))
 	for bi := range fn.Blocks {
 		index[fn.Blocks[bi].Label] = bi

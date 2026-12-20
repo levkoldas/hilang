@@ -1,0 +1,45 @@
+/// Signatures whose parameter telescopes span lines: each binder of a
+/// function, data type, structure, class or instance may start a
+/// continuation line right of the declaration's column (§1.1 layout), and
+/// a binder's type may itself break inside its brackets.
+module example::telescope_layout where
+
+  data Pair
+      (a : Type)
+      (b : Type)
+    where
+      MkPair : a -> b -> Pair a b
+
+  structure Range
+      (a : Type)
+    where
+      lo : a
+      hi : a
+
+  class Width
+      (a : Type)
+    where
+      width : a -> Int
+
+  instance widthRange
+      [w : Width a]
+      : Width (Range a)
+    where
+      width r = width r.hi - width r.lo
+
+  instance : Width Int where
+    width x = x
+
+  total fn span3
+      {a : Type}
+      [Width a]
+      (r : Range a)
+      (bonus :
+         Int)
+      (p : Pair Int
+               Bool)
+      : Int
+    = width r + bonus + (match p with
+        | MkPair n b => if b then n else 0)
+
+  total fn main : Int = span3 { lo := 2, hi := 9 } 30 (MkPair 5 true)

@@ -1,10 +1,20 @@
 /// Decidable equality.
 module std::eq where
-  /// Types with a decidable equality. `ne` defaults to the negation of `eq`.
+  /// Types with a decidable equality: `eq` is an equivalence (reflexive,
+  /// symmetric and transitive) and `ne` its negation (the default). Every
+  /// instance proves the laws.
   class Eq (a : Type) where
     eq : a -> a -> Bool
     ne : a -> a -> Bool
     ne x y = if eq x y then false else true
+    /// Every value equals itself.
+    @[law] theorem eq_refl (x : a) : eq x x = true
+    /// Equality is symmetric.
+    @[law] theorem eq_symm (x : a) (y : a) : eq x y = eq y x
+    /// Equality is transitive.
+    @[law] theorem eq_trans (x : a) (y : a) (z : a) (h1 : {p : Prop | eq x y = true}) (h2 : {p : Prop | eq y z = true}) : eq x z = true
+    /// `ne` is the negation of `eq`.
+    @[law] theorem ne_eq (x : a) (y : a) : ne x y + eq x y = 1
 
   instance eqInt : Eq Int where
     eq x y = x = y
@@ -14,3 +24,9 @@ module std::eq where
 
   instance eqBool : Eq Bool where
     eq x y = if x then y else (if y then false else true)
+
+  instance eqChar : Eq Char where
+    eq x y = x = y
+
+  instance eqString : Eq String where
+    eq x y = string_eq x y

@@ -25,7 +25,7 @@ type Placement struct {
 // maxNode is the highest node a 64-bit mask names.
 const maxNode = 63
 
-// PlaceNUMA is numa-place (IMPLEMENTATION.md §13.3) for functions marked
+// PlaceNUMA is numa-place (implementation.md §13.3) for functions marked
 // @[numa(node)]: every region the function creates, or, when it creates
 // none, the function's own allocations, is placed on the node. The arena
 // is a bump allocator, so a scope's memory is the footprint-grade bound
@@ -40,12 +40,9 @@ func PlaceNUMA(v *domains.View) (*core.ModuleData, []Placement, error) {
 	var out *core.ModuleData
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		args, ok := attr(d, "numa")
+		args, ok := d.Attr("numa")
 		if !ok {
 			continue
-		}
-		if len(args) != 1 {
-			return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[numa(node)] takes one node number", d.Name)
 		}
 		node, err := strconv.ParseInt(args[0], 10, 64)
 		if err != nil || node < 0 || node > maxNode {

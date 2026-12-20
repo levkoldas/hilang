@@ -6,6 +6,7 @@
 package linmem
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -37,12 +38,16 @@ type Footprint struct {
 
 // grader computes footprint bounds with memoization over the call graph.
 type grader struct {
-	v      *domains.View
-	memo   map[string]bound
-	stack  map[string]bool
-	hit    map[string]bool  // functions on the stack a recursive call reached
-	boxed  map[string]int64 // constructor → arena bytes of one value
-	linear map[string]bool  // linear parameters of the function being graded
+	v     *domains.View
+	memo  map[string]bound
+	stack map[string]bool
+	hit   map[string]bool  // functions on the stack a recursive call reached
+	boxed map[string]int64 // constructor → arena bytes of one value
+	uniq  *core.Uniqueness // which updates the mid-end makes in place
+	// The locals in scope of the function being graded: how many
+	// bindings of each name, and the unique bindings among them.
+	locals map[string]int
+	unique map[string]bool
 }
 
 type bound struct {
@@ -97,12 +102,9 @@ func Grades(v *domains.View) ([]Footprint, error) {
 		}
 		b := g.fn(d.Name)
 		f := Footprint{Decl: d.Name, Bytes: b.bytes, Why: b.why, Span: d.Span}
-		if args, ok := attr(d, "footprint"); ok {
-			if len(args) != 1 {
-				return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[footprint(n)] takes one byte count", d.Name)
-			}
+		if args, ok := d.Attr("footprint"); ok {
 			n, err := strconv.ParseInt(args[0], 10, 64)
-			if err != nil || n < 0 {
+			if err != nil {
 				return nil, domains.Diagnostic(DiagCode, d.Span, "%s: footprint budget %q is not a byte count", d.Name, args[0])
 			}
 			f.Budget = n
@@ -118,26 +120,6 @@ func Grades(v *domains.View) ([]Footprint, error) {
 	return out, nil
 }
 
-func attr(d *core.Decl, name string) ([]string, bool) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return domains.AttributeArgs(a), true
-		}
-	}
-	return nil, false
-}
-
-func fieldCount(t *core.Term) int {
-	n := 0
-	for t != nil && t.Kind == core.KPi && len(t.Binds) > 0 && len(t.Args) > 0 {
-		if t.Binds[0].Mult != ir.Erased {
-			n++
-		}
-		t = t.Args[0]
-	}
-	return n
-}
-
 // TermBytes bounds the arena bytes evaluating t allocates, as Grades
 // bounds a function body; why explains an unbounded result.
 func TermBytes(v *domains.View, t *core.Term) (bytes int64, why string, err error) {
@@ -145,7 +127,7 @@ func TermBytes(v *domains.View, t *core.Term) (bytes int64, why string, err erro
 	if err != nil {
 		return 0, "", err
 	}
-	g.linear = map[string]bool{}
+	g.locals, g.unique = map[string]int{}, map[string]bool{}
 	b := g.term(t)
 	return b.bytes, b.why, nil
 }
@@ -153,34 +135,14 @@ func TermBytes(v *domains.View, t *core.Term) (bytes int64, why string, err erro
 // newGrader prepares a grader: the arena bytes of one value of each
 // boxed constructor.
 func newGrader(v *domains.View) (*grader, error) {
-	g := &grader{v: v, memo: map[string]bound{}, stack: map[string]bool{}, hit: map[string]bool{}, boxed: map[string]int64{}}
-	for i := range v.Data.Decls {
-		d := &v.Data.Decls[i]
-		if d.Kind != "data" || len(d.Ctors) == 0 {
-			continue
-		}
-		hint, err := core.ReprOf(d)
-		if err != nil {
-			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: %v", d.Name, err)
-		}
-		nullary := true
-		arity := map[string]int{}
-		for _, c := range d.Ctors {
-			arity[c.Name] = fieldCount(c.Type)
-			nullary = nullary && arity[c.Name] == 0
-		}
-		for _, c := range d.Ctors {
-			n := int64(arity[c.Name])
-			switch {
-			case hint != nil, nullary, len(d.Ctors) == 1 && n == 1:
-				n = 0
-			case len(d.Ctors) > 1:
-				n++
-			}
-			g.boxed[c.Name] = n * word
-		}
+	boxed, err := core.ConstructorBytes(v.Data.Decls)
+	if err != nil {
+		var d core.Diagnostic
+		errors.As(err, &d)
+		return nil, domains.Diagnostic(DiagCode, d.Span, "%v", err)
 	}
-	return g, nil
+	return &grader{v: v, memo: map[string]bound{}, stack: map[string]bool{}, hit: map[string]bool{}, boxed: boxed,
+		uniq: core.ModuleUniqueness(*v.Data)}, nil
 }
 
 // fn grades a function. A recursive call counts nothing while its
@@ -197,17 +159,18 @@ func (g *grader) fn(name string) bound {
 		g.hit[name] = true
 		return bound{}
 	}
-	outer := g.linear
-	g.linear = map[string]bool{}
-	for _, p := range d.Params {
-		if p != nil && p.Mult == ir.Linear {
-			g.linear[p.Name] = true
+	outerLocals, outerUnique := g.locals, g.unique
+	g.locals, g.unique = map[string]int{}, map[string]bool{}
+	for i, p := range d.Params {
+		if p != nil {
+			g.locals[p.Name]++
+			g.unique[p.Name] = p.Mult == ir.Linear && g.uniq.Param(name, i)
 		}
 	}
 	g.stack[name] = true
 	b := g.term(d.Body)
 	delete(g.stack, name)
-	g.linear = outer
+	g.locals, g.unique = outerLocals, outerUnique
 	recursive := g.hit[name]
 	delete(g.hit, name)
 	if recursive && b.bytes != 0 && b.bytes != Unbounded {
@@ -219,17 +182,6 @@ func (g *grader) fn(name string) bound {
 	return b
 }
 
-// noAlloc are the builtins that never allocate.
-var noAlloc = []string{"array_len", "array_get", core.ArrayGetUnchecked, core.ArrayGetLast, core.ArrayGetLastUnchecked,
-	core.ArraySetInPlace, core.ArraySetInPlaceUnchecked, "matrix_rows", "matrix_cols", "matrix_get",
-	"string_len", "string_byte", "string_eq", "print_int", "print_string", "file_open", "file_close",
-	"atomic_get", "atomic_set", "atomic_add", "atomic_cas", "join", "channel_peer",
-	"float_of_int", "int_of_float", "float_sqrt", "float_bits", "float_from_bits",
-	"popcount", "clz", "ctz", "mulhi", "umulhi",
-	// The prefetch hint and the generation check allocate nothing;
-	// numa_bind releases its scratch word at once.
-	"array_prefetch", "generation_check", "numa_bind"}
-
 func (g *grader) term(t *core.Term) bound {
 	if t == nil {
 		return bound{}
@@ -240,23 +192,9 @@ func (g *grader) term(t *core.Term) bound {
 	case core.KLet:
 		if len(t.Args) == 2 && len(t.Binds) == 1 {
 			rhs := g.term(t.Args[0])
-			name := t.Binds[0].Name
-			prev, had := g.linear[name]
-			isFresh := false
-			if head, _ := rewrite.Head(t.Args[0]); head == "array_new" {
-				isFresh = true
-			}
-			if t.Binds[0].Mult == ir.Linear || isFresh {
-				g.linear[name] = true
-			} else {
-				delete(g.linear, name)
-			}
-			body := g.term(t.Args[1])
-			if had {
-				g.linear[name] = prev
-			} else {
-				delete(g.linear, name)
-			}
+			b := t.Binds[0]
+			unique := b.Mult == ir.Linear && g.uniq.Value(t.Args[0], g.local)
+			body := g.bound(t.Args[1], []string{b.Name}, []bool{unique})
 			return add(rhs, body)
 		}
 	case core.KIf:
@@ -264,13 +202,24 @@ func (g *grader) term(t *core.Term) bound {
 			return add(g.term(t.Args[0]), maxb(g.term(t.Args[1]), g.term(t.Args[2])))
 		}
 	case core.KMatch:
+		// A pattern variable is not a unique binding here: an update of
+		// one counts as a copy.
 		arms := bound{}
 		for _, c := range t.Cases {
 			if c != nil {
-				arms = maxb(arms, g.term(c.Body))
+				names := patternVars(c.Pattern, nil)
+				arms = maxb(arms, g.bound(c.Body, names, make([]bool, len(names))))
 			}
 		}
 		b := arms
+		for _, a := range t.Args {
+			b = add(b, g.term(a))
+		}
+		return b
+	case core.KProd, core.KInl, core.KInr:
+		// Boxed blocks, as the allocation bound counts them.
+		n, _ := core.BuiltBytes(t)
+		b := bound{bytes: n}
 		for _, a := range t.Args {
 			b = add(b, g.term(a))
 		}
@@ -283,10 +232,10 @@ func (g *grader) term(t *core.Term) bound {
 		// Only std::io's native Io operations are non-allocating; a user
 		// effect shadowing Io runs an unknown handler.
 		userIo := false
-		if d := g.v.Decl("Io"); d != nil && d.Kind == "effect" && !slices.Contains(d.Attributes, "native") {
+		if d := g.v.Decl("Io"); d != nil && d.Kind == "effect" && !d.HasAttr("native") {
 			userIo = true
 		}
-		if userIo || !nonAllocatingOps[t.Name] {
+		if userIo || core.OperationAllocates(t.Name) {
 			return unbounded("operation "+t.Name+" runs a handler not known here", t.Span)
 		}
 		return b
@@ -305,16 +254,71 @@ func (g *grader) term(t *core.Term) bound {
 		}
 		return add(b, g.call(head, values, t))
 	}
+	names := make([]string, 0, len(t.Binds))
+	for _, b := range t.Binds {
+		if b != nil {
+			names = append(names, b.Name)
+		}
+	}
+	shadow := make([]bool, len(names))
 	b := bound{}
 	for _, a := range t.Args {
-		b = add(b, g.term(a))
+		b = add(b, g.bound(a, names, shadow))
 	}
 	for _, c := range t.Cases {
 		if c != nil {
-			b = add(b, g.term(c.Body))
+			vars := patternVars(c.Pattern, slices.Clone(names))
+			b = add(b, g.bound(c.Body, vars, make([]bool, len(vars))))
 		}
 	}
 	return b
+}
+
+// bound grades t with names bound, each unique as given.
+func (g *grader) bound(t *core.Term, names []string, unique []bool) bound {
+	type saved struct{ unique, had bool }
+	prev := make([]saved, len(names))
+	for i, n := range names {
+		u, had := g.unique[n]
+		prev[i] = saved{u, had}
+		g.locals[n]++
+		g.unique[n] = unique[i]
+	}
+	b := g.term(t)
+	for i := len(names) - 1; i >= 0; i-- {
+		n := names[i]
+		if g.locals[n]--; g.locals[n] == 0 {
+			delete(g.locals, n)
+		}
+		if prev[i].had {
+			g.unique[n] = prev[i].unique
+		} else {
+			delete(g.unique, n)
+		}
+	}
+	return b
+}
+
+// local is the uniqueness judgment's view of the locals in scope.
+func (g *grader) local(name string) (unique, ok bool) {
+	if g.locals[name] == 0 {
+		return false, false
+	}
+	return g.unique[name], true
+}
+
+// patternVars appends the variables p binds to out.
+func patternVars(p *core.Pattern, out []string) []string {
+	if p == nil {
+		return out
+	}
+	if p.Kind == core.PatVar {
+		out = append(out, p.Name)
+	}
+	for _, a := range p.Args {
+		out = patternVars(a, out)
+	}
+	return out
 }
 
 func (g *grader) call(head string, args []*core.Term, at *core.Term) bound {
@@ -332,13 +336,13 @@ func (g *grader) call(head string, args []*core.Term, at *core.Term) bound {
 		}
 		return bound{bytes: (n.Int + 1) * word}
 	case head == "array_set" || head == core.ArraySetUnchecked:
-		// A linear array is updated in place (inplace-update); a shared
-		// one may be copied.
-		if len(args) > 0 && args[0].Kind == core.KVar && g.linear[args[0].Name] {
+		// A unique array is updated in place (inplace-update); a shared
+		// one is copied.
+		if len(args) > 0 && g.uniq.Value(args[0], g.local) {
 			return bound{}
 		}
 		return unbounded("array_set may copy an array of unknown length", at.Span)
-	case slices.Contains(noAlloc, head):
+	case !core.BuiltinAllocates(head):
 		return bound{}
 	}
 	if d := g.v.Decl(head); d != nil && d.Kind == "fn" {
@@ -361,7 +365,3 @@ func (g *grader) call(head string, args []*core.Term, at *core.Term) bound {
 	}
 	return bound{} // a local variable
 }
-
-// nonAllocatingOps are the operations of std::io's default handler that
-// write through the static output buffer without allocating.
-var nonAllocatingOps = map[string]bool{"Io.write": true, "Io.writeInt": true, "Io.poll": true}

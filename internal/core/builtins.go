@@ -17,12 +17,15 @@ import "hilang/internal/ir"
 //	array_get a i      element i; traps unless 0 ≤ i < array_len a
 //	array_set a i v    a with element i set to v (traps out of bounds);
 //	                   in place when a is not used afterwards, else a copy ! {alloc}
+//	array_resize a n x a new array of n elements, the first min(n, array_len a)
+//	                   those of a and the rest x; consumes a; traps
+//	                   unless n ≥ 0 (a growable vector's reallocation) ! {alloc}
 //	array_prefetch a i a hint that element i of a is read soon: the
 //	                   target's prefetch instruction (x86-64 prefetcht0,
 //	                   AArch64 PRFM PLDL1KEEP, RISC-V prefetch.r with
 //	                   Zicbop), nothing elsewhere. It never faults and
 //	                   never traps, for any i: it changes no value
-//	                   (prefetch-place inserts it, IMPLEMENTATION.md §13.3)
+//	                   (prefetch-place inserts it, implementation.md §13.3)
 //
 //	numa_bind node n   places the next n arena bytes of the current
 //	                   region on NUMA node node (Linux mbind, pages moved
@@ -54,13 +57,18 @@ import "hilang/internal/ir"
 //	string_concat a b  a followed by b                              ! {alloc}
 //	string_slice s i j bytes i up to j of s; traps unless 0 ≤ i ≤ j ≤ len ! {alloc}
 //	string_eq a b      whether a and b hold the same bytes
+//	string_of_bytes a i j
+//	                   the string of elements i up to j of a (an Array
+//	                   Int), each taken modulo 256; traps unless
+//	                   0 ≤ i ≤ j ≤ array_len a                 ! {alloc}
+//	char_code c        the code point of the Char c (0–0x10FFFF, never a
+//	                   surrogate)
+//	char_of_code n     the Char with code point n; traps unless n is a
+//	                   Unicode scalar value (0 ≤ n ≤ 0x10FFFF, outside
+//	                   0xD800–0xDFFF)
 //	print_string s     writes s to standard output; returns its length ! {io}
-//	file_open path     a read-only descriptor for path, or −1 (paths are
-//	                   relative to the working directory, or to the first
-//	                   preopened directory under WASI)          ! {io}
-//	file_read fd n     up to n bytes read from fd; empty at end of file
-//	                   or on failure                            ! {alloc, io}
-//	file_close fd      0, or −1 on failure                       ! {io}
+//	                   (files, directories and the rest of the operating
+//	                   system are std::io's Io operations)
 //
 //	shared_new n       n zeroed words shared between threads; only atomic
 //	                   operations access them                   ! {alloc}
@@ -70,7 +78,9 @@ import "hilang/internal/ir"
 //	atomic_cas s i e v stores v at word i if it holds e; the previous value ! {shared}
 //	                   (every atomic operation is sequentially consistent;
 //	                   all four trap unless 0 ≤ i < n)
-//	spawn f x          runs f x on a new thread                  ! {par}
+//	spawn f x          runs f x on a new thread            ! {par | e}
+//	                   (f : Int -> Int ! e, e naming only alloc, ffi,
+//	                   par and shared: checkRowBounds)
 //	join t             waits for t's thread and returns its result ! {par}
 //
 //	float_of_int n     n as the nearest binary64 (ties to even)
@@ -86,6 +96,18 @@ import "hilang/internal/ir"
 //	                   (only in a function with a cap<SBI> parameter:
 //	                   no ambient authority, checkCapabilities; only
 //	                   riscv64-unknown-none-elf programs have them)
+//
+//	mmio_read8 c a     the byte at device address a (16, 32, 64:
+//	                   wider loads), under a live cap<MMIO(base, len), R>
+//	                   whose range covers the access         ! {mmio}
+//	mmio_write8 c a v  stores the low byte of v at a (16, 32, 64: wider
+//	                   stores), under such a capability granting W
+//	mmio_barrier c     orders device accesses (mmio.go)    ! {mmio}
+//
+//	c_function f       the address of a C function (the platform's C
+//	                   ABI) that runs the top-level function f, for C
+//	                   code to call back: a callback without an
+//	                   environment (ffi.go)
 //
 //	popcount n         the number of one bits of n (as 64 bits)
 //	clz n              the number of leading zero bits of n; 64 for 0
@@ -122,7 +144,31 @@ const (
 	// AtomicExclusive marks an atomic section whose arrays are all
 	// exclusively owned, so it needs no fences (KAtomic Text).
 	AtomicExclusive = "exclusive"
+	// CellReuse marks a match whose scrutinee's cell an arm reuses (KMatch
+	// Text) and the constructor application built in that cell (KApp
+	// Text): the cell of the innermost marked match around it, its old
+	// contents read by the arm's pattern (uniqueness.go).
+	CellReuse = "reuse%cell"
 )
+
+// logicalBuiltin is the builtin an application of name means in the
+// logic: the mid-end's array variants (unchecked, in place, releasing)
+// compute what the pure builtin does, so the logic reads them as it — a
+// definition the mid-end rewrote unfolds to the same atoms, and the proofs
+// about it replay — and array_len's atom is len. Other names are
+// themselves. A user declaration cannot take a variant's name (they
+// contain %).
+func logicalBuiltin(name string) string {
+	switch name {
+	case ArrayGetUnchecked, ArrayGetLast, ArrayGetLastUnchecked:
+		return "array_get"
+	case ArraySetUnchecked, ArraySetInPlace, ArraySetInPlaceUnchecked:
+		return "array_set"
+	case "array_len":
+		return "len"
+	}
+	return name
+}
 
 // FloatPrim maps an arithmetic or comparison operator on Float operands to
 // its primitive: fadd fsub fmul fdiv (Float) and feq fne flt fle fgt fge
@@ -175,20 +221,6 @@ func elementPoly(body *Term) *Term {
 		Args: []*Term{body}, Type: &Term{Kind: KType}}
 }
 
-// BuiltinTypeArgs is the number of erased type arguments an application
-// of builtin name carries before its runtime arguments in elaborated CORE
-// (cap-strip and monomorphization remove them): the element type of the
-// array builtins, the protocols of the channel builtins.
-func BuiltinTypeArgs(name string) int {
-	ty, ok := builtinType(name)
-	n := 0
-	for ok && ty != nil && ty.Kind == KPi && len(ty.Binds) > 0 && ty.Binds[0].Implicit {
-		n++
-		ty = ty.Args[0]
-	}
-	return n
-}
-
 // builtinStripped reports whether an application of builtin name to n
 // arguments no longer carries its erased type arguments (cap-strip
 // removed them): it has exactly the builtin's runtime arity.
@@ -225,7 +257,7 @@ func ArrayCall(t *Term) (name string, args []*Term, ok bool) {
 func isArrayBuiltin(name string) bool {
 	switch name {
 	case "array_new", "array_len", "array_get", ArrayGetUnchecked, ArrayGetLast, ArrayGetLastUnchecked,
-		"array_set", ArraySetUnchecked, ArraySetInPlace, ArraySetInPlaceUnchecked, "array_prefetch":
+		"array_set", ArraySetUnchecked, ArraySetInPlace, ArraySetInPlaceUnchecked, "array_prefetch", "array_resize":
 		return true
 	}
 	return false
@@ -245,6 +277,8 @@ func builtinType(name string) (*Term, bool) {
 	case "array_get", ArrayGetUnchecked, ArrayGetLast, ArrayGetLastUnchecked:
 		return elementPoly(builtinPi([]*Term{arr, i}, elem, Row{})), true
 	case "array_set", ArraySetUnchecked, ArraySetInPlace, ArraySetInPlaceUnchecked:
+		return elementPoly(builtinPi([]*Term{arr, i, elem}, arr, alloc)), true
+	case "array_resize":
 		return elementPoly(builtinPi([]*Term{arr, i, elem}, arr, alloc)), true
 	case "array_prefetch":
 		return elementPoly(builtinPi([]*Term{arr, i}, unitType(), Row{})), true
@@ -278,6 +312,10 @@ func builtinType(name string) (*Term, bool) {
 		return builtinPi([]*Term{i, i}, i, Row{}), true
 	case "sbi_call", "sbi_value":
 		return builtinPi([]*Term{i, i, i, i, i}, i, Row{Labels: []string{"sbi"}}), true
+	case CFunctionBuiltin:
+		// The address of a C function running the top-level function
+		// named by the argument (checkForeign, ffi.go).
+		return elementPoly(builtinPi([]*Term{elem}, i, Row{})), true
 	case "string_len":
 		return builtinPi([]*Term{str}, i, Row{}), true
 	case "string_byte":
@@ -288,12 +326,14 @@ func builtinType(name string) (*Term, bool) {
 		return builtinPi([]*Term{str, i, i}, str, alloc), true
 	case "string_eq":
 		return builtinPi([]*Term{str, str}, boolType(), Row{}), true
-	case "print_string", "file_open":
+	case "string_of_bytes":
+		return builtinPi([]*Term{ArrayOf(i), i, i}, str, alloc), true
+	case "char_code":
+		return builtinPi([]*Term{con("Char")}, i, Row{}), true
+	case "char_of_code":
+		return builtinPi([]*Term{i}, con("Char"), Row{}), true
+	case "print_string":
 		return builtinPi([]*Term{str}, i, io), true
-	case "file_read":
-		return builtinPi([]*Term{i, i}, str, Row{Labels: []string{"alloc", "io"}}), true
-	case "file_close":
-		return builtinPi([]*Term{i}, i, io), true
 	case "shared_new":
 		return builtinPi([]*Term{i}, con("Shared"), alloc), true
 	case "atomic_get":
@@ -305,8 +345,11 @@ func builtinType(name string) (*Term, bool) {
 	case "atomic_cas":
 		return builtinPi([]*Term{con("Shared"), i, i, i}, i, shared), true
 	case "spawn":
-		fn := builtinPi([]*Term{i}, i, Row{})
-		return builtinPi([]*Term{fn, i}, con("Task"), par), true
+		// spawn performs what the thread runs: f's row, bounded to the
+		// effects native code performs on any thread (checkRowBounds).
+		e := Row{Tail: spawnRowVar}
+		fn := builtinPi([]*Term{i}, i, e)
+		return builtinPi([]*Term{fn, i}, con("Task"), rowUnion(par, e)), true
 	case "join":
 		return builtinPi([]*Term{con("Task")}, i, par), true
 	case "print_int":
@@ -330,6 +373,9 @@ func builtinType(name string) (*Term, bool) {
 		return &Term{Kind: KPi, Binds: []*Binding{{Name: "S", Mult: ir.Erased, Implicit: true, Type: &Term{Kind: KType}}},
 			Args: []*Term{pi}, Type: &Term{Kind: KType}}, true
 	}
+	if a, ok := MMIOBuiltin(name); ok {
+		return mmioType(a), true
+	}
 	return nil, false
 }
 
@@ -351,9 +397,9 @@ func IsBuiltin(name string) bool {
 // Fin, …) are ordinary data declarations.
 func isBuiltinTypeName(name string) bool {
 	switch name {
-	case "Int", "Nat", "Bool", "Unit", "Never", "String", "Float", "Bytes", "FD",
+	case "Int", "Nat", "Bool", "Unit", "Never", "String", "Char", "Float", "Bytes", "FD",
 		"Array", "Matrix", "Shared", "Task", "Region", "Continuation", "Handler", "View",
-		"Prod", "Tuple", "Stream", "Proof", "Measure", "Reliability", "FormalPower", "Shift",
+		"Stream", "Proof", "Measure", "Reliability", "FormalPower", "Shift",
 		"cap", "sess", "protocol", "region", "effect", "Σ", "Π":
 		return true
 	}

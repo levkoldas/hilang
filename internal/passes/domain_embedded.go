@@ -98,7 +98,7 @@ var embeddedDomain = domainTable{
 			}
 			fields := map[string]any{}
 			for _, m := range ms {
-				c, err := m.ValidateModel(v.Data)
+				c, err := m.ValidateModel(v)
 				if err != nil {
 					return domainOutcome{}, true, err
 				}

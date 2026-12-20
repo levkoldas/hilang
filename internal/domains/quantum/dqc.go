@@ -496,3 +496,138 @@ func CheckBellProtocol(c Circuit, net Network) error {
 	}
 	return nil
 }
+
+// VerifyNodePrograms proves the distributed program the units run
+// ("dqc-verify"): each unit is a sequential process over its own wires —
+// local gates, measurements into its classical registers, EPR generation
+// (a rendezvous with the peer unit's matching half) and sends and receives
+// over point-to-point FIFO channels — composed in parallel (CSP). The
+// processes are straight-line and the channels FIFO, so the network is a
+// Kahn process network and every fair schedule reaches the same final
+// state: running one to completion proves it deadlock-free. Along the
+// run the Hoare conditions of every step are checked: a gate acts only on
+// wires of its unit, a classically controlled gate tests a bit its unit
+// holds (measured there or received), a send sends a bit the sender holds
+// and a receive gets the bit it expects. The run's gates, read in firing
+// order, are l.Circuit's gates with each wire's operations in the same
+// order, so the network computes the lowered circuit (VerifyLowering
+// proves that one implements c). It returns the number of steps.
+func VerifyNodePrograms(c Circuit, l Lowered) (int, error) {
+	units := 0
+	for _, u := range l.Circuit.Units {
+		units = max(units, u+1)
+	}
+	for _, o := range l.Ops {
+		units = max(units, o.Unit+1, o.To+1)
+	}
+	type step struct {
+		op   int  // index into l.Ops
+		recv bool // the receiving side of a send
+		half int  // epr: the half (0 or 1) this unit holds
+	}
+	procs := make([][]step, units)
+	for i, o := range l.Ops {
+		switch {
+		case o.Send >= 0:
+			procs[o.Unit] = append(procs[o.Unit], step{op: i})
+			procs[o.To] = append(procs[o.To], step{op: i, recv: true})
+		case o.Gate.Name == "bell":
+			a, b := l.Circuit.Units[o.Gate.Qubits[0]], l.Circuit.Units[o.Gate.Qubits[1]]
+			procs[a] = append(procs[a], step{op: i})
+			procs[b] = append(procs[b], step{op: i, half: 1})
+		default:
+			procs[o.Unit] = append(procs[o.Unit], step{op: i})
+		}
+	}
+	pc := make([]int, units)
+	held := make([]map[int]bool, units)
+	for u := range held {
+		held[u] = map[int]bool{}
+	}
+	channels := map[[2]int][]int{}
+	var fired []Gate
+	steps := 0
+	for progress := true; progress; {
+		progress = false
+		for u := range units {
+		run:
+			for pc[u] < len(procs[u]) {
+				s := procs[u][pc[u]]
+				o := l.Ops[s.op]
+				switch {
+				case o.Send >= 0 && !s.recv:
+					if !held[u][o.Send] {
+						return steps, fmt.Errorf("quantum: %s: unit %d sends bit %d it does not hold", c.Decl, u, o.Send)
+					}
+					ch := [2]int{u, o.To}
+					channels[ch] = append(channels[ch], o.Send)
+				case o.Send >= 0:
+					ch := [2]int{o.Unit, u}
+					if len(channels[ch]) == 0 {
+						break run
+					}
+					if got := channels[ch][0]; got != o.Send {
+						return steps, fmt.Errorf("quantum: %s: unit %d expects bit %d from unit %d and receives bit %d", c.Decl, u, o.Send, o.Unit, got)
+					}
+					channels[ch] = channels[ch][1:]
+					held[u][o.Send] = true
+				case o.Gate.Name == "bell":
+					a, b := l.Circuit.Units[o.Gate.Qubits[0]], l.Circuit.Units[o.Gate.Qubits[1]]
+					peer := b
+					if s.half == 1 {
+						peer = a
+					}
+					// The rendezvous fires from the first half once the peer
+					// waits at the matching half.
+					if s.half == 1 || pc[peer] >= len(procs[peer]) || procs[peer][pc[peer]].op != s.op {
+						break run
+					}
+					pc[peer]++
+					fired = append(fired, o.Gate)
+				default:
+					for _, q := range o.Gate.Qubits {
+						if l.Circuit.Units[q] != u {
+							return steps, fmt.Errorf("quantum: %s: unit %d acts on wire %d of unit %d", c.Decl, u, q, l.Circuit.Units[q])
+						}
+					}
+					if cond := o.Gate.Cond; cond != nil && !held[u][cond.Bit] {
+						return steps, fmt.Errorf("quantum: %s: unit %d tests bit %d before it holds it", c.Decl, u, cond.Bit)
+					}
+					if o.Gate.Name == "measure" {
+						held[u][o.Gate.Bit] = true
+					}
+					fired = append(fired, o.Gate)
+				}
+				pc[u]++
+				steps++
+				progress = true
+			}
+		}
+	}
+	for u := range units {
+		if pc[u] < len(procs[u]) {
+			o := l.Ops[procs[u][pc[u]].op]
+			what := o.Gate.Name
+			if o.Send >= 0 {
+				what = fmt.Sprintf("message of bit %d", o.Send)
+			}
+			return steps, fmt.Errorf("quantum: %s: the network deadlocks with unit %d waiting at its %s", c.Decl, u, what)
+		}
+	}
+	perWire := func(gs []Gate) map[int][]string {
+		out := map[int][]string{}
+		for _, g := range gs {
+			for _, q := range g.Qubits {
+				out[q] = append(out[q], gateKey(g))
+			}
+		}
+		return out
+	}
+	got, want := perWire(fired), perWire(l.Circuit.Gates)
+	for q, w := range want {
+		if !slices.Equal(got[q], w) {
+			return steps, fmt.Errorf("quantum: %s: the network applies %v to wire %d, the lowered circuit %v", c.Decl, got[q], q, w)
+		}
+	}
+	return steps, nil
+}

@@ -33,40 +33,62 @@ func expandRegions(fn *Function) {
 		if !expand {
 			continue
 		}
-		out := make([]Inst, 0, len(b.Insts)+6)
-		for _, inst := range b.Insts {
-			if inst.Op != OpFreeTop {
-				out = append(out, inst)
-				continue
-			}
-			arr := inst.A
-			n, w, end, m, blk, t := fresh(), fresh(), fresh(), fresh(), fresh(), fresh()
-			out = append(out,
-				Inst{Op: OpLoad, Dst: n, A: arr, B: immediate(^uint64(0))},
-				Inst{Op: OpShl, Dst: w, A: n, B: immediate(3)},
-				Inst{Op: OpAdd, Dst: end, A: arr, B: w},
-				Inst{Op: OpHeapMark, Dst: m},
-				Inst{Op: OpSub, Dst: blk, A: arr, B: immediate(8)},
-				Inst{Op: OpSelect, Cmp: CondEq, Dst: t, A: end, B: m, C: blk, D: m},
-				Inst{Op: OpHeapReset, A: t},
-			)
-		}
-		b.Insts = out
+		b.Insts = expandFreeTops(b.Insts, fresh)
 	}
+}
+
+// expandFreeTops returns insts with each OpFreeTop replaced by its
+// expansion (expandRegions), defining the registers fresh returns. The
+// value graph builds OpFreeTop as this expansion (vgBuilder.evaluate), so
+// the regions stage changes nothing there.
+func expandFreeTops(insts []Inst, fresh func() Value) []Inst {
+	out := make([]Inst, 0, len(insts)+6)
+	for _, inst := range insts {
+		if inst.Op != OpFreeTop {
+			out = append(out, inst)
+			continue
+		}
+		arr := inst.A
+		n, w, end, m, blk, t := fresh(), fresh(), fresh(), fresh(), fresh(), fresh()
+		out = append(out,
+			Inst{Op: OpLoad, Dst: n, A: arr, B: immediate(^uint64(0))},
+			Inst{Op: OpShl, Dst: w, A: n, B: immediate(3)},
+			Inst{Op: OpAdd, Dst: end, A: arr, B: w},
+			Inst{Op: OpHeapMark, Dst: m},
+			Inst{Op: OpSub, Dst: blk, A: arr, B: immediate(8)},
+			Inst{Op: OpSelect, Cmp: CondEq, Dst: t, A: end, B: m, C: blk, D: m},
+			Inst{Op: OpHeapReset, A: t},
+		)
+	}
+	return out
 }
 
 // instPos is an instruction position: block and index, len(Insts) being
 // the terminator.
 type instPos struct{ b, i int }
 
+// regionExitToken is the token of the region inst ends: an OpRegionExit's
+// operand, or the mark an evacuation (isRegionEvacuation) is passed.
+func regionExitToken(inst *Inst) (Value, bool) {
+	switch {
+	case inst.Op == OpRegionExit:
+		return inst.A, true
+	case isRegionEvacuation(inst):
+		return inst.Args[1], true
+	}
+	return Value{}, false
+}
+
 // verifyRegions checks the MIR region discipline and returns the number
 // of regions checked:
 //
-//  1. every OpRegionExit releases the token of an OpRegionEnter, and region
-//     tokens are used by nothing else;
+//  1. every region exit (an OpRegionExit, or an evacuation call, whose
+//     second argument is the token) releases the token of an
+//     OpRegionEnter, and region tokens are used by nothing else;
 //  2. no value whose origins include an allocation made inside a region
 //     (dominated by its enter, not dominated by its exit) is used after the
-//     exit;
+//     exit — an evacuation's result is a copy outside the region (its
+//     origin is unknown, originsOf);
 //  3. no value whose origins include an array released by OpFreeTop is
 //     used after the release;
 //  4. no store puts a value allocated inside a region into an object that
@@ -85,12 +107,12 @@ func verifyRegions(fn *Function, sums map[string]*modRef) (int, error) {
 	for bi := range fn.Blocks {
 		for ii := range fn.Blocks[bi].Insts {
 			inst := &fn.Blocks[bi].Insts[ii]
-			switch inst.Op {
-			case OpRegionEnter:
+			switch {
+			case inst.Op == OpRegionEnter:
 				enters[inst.Dst.ID] = instPos{bi, ii}
-			case OpRegionExit:
+			case inst.Op == OpRegionExit, isRegionEvacuation(inst):
 				exits = append(exits, instPos{bi, ii})
-			case OpFreeTop:
+			case inst.Op == OpFreeTop:
 				frees = append(frees, instPos{bi, ii})
 			}
 		}
@@ -108,14 +130,16 @@ func verifyRegions(fn *Function, sums map[string]*modRef) (int, error) {
 		b := &fn.Blocks[bi]
 		for ii := range b.Insts {
 			inst := &b.Insts[ii]
-			if inst.Op == OpRegionExit {
-				if _, ok := enters[inst.A.ID]; !ok {
-					return 0, fail(instPos{bi, ii}, "region exit of v%d, which no region enter defines", inst.A.ID)
+			if token, ok := regionExitToken(inst); ok {
+				if _, ok := enters[token.ID]; token.Kind != VReg || !ok {
+					return 0, fail(instPos{bi, ii}, "region exit of %v, which no region enter defines", token)
 				}
-				continue
+				if inst.Op == OpRegionExit {
+					continue
+				}
 			}
 			forEachUse(inst, func(v *Value) {
-				if _, ok := enters[v.ID]; v.Kind == VReg && ok && bad == nil {
+				if _, ok := enters[v.ID]; v.Kind == VReg && ok && bad == nil && !(isRegionEvacuation(inst) && v == &inst.Args[1]) {
 					bad = fail(instPos{bi, ii}, "region token v%d used by %s", v.ID, inst.Op)
 				}
 			})
@@ -219,7 +243,8 @@ func verifyRegions(fn *Function, sums map[string]*modRef) (int, error) {
 		if !c.reachable(x.b) {
 			continue
 		}
-		token := fn.Blocks[x.b].Insts[x.i].A.ID
+		tokenValue, _ := regionExitToken(&fn.Blocks[x.b].Insts[x.i])
+		token := tokenValue.ID
 		e := enters[token]
 		inside := newBitset(o.count)
 		for origin, a := range allocAt {

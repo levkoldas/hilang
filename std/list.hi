@@ -119,33 +119,43 @@ module std::list where
       | Cons x rest => (match ys with
         | Nil => false
         | Cons y more => if eq x y then eq rest more else false)
+    theorem eq_refl := by { induction x; have (Eq.eq_refl e x.1) }
+    theorem eq_symm := by { induction x y; cases y; have (Eq.eq_symm e x.1 y.1); have (ih y.2) }
+    theorem eq_trans := by { induction x y z; cases y; cases z; have (Eq.eq_trans e x.1 y.1 z.1); have (ih y.2 z.2) }
 
   /// Function composition: compose f g x = f (g x).
   total fn compose (f : b -> c) (g : a -> b) (x : a) : c = f (g x)
 
-  // Laws, proved by induction on the list.
-  theorem append_nil (xs : List Int) : append xs Nil = xs := by { induction xs }
-  theorem append_assoc (xs : List Int) (ys : List Int) (zs : List Int) : append (append xs ys) zs = append xs (append ys zs) := by { induction xs }
-  theorem length_append (xs : List Int) (ys : List Int) : length (append xs ys) = length xs + length ys := by { induction xs }
-  @[law] theorem map_fusion (f : Int -> Int) (g : Int -> Int) (xs : List Int) : map f (map g xs) = map (compose f g) xs := by { induction xs }
+  // Laws, for every element type, proved by induction on the list.
+  theorem append_nil (xs : List a) : append xs Nil = xs := by { induction xs }
+  theorem append_assoc (xs : List a) (ys : List a) (zs : List a) : append (append xs ys) zs = append xs (append ys zs) := by { induction xs }
+  theorem length_append (xs : List a) (ys : List a) : length (append xs ys) = length xs + length ys := by { induction xs }
+  theorem map_append (f : a -> b) (xs : List a) (ys : List a) : map f (append xs ys) = append (map f xs) (map f ys) := by { induction xs }
+  theorem length_map (f : a -> b) (xs : List a) : length (map f xs) = length xs := by { induction xs }
+  theorem foldr_append (f : a -> b -> b) (z : b) (xs : List a) (ys : List a) : foldr f z (append xs ys) = foldr f (foldr f z ys) xs := by { induction xs }
+  theorem filter_append (p : a -> Bool) (xs : List a) (ys : List a) : filter p (append xs ys) = append (filter p xs) (filter p ys) := by { induction xs }
+  @[law] theorem map_fusion (f : b -> c) (g : a -> b) (xs : List a) : map f (map g xs) = map (compose f g) xs := by { induction xs }
 
-  /// How many times z occurs in xs.
-  total fn occurrences (z : Int) (xs : List Int) : Int
+  /// How many elements of xs equal z.
+  total fn occurrences [e : Eq a] (z : a) (xs : List a) : Int
     = match xs with
       | Nil => 0
-      | Cons y ys => (if y = z then 1 else 0) + occurrences z ys
+      | Cons y ys => (if eq y z then 1 else 0) + occurrences z ys
 
   /// Whether xs is in non-decreasing order.
-  total fn isSorted (xs : List Int) : Bool
+  total fn isSorted [o : Ord a] (xs : List a) : Bool
     = match xs with
       | Nil => true
       | Cons y ys => (match ys with
         | Nil => true
-        | Cons z zs => if y ≤ z then isSorted ys else false)
+        | Cons z zs => if le y z then isSorted ys else false)
 
-  // Insertion sort (at Int) permutes its input and orders it.
-  theorem occurrences_insert (z : Int) (x : Int) (xs : List Int) : occurrences z (insertSorted ordInt x xs) = occurrences z (Cons x Nil) + occurrences z xs := by { induction xs }
-  theorem sort_permutes (z : Int) (xs : List Int) : occurrences z (sort ordInt xs) = occurrences z xs := by { induction xs; simp occurrences_insert }
-  theorem sorted_insert (x : Int) (xs : List Int) : isSorted (insertSorted ordInt x xs) = isSorted xs := by { induction xs }
-  theorem sort_sorted (xs : List Int) : isSorted (sort ordInt xs) = true := by { induction xs; simp sorted_insert }
+  // Insertion sort permutes its input for every equality and order, and
+  // orders it for every lawful order: the laws le_total and le_trans of
+  // Ord are all the proof needs.
+  theorem occurrences_insert [e : Eq a] [o : Ord a] (z : a) (x : a) (xs : List a) : occurrences e z (insertSorted o x xs) = occurrences e z (Cons x Nil) + occurrences e z xs := by { induction xs }
+  theorem sort_permutes [e : Eq a] [o : Ord a] (z : a) (xs : List a) : occurrences e z (sort o xs) = occurrences e z xs := by { induction xs; simp occurrences_insert }
+  theorem sorted_insert_after [o : Ord a] (x : a) (y : a) (ys : List a) (h : {p : Prop | le x y = false}) (ih : {p : Prop | isSorted o (insertSorted o x ys) = isSorted o ys}) : isSorted o (Cons y (insertSorted o x ys)) = isSorted o (Cons y ys) := by { cases ys; have (Ord.le_total o x y); have (Ord.le_trans o y x ys.1) }
+  theorem sorted_insert [o : Ord a] (x : a) (xs : List a) : isSorted o (insertSorted o x xs) = isSorted o xs := by { induction xs; have (sorted_insert_after o x xs.1 xs.2) }
+  theorem sort_sorted [o : Ord a] (xs : List a) : isSorted o (sort o xs) = true := by { induction xs; simp sorted_insert }
 

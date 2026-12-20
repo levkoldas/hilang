@@ -207,7 +207,7 @@ type image struct {
 
 // wasmImage compiles the module for wasm32 and validates the module.
 func wasmImage(v *domains.View) (image, error) {
-	mod, err := lambda.Emit(v.Data, backend.WASM32)
+	mod, err := lambda.Emit(v, backend.WASM32)
 	if err != nil {
 		return image{}, err
 	}
@@ -221,7 +221,7 @@ func wasmImage(v *domains.View) (image, error) {
 
 // bpfImage compiles the module for eBPF and verifies the program.
 func bpfImage(v *domains.View) (image, error) {
-	text, err := lambda.Emit(v.Data, backend.BPF)
+	text, err := lambda.Emit(v, backend.BPF)
 	if err != nil {
 		return image{}, err
 	}

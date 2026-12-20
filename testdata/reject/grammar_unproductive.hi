@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-grammar line=7 message="loops: nonterminal L derives no string"
 /// L only derives itself: grammar-typecheck rejects the unproductive
 /// nonterminal.
 module example::grammar_unproductive where

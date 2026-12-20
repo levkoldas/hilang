@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quant line=16 message="goal: dense layer 1 accumulates up to 250000, which needs more than the 16-bit accumulator"
 module example::quant_overflow where
   @[open] import std::list
   @[open] import std::nn

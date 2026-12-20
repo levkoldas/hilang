@@ -1,4 +1,4 @@
-// Package link is HILANG's linker (IMPLEMENTATION §23.2): it reads ELF64
+// Package link is HILANG's linker (implementation.md §23.2): it reads ELF64
 // relocatable objects — one per separately compiled module — and links
 // them into one executable. Its design follows mold: one pass collects the
 // input sections into output sections by name, a second resolves every
@@ -33,8 +33,20 @@ const (
 	SHTSymTab   = 2
 	SHTStrTab   = 3
 	SHTRela     = 4
-	SHTNote     = 7
-	SHTNoBits   = 8
+	// SHTRel is SHT_REL: relocations without addends, which the eBPF
+	// ABI uses (libbpf reads no other kind).
+	SHTRel    = 9
+	SHTNote   = 7
+	SHTNoBits = 8
+	// SHTInitArray, SHTFiniArray and SHTPreinitArray hold the addresses
+	// of a foreign object's constructors and destructors (crt.go in
+	// internal/codegen runs the constructors).
+	SHTInitArray    = 14
+	SHTFiniArray    = 15
+	SHTPreinitArray = 16
+	shtGroup        = 17
+	// shtX86Unwind is SHT_X86_64_UNWIND, the type clang gives .eh_frame.
+	shtX86Unwind = 0x70000001
 
 	SHFWrite     = 0x1
 	SHFAlloc     = 0x2
@@ -42,23 +54,30 @@ const (
 	SHFMerge     = 0x10
 	SHFStrings   = 0x20
 	SHFInfoLink  = 0x40
+	shfGroup     = 0x200
+	SHFTLS       = 0x400
 	shnUndef     = 0
 	shnAbs       = 0xfff1
+	shnCommon    = 0xfff2
 	STTNoType    = 0
 	STTObject    = 1
 	STTFunc      = 2
 	STTSection   = 3
 	STTFile      = 4
+	STTTLS       = 6
 	stbLocal     = 0
 	stbGlobal    = 1
+	stbWeak      = 2
 	ehdrSize     = 64
 	phdrSize     = 56
 	shdrSize     = 64
 	symSize      = 24
 	relaSize     = 24
+	relSize      = 16
 	ptLoad       = 1
 	ptNote       = 4
 	ptPhdr       = 6
+	ptTLS        = 7
 	ptGNUEHFrame = 0x6474e550
 	ptGNUStack   = 0x6474e551
 	ptGNUProp    = 0x6474e553
@@ -81,6 +100,9 @@ type Section struct {
 	Align   uint64
 	EntSize uint64
 	Relocs  []Reloc
+	// Rel writes Relocs as SHT_REL entries (.rel<name>) without addends:
+	// the addend is in the relocated bytes (the eBPF ABI).
+	Rel bool
 }
 
 func (s *Section) size() uint64 {
@@ -91,13 +113,15 @@ func (s *Section) size() uint64 {
 }
 
 // Symbol is an ELF symbol. Section is an index into Object.Sections, Undef
-// or Abs.
+// or Abs. A global symbol may be weak: a weak definition yields to a
+// strong one, and an undefined weak symbol nothing defines is 0.
 type Symbol struct {
 	Name    string
 	Section int
 	Value   uint64
 	Size    uint64
 	Global  bool
+	Weak    bool
 	Type    byte
 }
 
@@ -117,6 +141,10 @@ type Object struct {
 	Machine uint16
 	OSABI   byte
 	Flags   uint32
+	// Groups maps each section that belongs to a COMDAT group to the
+	// group's signature; the linker keeps the first group of each
+	// signature and discards the others' sections.
+	Groups map[int]string
 	// Sections and Symbols are in file order.
 	Sections []*Section
 	Symbols  []Symbol
@@ -314,23 +342,35 @@ func (o *Object) Write() ([]byte, error) {
 		if len(s.Relocs) == 0 {
 			continue
 		}
-		blob := make([]byte, relaSize*len(s.Relocs))
+		size, typ, prefix := relaSize, uint32(SHTRela), ".rela"
+		if s.Rel {
+			size, typ, prefix = relSize, SHTRel, ".rel"
+		}
+		blob := make([]byte, size*len(s.Relocs))
 		for k, r := range s.Relocs {
 			if r.Symbol < 0 || r.Symbol >= len(o.Symbols) {
 				return nil, fmt.Errorf("link: %s: relocation against symbol %d of %d", s.Name, r.Symbol, len(o.Symbols))
 			}
-			le.PutUint64(blob[k*relaSize:], r.Offset)
-			le.PutUint64(blob[k*relaSize+8:], uint64(newIndex[r.Symbol])<<32|uint64(r.Type))
-			le.PutUint64(blob[k*relaSize+16:], uint64(r.Addend))
+			if s.Rel && r.Addend != 0 {
+				return nil, fmt.Errorf("link: %s: an SHT_REL relocation has no addend", s.Name)
+			}
+			le.PutUint64(blob[k*size:], r.Offset)
+			le.PutUint64(blob[k*size+8:], uint64(newIndex[r.Symbol])<<32|uint64(r.Type))
+			if !s.Rel {
+				le.PutUint64(blob[k*size+16:], uint64(r.Addend))
+			}
 		}
-		secs = append(secs, outSect{name: shstr.add(".rela" + s.Name), typ: SHTRela, flags: SHFInfoLink,
-			size: uint64(len(blob)), align: 8, entsize: relaSize, link: symtabIndex, info: uint32(i + 1), data: blob})
+		secs = append(secs, outSect{name: shstr.add(prefix + s.Name), typ: typ, flags: SHFInfoLink,
+			size: uint64(len(blob)), align: 8, entsize: uint64(size), link: symtabIndex, info: uint32(i + 1), data: blob})
 	}
 	symtab := make([]byte, symSize*(len(order)+1))
 	for n, i := range order {
 		s := o.Symbols[i]
 		bind := byte(stbLocal)
-		if s.Global {
+		switch {
+		case s.Weak:
+			bind = stbWeak
+		case s.Global:
 			bind = stbGlobal
 		}
 		var shndx uint16

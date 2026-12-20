@@ -40,23 +40,20 @@ func Tag(v *domains.View) (*core.ModuleData, []Tagged, error) {
 	var chosen []Tagged
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		args, ok := attr(d, "layout")
-		if !ok || !slices.Contains(args, "tagged") {
+		args, ok := d.Attr("layout")
+		if !ok || args[0] != "tagged" {
 			continue
 		}
-		if d.Kind != "data" {
-			return nil, nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[layout(tagged)] applies to data and structure declarations", d.Name)
-		}
-		if _, has := attr(d, "repr"); has {
+		if d.HasAttr("repr") {
 			continue
 		}
 		var candidates []string
 		if sentinelShape(d) {
 			for _, n := range sentinelCandidates {
-				candidates = append(candidates, "repr(sentinel, "+strconv.FormatInt(n, 10)+")")
+				candidates = append(candidates, core.FormatAttr("repr", "sentinel", strconv.FormatInt(n, 10)))
 			}
 		}
-		candidates = append(candidates, "repr(packed, 64)")
+		candidates = append(candidates, core.FormatAttr("repr", "packed", "64"))
 		var lastErr error
 		picked := ""
 		for _, c := range candidates {

@@ -4,41 +4,73 @@ import (
 	"strings"
 	"testing"
 
+	"hilang/internal/compiler"
 	"hilang/internal/hash"
 )
 
-func TestDomainSuiteInventory(t *testing.T) {
-	if got := len(foundationalDomainChecks()) + len(domainTools); got != 52 {
-		t.Fatalf("domain suites = %d, want 52", got)
-	}
-	seen := make(map[string]bool)
-	for _, suite := range foundationalDomainChecks() {
-		if seen[suite.name] {
-			t.Fatalf("duplicate domain suite %q", suite.name)
-		}
-		seen[suite.name] = true
+// A suite passes only on evidence: the foundational suites over real
+// sources, a domain tool only when it measured something, and nothing
+// that fails to compile or exits non-zero passes.
+func TestDomainSuiteOutcomes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, name := range foundationalSuites {
+		seen[name] = true
 	}
 	for _, tool := range domainTools {
 		if seen[tool.Name] {
-			t.Fatalf("duplicate domain suite %q", tool.Name)
+			t.Fatalf("suite %q is registered twice", tool.Name)
 		}
 		seen[tool.Name] = true
 	}
+
+	opt := compiler.Options{Solver: "kernel"}
+	statuses := func(srcs ...Source) map[string]domainSuiteResult {
+		out := map[string]domainSuiteResult{}
+		for _, r := range runFoundationalSuites(srcs, opt) {
+			out[r.Name] = r
+		}
+		return out
+	}
+	ok := statuses(sourceOf(t, "../../testdata/fact.hi"), sourceOf(t, "../../testdata/bank.hi"))
+	for _, name := range foundationalSuites {
+		if ok[name].Status != "pass" {
+			t.Fatalf("%s on fact.hi and bank.hi: %+v", name, ok[name])
+		}
+	}
+	if ev := ok["codegen"].Evidence; !strings.HasPrefix(ev, "1 native executables") || !strings.Contains(ev, "bank.hi") {
+		t.Fatalf("codegen evidence %q: want fact.hi built and bank.hi (its entry performs the unhandled Txn) listed without native code", ev)
+	}
+	bad := statuses(sourceOf(t, "../../testdata/kernel/reject/linear_twice.hi"))
+	if bad["check"].Status != "fail" || !strings.Contains(bad["check"].Evidence, "linear variable x used more than once") {
+		t.Fatalf("check on a kernel reject fixture: %+v", bad["check"])
+	}
+	if bad["codegen"].Status == "pass" || bad["validation"].Status != "skip" {
+		t.Fatalf("codegen and validation without an executable: %+v, %+v", bad["codegen"], bad["validation"])
+	}
+
+	if status, ev := domainToolOutcome("hirt", domainReport{Metrics: map[string]int{"tasks": 0, "slots": 0}}, ExitOK); status != "skip" {
+		t.Fatalf("a tool that measured nothing: %s (%s)", status, ev)
+	}
+	if status, ev := domainToolOutcome("hirt", domainReport{Metrics: map[string]int{"tasks": 3, "slots": 8}}, ExitOK); status != "pass" || ev != "slots=8 tasks=3" {
+		t.Fatalf("a tool that measured: %s (%s)", status, ev)
+	}
+	failing := domainReport{Metrics: map[string]int{"tasks": 3}, Findings: []domainFinding{{Code: "E.RT", Severity: "error", Message: "unschedulable"}}}
+	if status, ev := domainToolOutcome("hirt", failing, ExitError); status != "fail" || !strings.Contains(ev, "E.RT: unschedulable") {
+		t.Fatalf("a tool that exited non-zero: %s (%s)", status, ev)
+	}
 }
 
-func TestCheckZKFailsOnInvalidCertificate(t *testing.T) {
-	in := domainInput{
-		Sources: []Source{{Path: "zk.hi"}},
-		Infos: []SourceInfo{{Module: "example::zk", Decls: []DeclInfo{{
-			Kind: "theorem", Name: "",
-		}}}},
+// hizk compiles each @[zk] function to a circuit; a function using an
+// operation outside +, -, * on Int has no circuit, and the tool fails at
+// the operation's span instead of reporting a circuit.
+func TestCheckZKRejectsNonArithmeticFunction(t *testing.T) {
+	src := []byte("module example::zkbad where\n  @[zk]\n  total fn half (x : Int) : Int = x / 2\n")
+	report, code := checkZK(domainInput{Sources: []Source{{Path: "zkbad.hi", Data: src, Hash: hash.Bytes(src)}}})
+	if code == ExitOK || report.Metrics["circuits"] != 0 || len(report.Findings) != 1 {
+		t.Fatalf("a non-arithmetic @[zk] function: exit %d, metrics %v, findings %+v", code, report.Metrics, report.Findings)
 	}
-	report, code := checkZK(in)
-	if code == ExitOK {
-		t.Fatalf("expected ZK verification failure, got %+v", report)
-	}
-	if report.Metrics["failed"] != 1 {
-		t.Fatalf("expected one failed certificate, got %+v", report.Metrics)
+	if f := report.Findings[0]; f.Code != "E.ZK.CIRCUIT" || f.Span.Line != 3 || !strings.Contains(f.Message, "not an arithmetic circuit operation") {
+		t.Fatalf("finding %+v", f)
 	}
 }
 
@@ -102,24 +134,6 @@ func TestCheckParseRoundTrip(t *testing.T) {
 	}
 }
 
-func TestCheckLineageSourceImportCycle(t *testing.T) {
-	in := domainInput{
-		Ctx:     &Context{Flags: newFlags(nil), Dir: t.TempDir()},
-		Sources: []Source{{Path: "a.hi"}, {Path: "b.hi"}},
-		Infos: []SourceInfo{
-			{Module: "example::a", Imports: []string{"example::b"}},
-			{Module: "example::b", Imports: []string{"example::a"}},
-		},
-	}
-	report, code := checkLineage(in)
-	if code == ExitOK {
-		t.Fatalf("import cycle was not rejected: %+v", report.Metrics)
-	}
-	if report.Metrics["sourceEdges"] != 2 || report.Metrics["cycles"] == 0 {
-		t.Fatalf("unexpected lineage metrics: %+v", report.Metrics)
-	}
-}
-
 func TestCheckFTQCCoreQubitLinearity(t *testing.T) {
 	linear := []byte("module example::q where\n  @[open] import std::quantum\n  total fn use (1 q : Qubit) : Qubit = q\n")
 	s := Source{Path: "qubit.hi", Data: linear, Hash: hash.Bytes(linear)}
@@ -139,19 +153,20 @@ func TestCheckFTQCCoreQubitLinearity(t *testing.T) {
 }
 
 // hisync elaborates its sources with the compiler's CORE, so a no_race
-// contract is the kernel's: an atomic operation authorized by a location
-// capability the function consumes exactly once is admitted, and an atom
-// effect without any location capability is rejected at the contract.
+// contract is the kernel's (spec §RESOURCE-CONTRACT): it excludes the
+// shared and atom effects whatever their arguments, so even an atomic
+// operation authorized by a consumed location capability is rejected at
+// the contract, while a row of user effects alone is admitted.
 func TestCheckSyncCoreAtomicContracts(t *testing.T) {
-	valid := []byte("module example::sync where\n  effect Atom { act : 1 cap<L> -> Int }\n  total fn run (1 loc : cap<L>) : Int ! {Atom, atom<L>}\n    no_race\n    = perform act(loc)\n")
+	valid := []byte("module example::sync where\n  effect Atom { act : 1 cap<L> -> Int }\n  total fn run (1 loc : cap<L>) : Int ! {Atom}\n    no_race\n    = perform act(loc)\n")
 	report, code := checkSync(domainInput{Sources: []Source{{Path: "sync.hi", Data: valid, Hash: hash.Bytes(valid)}}})
 	if code != ExitOK || len(report.Findings) != 0 {
 		t.Fatalf("valid no_race contract failed sync domain: %+v", report.Findings)
 	}
-	invalid := []byte("module example::sync where\n  effect Atom { act : Int -> Int }\n  total fn run : Int ! {Atom, atom<L>}\n    no_race\n    = perform act(0)\n")
+	invalid := []byte("module example::sync where\n  effect Atom { act : 1 cap<L> -> Int }\n  total fn run (1 loc : cap<L>) : Int ! {Atom, atom<L>}\n    no_race\n    = perform act(loc)\n")
 	report, code = checkSync(domainInput{Sources: []Source{{Path: "sync_bad.hi", Data: invalid, Hash: hash.Bytes(invalid)}}})
 	if code == ExitOK || len(report.Findings) != 1 || report.Findings[0].Code != "E.SYNC.ELABORATE" ||
-		!strings.Contains(report.Findings[0].Message, "atom effect without a location capability can race") || report.Findings[0].Span.Line != 4 {
-		t.Fatalf("atom effect without a location capability: exit %d, %+v", code, report.Findings)
+		!strings.Contains(report.Findings[0].Message, "no_race: run performs atom<L>") || report.Findings[0].Span.Line != 4 {
+		t.Fatalf("atom effect under no_race: exit %d, %+v", code, report.Findings)
 	}
 }

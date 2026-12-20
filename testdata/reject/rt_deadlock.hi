@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-rt line=7 message="sensors: the dataflow graph deadlocks after [adc adc]"
 module example::rt_deadlock where
   @[open] import std::rt
 

@@ -1,0 +1,4 @@
+// expect-error: E.CHECK kernel-code=core-type line=4 message="termination of up not proved: n: the call up (n + 1) does not decrease n: 1 + n < n"
+module kernel::termination_growing where
+  // The recursive call grows its argument: no measure decreases.
+  total fn up (n : Nat) : Nat = if n ≡ 100 then 0 else up (n + 1)

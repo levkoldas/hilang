@@ -1,0 +1,47 @@
+/// Class-constrained polymorphism, resolved by elaboration and
+/// monomorphized: anonymous (`[Size a]`) and named (`[m : Measure a]`)
+/// instance binders, two instances per class, a superclass whose methods
+/// a constrained function reaches through the subclass instance, a
+/// default method, an instance with its own constraint resolved at
+/// nested types, and a constrained function calling another. No
+/// dictionary exists at run time.
+module example::classes_constrained where
+
+  class Size (a : Type) where
+    size : a -> Int
+
+  class Measure (a : Type) extends Size a where
+    weight : a -> Int
+    weight x = size x * 2
+
+  instance : Size Int where
+    size x = x
+
+  instance : Size Bool where
+    size b = if b then 1 else 0
+
+  instance : Measure Int where
+    weight x = size x * 3
+
+  instance : Measure Bool where {}
+
+  data Box (a : Type) where
+    MkBox : a -> Box a
+
+  instance [Size a] : Size (Box a) where
+    size b = match b with
+      | MkBox x => size x + 10
+
+  total fn sizes
+      [Size a]
+      (x : a)
+      (y : a)
+      : Int
+    = size x + size y
+
+  total fn heft {a : Type} [m : Measure a] (x : a) : Int = size x + weight x
+
+  total fn boxed [Size a] (x : a) : Int = sizes (MkBox x) (MkBox x)
+
+  total fn main : Int =
+    sizes 40 1 + sizes true false + heft 2 + heft true + boxed 3 + size (MkBox (MkBox 5))

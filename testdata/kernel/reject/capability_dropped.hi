@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="linear parameter loc used 0 times (expected exactly once)"
+module kernel::capability_dropped where
+  // A capability must be consumed exactly once: it is never dropped
+  // implicitly.
+  effect Atom { act : 1 cap<L> -> Int }
+  total fn run (1 loc : cap<L>) : Int ! {Atom, atom<L>} = 0

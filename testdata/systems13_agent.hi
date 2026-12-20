@@ -51,4 +51,12 @@ module example::systems13_agent where
   @[learned(42)]
   theorem add_monotone (a : Int) (b : Int) (c : Int) (h : {p : Prop | a ≤ b}) : a + c ≤ b + c := by { omega }
 
+  /// A Verina-format task (verina-suite): the contracts are the
+  /// specification, the body the implementation, the kernel's
+  /// certificates the proof.
+  @[verina]
+  total fn clampLow (x : Int) (lo : Int) : Int
+    ensures result ≥ lo
+    = if x < lo then lo else x
+
   fn main : Int = 0

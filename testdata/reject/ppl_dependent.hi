@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=6 message="weather: rain and wet are not independent given its conditions"
 module example::ppl_dependent where
   @[open] import std::dist
 

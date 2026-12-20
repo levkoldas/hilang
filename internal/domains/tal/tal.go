@@ -52,6 +52,9 @@ type Code struct {
 	// pointer and limit when it allocates): every function may update
 	// them, none saves them.
 	Globals []string
+	// Refused is the number of optimization changes the backend refused
+	// compiling the module (backend.Report.ChangesRefused).
+	Refused int
 }
 
 // Compile emits the module for x86-64 (baseline CPU, the given
@@ -67,7 +70,7 @@ func Compile(md *core.ModuleData, opt int) (Code, error) {
 	}
 	engine := query.NewEngine(store)
 	backend.RegisterQueries(engine)
-	obj, _, err := backend.Emit(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: backend.X86_64, CPU: features, Opt: opt}, engine)
+	obj, rep, err := backend.Emit(*md, hash.Bytes(core.Encode(*md)), backend.Options{Target: backend.X86_64, CPU: features, Opt: opt}, engine)
 	if err != nil {
 		return Code{}, err
 	}
@@ -76,7 +79,7 @@ func Compile(md *core.ModuleData, opt int) (Code, error) {
 		return Code{}, err
 	}
 	entries := map[string]bool{}
-	code := Code{Text: obj.Text}
+	code := Code{Text: obj.Text, Refused: rep.ChangesRefused}
 	for _, f := range obj.Funcs {
 		entries[f.Name] = f.Entry
 		if f.Heap && code.Globals == nil {

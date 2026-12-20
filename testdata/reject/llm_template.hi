@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-llm line=11 message="extractor: hole n of ask takes an Int, the fill gives text"
 module example::llm_template where
   @[open] import std::llm
 

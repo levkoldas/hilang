@@ -14,17 +14,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"hilang/internal/backend"
 	"hilang/internal/cbor"
 	"hilang/internal/cert"
+	"hilang/internal/codegen"
 	"hilang/internal/core"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 	"hilang/internal/pass"
 	"hilang/internal/passes"
 	"hilang/internal/query"
-	"hilang/internal/syntax"
 	"hilang/pkg/manifest"
 )
 
@@ -45,7 +46,8 @@ type Report struct {
 }
 
 // Compile compiles src according to opt. It returns the emitted artifact and
-// the report in the same deterministic order as the pipeline stages.
+// the report in the same deterministic order as the pipeline stages. It is
+// Frontend followed by Backend.
 func Compile(src []byte, opt Options) ([]byte, Report, error) {
 	cfg, err := normalizeOptions(opt)
 	if err != nil {
@@ -58,61 +60,44 @@ func Compile(src []byte, opt Options) ([]byte, Report, error) {
 // compile is Compile under the normalized configuration cfg; opt supplies
 // the source path and provenance.
 func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
+	p, rep, err := frontend(src, cfg, opt)
+	if err != nil {
+		return nil, rep, err
+	}
+	return p.backend(cfg, opt)
+}
+
+// backend compiles p under the normalized configuration cfg, whose front
+// end is p's; opt supplies the provenance.
+func (p *Program) backend(cfg config, opt Options) ([]byte, Report, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var rep Report
-	source := hash.Bytes(src)
-	loc := newLocator(opt.SourcePath, src, source)
-	file, err := syntax.Parse(src, source)
-	if err != nil {
-		return fail(&rep, loc, "E.SYNTAX", err)
-	}
-	surfaceHash, err := syntax.ContentHash(file)
-	if err != nil {
-		return fail(&rep, loc, "E.SYNTAX", err)
-	}
-
-	// Contract monitors are produced from the parsed declarations before core
-	// elaboration, so the implementation is always compiled against them.
-	var monitors monitorSet
-	if cfg.compileContracts {
-		monitors = buildMonitors(file)
-	}
-
-	coreModule, err := core.ElaborateParsed(file, cfg.resolver(loc))
-	if err != nil {
-		return fail(&rep, loc, "E.ELABORATE", err)
-	}
-	passContext := &pass.Context{}
-	coreData, err := passContext.CheckCore(coreModule)
-	if err != nil {
-		return fail(&rep, loc, "E.CHECK", err)
-	}
-	seal := coreData.InterfaceSeal()
+	source, surfaceHash, loc, coreModule, seal := p.source, p.surfaceHash, p.loc, p.coreModule, p.seal
+	passContext := p.ctx
 	// Native code has no handlers: they are compiled away first, and an
 	// operation the entry performs that no handler handles is an error
 	// (unless its effect is native: std::io's Io), reported before any
 	// pass runs, as is an entry the entry ABI cannot call.
 	nativeArtifact := cfg.emit == "elf" || cfg.emit == "obj" || cfg.emit == "asm" || cfg.emit == "llvm" || cfg.image != ""
 	if nativeArtifact {
-		if _, err := lowerEffectsFor(coreData); err != nil {
+		if err := p.effectsError(); err != nil {
 			return fail(&rep, loc, effectsCode(err), err)
 		}
 		if !cfg.library {
-			if err := checkEntry(coreData); err != nil {
+			if err := p.entryError(); err != nil {
 				return fail(&rep, loc, "E.ENTRY", err)
 			}
 		}
 	}
-	semanticMetadata := collectSemanticMetadata(coreData)
-	solverDiags, err := crossCheck(cfg.solver, cfg.strict, coreData.Obligations)
+	semanticMetadata := p.semantics
+	solverDiags, err := p.solverCheck()
 	rep.Diagnostics = append(rep.Diagnostics, solverDiags...)
 	if err != nil {
 		return fail(&rep, loc, "E.SOLVER", err)
 	}
-	for _, d := range coreData.Diagnostics {
-		rep.Diagnostics = append(rep.Diagnostics, diagnosticLine("warning", "W.CORE", d.Message,
-			loc.span(d.Span), fact("kernel-code", d.Code)))
-	}
-	rep.Obligations, rep.ProofsErased = len(coreData.Obligations), int(coreData.ProofsErased)
+	rep.Diagnostics = append(rep.Diagnostics, p.coreDiagnostics...)
+	rep.Obligations, rep.ProofsErased = p.obligations, p.proofsErased
 
 	store, err := query.NewStore(cfg.cacheDir)
 	if err != nil {
@@ -121,13 +106,14 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 	engine := query.NewEngine(store)
 	backend.RegisterQueries(engine)
 	passContext.Query = engine
-	run, err := runPasses(passContext, coreModule, cfg, loc)
+	run, err := p.midEnd(cfg)
 	if err != nil {
 		rep.Diagnostics = append(rep.Diagnostics, run.Diagnostics...)
 		return fail(&rep, loc, "E.PASS", err)
 	}
 
-	entries := run.Entries
+	// The mid end's entries are shared by every backend of p.
+	entries := slices.Clip(run.Entries)
 	var strategy *strategyBundle
 	if cfg.llmStrategy {
 		basis, err := manifest.ChainDigest(run.Entries)
@@ -171,20 +157,29 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 			return fail(&rep, loc, "E.VALIDATION", err)
 		}
 	}
-	monitorHash := hash.Hash{}
-	monitorProgram := []byte{}
-	if cfg.compileContracts {
-		monitorHash = monitors.hash()
-		monitorProgram = monitors.bytes()
-	}
 	entries = append(entries, native.certificates...)
 	rep.Passes = summarize(entries)
 	if cfg.strict {
 		if rep.Passes.Unverified > 0 {
-			return fail(&rep, loc, "E.STRICT", fmt.Errorf("strict mode forbids unverified passes (%d unverified)", rep.Passes.Unverified))
+			var which []string
+			for i := range entries {
+				if pass.Status(entries[i].Status) == pass.Unverified {
+					which = append(which, entries[i].Pass+": "+entries[i].Reason)
+				}
+			}
+			return fail(&rep, loc, "E.STRICT", fmt.Errorf("strict mode forbids unverified passes (%d unverified: %s)", rep.Passes.Unverified, strings.Join(which, "; ")))
 		}
-		if nativeArtifact && native.report.ChangesRefused > 0 {
-			return fail(&rep, loc, "E.STRICT", fmt.Errorf("strict mode forbids refused optimization changes (%d refused)", native.report.ChangesRefused))
+		// The domain passes' native compilations (checks of the real
+		// lowering, artifacts built from it) count as the artifact's own.
+		refused := run.RefusedChanges
+		if nativeArtifact {
+			refused += native.report.ChangesRefused
+		}
+		if refused > 0 {
+			return fail(&rep, loc, "E.STRICT", fmt.Errorf("strict mode forbids refused optimization changes (%d refused), %d of them in domain passes' native compilations", refused, run.RefusedChanges))
+		}
+		if status, complete := machineValidation(cfg, &native.report); nativeArtifact && !complete {
+			return fail(&rep, loc, "E.STRICT", fmt.Errorf("strict mode forbids machine code not proved equal to its MIR: %s", status))
 		}
 	}
 	validation, err := aggregateCertificates(source, run.Start, run.Module.Hash, cfg.target, store.Get, entries)
@@ -192,6 +187,14 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 		return fail(&rep, loc, "E.VALIDATION", err)
 	}
 	chain, reflHash := validation.chain, validation.digest
+	evidence, err := manifest.PackValidation(manifest.Validation{
+		Start: run.Start, Entries: entries,
+		Backend: native.validation, Payloads: native.payloads,
+		Modules: run.Modules, Core: coreModule.Data,
+	})
+	if err != nil {
+		return fail(&rep, loc, "E.VALIDATION", err)
+	}
 	configHash := hash.From(cfg.digestData())
 	fields := map[string]any{
 		manifest.KeyVersion:               uint64(manifest.Version),
@@ -222,18 +225,11 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 		"domain_reports":                  run.Reports,
 		"certificate_count":               uint64(len(validation.refl.SolverCertificates)),
 		manifest.KeyTranslationValidation: reflHash,
-		manifest.KeyValidation: manifest.Validation{
-			Start: run.Start, Entries: entries,
-			Backend: native.validation, Payloads: native.payloads,
-			Modules: run.Modules, Core: coreModule.Data,
-		},
-		"obligations":            uint64(rep.Obligations),
-		"proofs_erased":          uint64(rep.ProofsErased),
-		"contract_monitors":      monitorHash,
-		"contract_monitor_count": uint64(len(monitors.Entries)),
-		"contract_program":       monitorProgram,
-		"strategy":               cfg.backend,
-		"strategy_certificate":   hash.Hash{},
+		manifest.KeyValidation:            evidence,
+		"obligations":                     uint64(rep.Obligations),
+		"proofs_erased":                   uint64(rep.ProofsErased),
+		"strategy":                        cfg.backend,
+		"strategy_certificate":            hash.Hash{},
 	}
 	fields["semantics"] = semanticMetadata
 	if opt.Provenance != nil {
@@ -244,6 +240,9 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 		fields["strategy_certificate"] = strategy.certificate.Hash()
 	}
 	fields["backend"] = cfg.backend
+	if nativeArtifact {
+		fields["machine_validation"], _ = machineValidation(cfg, &native.report)
+	}
 	grades := map[string]any{
 		"cost_bound": 0, "stack_bound": 0, "footprint_bound": 0,
 		"energy_bound": 0, "bandwidth_bound": 0, "latency_bound": 0,
@@ -283,7 +282,7 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 			fact("superopt_rewrites", strconv.Itoa(backendReport.SuperoptRewrites)),
 			fact("validation", backendReport.ValidationHash),
 			fact("machine_proved", strings.Join(backendReport.MachineProved, ",")),
-			fact("machine_decoded", strings.Join(backendReport.MachineDecoded, ","))))
+			fact("machine_decoded", machineDecodedNames(&backendReport))))
 		if cfg.profileGenerate || cfg.profileUse != nil {
 			rep.Diagnostics = append(rep.Diagnostics, infoLine("I.PROFILE",
 				"profile-guided compilation",
@@ -297,12 +296,6 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 		return fail(&rep, loc, code, err)
 	}
 
-	if cfg.compileContracts {
-		rep.Diagnostics = append(rep.Diagnostics, infoLine("I.CONTRACTS",
-			fmt.Sprintf("compiled %d contract monitors", len(monitors.Entries)),
-			fact("hash", monitorHash.String()),
-			fact("monitors", strconv.Itoa(len(monitors.Entries)))))
-	}
 	if strategy != nil {
 		rep.Diagnostics = append(rep.Diagnostics, infoLine("I.LLM_STRATEGY",
 			"kernel-validated strategy proposal admitted",
@@ -324,9 +317,12 @@ func compile(src []byte, cfg config, opt Options) ([]byte, Report, error) {
 // the custom backend's encoders, or (--backend=llvm) the optimized MIR the
 // LLVM IR emitter translates.
 type nativeCode struct {
-	target       backend.Target
-	object       *backend.Object
-	mir          *backend.Module
+	target backend.Target
+	object *backend.Object
+	mir    *backend.Module
+	// llvmObject is llc's object of mir under --backend=llvm (emit elf or
+	// obj), validated by backend.ValidateLLVMObject.
+	llvmObject   []byte
 	report       backend.Report
 	closures     int
 	certificates []manifest.Entry
@@ -334,6 +330,8 @@ type nativeCode struct {
 	// certificate; payloads are the proofs its claims address.
 	validation []cert.ReflCert
 	payloads   [][]byte
+	// arena is a freestanding program's arena in bytes (arenaFor).
+	arena uint64
 }
 
 // emitNative generates machine code from m, the module the pass registry
@@ -351,20 +349,22 @@ func emitNative(ctx *pass.Context, cfg config, m ir.Module, engine *query.Engine
 	}
 	// Capabilities authorize; they have no runtime value.
 	md = core.EraseCapabilities(md)
+	if cfg.separate && !cfg.library {
+		md = markSeparate(md, false)
+	}
 	lowered, err := lowerEffectsFor(md)
 	if err != nil {
 		return out, effectsCode(err), err
 	}
 	constants := lowerConstants(lowered)
 	out.target = target
-	profile := backend.Profiling{Instrument: cfg.profileGenerate, Counts: cfg.profileUse}
-	o := backend.Options{Target: target, CPU: cfg.cpu, Constants: constants, Opt: cfg.opt, Profile: profile, Freestanding: cfg.freestanding, DisableStages: cfg.disableStages}
-	if cfg.library || cfg.separate {
-		md = markSeparate(md, cfg.library)
+	if cfg.freestanding {
+		out.arena = arenaFor(cfg, md)
 	}
+	profile := backend.Profiling{Instrument: cfg.profileGenerate, Counts: cfg.profileUse}
+	o := backend.Options{Target: target, CPU: cfg.cpu, Constants: constants, Opt: cfg.opt, Profile: profile, Freestanding: cfg.freestanding, CRuntime: len(cfg.link) > 0, DisableStages: cfg.disableStages}
 	coreHash := hash.Bytes(core.Encode(md))
 	backend.PersistProofs()
-	cert.PersistChecks()
 	if cfg.backend == "llvm" || cfg.emit == "llvm" {
 		out.mir, out.report, err = backend.Lower(md, coreHash, o, engine)
 	} else {
@@ -375,6 +375,21 @@ func emitNative(ctx *pass.Context, cfg config, m ir.Module, engine *query.Engine
 	}
 	if err := backend.SaveProofs(); err != nil {
 		return out, "E.CACHE", err
+	}
+	if out.mir != nil && (cfg.emit == "elf" || cfg.emit == "obj") && cfg.image == "" {
+		// --backend=llvm: llc's object is lifted and proved equal to the
+		// MIR before the manifest records how far it is, then linked as
+		// it is (emitLLVM).
+		ir, err := codegen.LLVM(out.mir, cfg.target, nil)
+		if err != nil {
+			return out, "E.CODEGEN", err
+		}
+		if out.llvmObject, err = codegen.LLVMObject(ir, cfg.target); err != nil {
+			return out, "E.CODEGEN", err
+		}
+		if err := backend.ValidateLLVMObject(out.mir, out.llvmObject, codegen.LLVMSymbols(out.mir), &out.report); err != nil {
+			return out, "E.VALIDATION", err
+		}
 	}
 	out.closures = out.report.Closures
 	return out, "", nil
@@ -409,6 +424,14 @@ func backendCertificates(plan []passes.Step, r *backend.Report, notRun string, s
 		stored = make([]bool, len(r.Validation))
 	}
 	embedded := make(map[hash.Hash]bool)
+	// Records share payloads (every build record claims the one build
+	// payload), immutable while this runs: the bytes at one address and
+	// length are stored, and digested, once.
+	type payloadRef struct {
+		data *byte
+		n    int
+	}
+	digests := make(map[payloadRef]hash.Hash)
 	checkers := backend.ClaimCheckers()
 	wire := cbor.BorrowEncoder(0)
 	defer cbor.ReleaseEncoder(wire)
@@ -457,9 +480,14 @@ func backendCertificates(plan []passes.Step, r *backend.Report, notRun string, s
 				if p == nil {
 					continue
 				}
-				h, err := store.Put(p)
-				if err != nil {
-					return nil, nil, nil, fmt.Errorf("backend pass %s: proof store: %w", name, err)
+				ref := payloadRef{unsafe.SliceData(p), len(p)}
+				h, ok := digests[ref]
+				if !ok {
+					var err error
+					if h, err = store.Put(p); err != nil {
+						return nil, nil, nil, fmt.Errorf("backend pass %s: proof store: %w", name, err)
+					}
+					digests[ref] = h
 				}
 				if h != v.Claims[i].Proof {
 					return nil, nil, nil, fmt.Errorf("backend pass %s: proof payload does not match its claim", name)

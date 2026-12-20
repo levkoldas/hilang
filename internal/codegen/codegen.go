@@ -30,6 +30,9 @@ type Unit struct {
 	CPU backend.Features
 	// Debug locates the code in the sources; nil writes no DWARF.
 	Debug *Debug
+	// Arena is a freestanding program's arena in bytes (choices.md C6);
+	// 0 selects DefaultArenaBytes.
+	Arena uint64
 }
 
 // StartSymbol is the symbol every executable starts at.
@@ -84,28 +87,41 @@ func wasmWithManifest(module, manifest []byte) []byte {
 	return out
 }
 
-// Executable links u alone into a program: through internal/link on the
-// native targets (with the freestanding startup code of runtime.go on
-// -none-elf triples), the module itself on Wasm. eBPF programs are loaded
-// as objects, so their executable form is the object.
-func Executable(u Unit) ([]byte, error) {
+// Foreign is a C object or static archive (.a) an executable links
+// (hic --link): code compiled by a C compiler, whose functions the
+// program's foreign functions call (choices.md C21).
+type Foreign struct {
+	Name string
+	Data []byte
+}
+
+// Executable links u alone into a program, with the C objects and
+// archives foreign: through internal/link on the native targets (with the
+// freestanding startup code of runtime.go on -none-elf triples), the
+// module itself on Wasm. eBPF programs are loaded as objects, so their
+// executable form is the object.
+func Executable(u Unit, foreign []Foreign) ([]byte, error) {
 	t, err := lookupTarget(u.Triple)
 	if err != nil {
 		return nil, err
 	}
 	if !t.native() {
+		if len(foreign) > 0 {
+			return nil, fmt.Errorf("codegen: %s programs link no C code", u.Triple)
+		}
 		return Object(u)
 	}
 	o, err := elfObject(t, u)
 	if err != nil {
 		return nil, err
 	}
-	return linkObjects(t, []*link.Object{o}, u.Manifest)
+	return linkObjects(t, []*link.Object{o}, u.Manifest, foreign)
 }
 
-// Link links separately compiled ELF objects (the main module's first)
+// Link links ELF objects (separately compiled HILANG modules, the main
+// module's first, and C objects) and the C objects and archives foreign
 // into an executable for triple.
-func Link(triple string, names []string, objects [][]byte) ([]byte, error) {
+func Link(triple string, names []string, objects [][]byte, foreign []Foreign) ([]byte, error) {
 	t, err := lookupTarget(triple)
 	if err != nil {
 		return nil, err
@@ -129,7 +145,7 @@ func Link(triple string, names []string, objects [][]byte) ([]byte, error) {
 	// The program's object goes first: its manifest note is the first in
 	// the executable's, the one tools read.
 	objs = append([]*link.Object{objs[main]}, append(objs[:main:main], objs[main+1:]...)...)
-	return linkObjects(t, objs, manifest)
+	return linkObjects(t, objs, manifest, foreign)
 }
 
 // programManifest is the manifest of the program's object, the one that
@@ -156,12 +172,45 @@ func programManifest(objs []*link.Object) (int, []byte, error) {
 	return 0, nil, fmt.Errorf("codegen: no object defines the program's entry (%s)", StartSymbol)
 }
 
-// linkObjects links objs into an executable whose build ID is the
-// manifest's content address; the program's manifest note comes first.
-func linkObjects(t *target, objs []*link.Object, manifest []byte) ([]byte, error) {
+// linkObjects links objs and the C inputs foreign into an executable
+// whose build ID is the manifest's content address; the program's
+// manifest note comes first. A hosted executable with C code (a foreign
+// input, or an object without a HILANG manifest) or HILANG code C calls
+// starts at the foreign-code startup object (crt.go).
+func linkObjects(t *target, objs []*link.Object, manifest []byte, foreign []Foreign) ([]byte, error) {
 	id := hash.Bytes(manifest)
 	opt := link.Options{Entry: StartSymbol, OSABI: t.osabi, BuildID: id[:]}
-	if t.freestanding {
+	hasC := len(foreign) > 0
+	for _, o := range objs {
+		hasC = hasC || o.Section(".note.hilang.manifest") < 0
+	}
+	for _, f := range foreign {
+		if link.IsArchive(f.Data) {
+			a, err := link.ReadArchive(f.Name, f.Data)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range a.Members {
+				if m.Machine != t.machine {
+					return nil, fmt.Errorf("codegen: %s is not a %s object", m.Name, t.triple)
+				}
+			}
+			opt.Archives = append(opt.Archives, a)
+			continue
+		}
+		o, err := link.Read(f.Name, f.Data)
+		if err != nil {
+			return nil, err
+		}
+		if o.Machine != t.machine {
+			return nil, fmt.Errorf("codegen: %s is not a %s object", f.Name, t.triple)
+		}
+		objs = append(objs, o)
+	}
+	switch {
+	case t.freestanding && hasC:
+		return nil, fmt.Errorf("codegen: %s images link no C code: the foreign-code startup object needs Linux", t.triple)
+	case t.freestanding:
 		rt, err := runtimeObject(t, objs)
 		if err != nil {
 			return nil, err
@@ -169,6 +218,13 @@ func linkObjects(t *target, objs []*link.Object, manifest []byte) ([]byte, error
 		// The startup code comes first, so a raw image starts with it.
 		objs = append([]*link.Object{rt}, objs...)
 		opt.Exec, opt.Base = true, t.base
+	case hasC:
+		crt, err := crtObject(t)
+		if err != nil {
+			return nil, err
+		}
+		objs = append(objs, crt)
+		opt.Entry = CRTStartSymbol
 	}
 	return link.Link(objs, opt)
 }

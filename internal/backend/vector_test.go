@@ -151,6 +151,39 @@ func TestSynthesisRejectsWrongPrograms(t *testing.T) {
 	}
 }
 
+// A loop the vectorizer matches only partway (a division in its body)
+// keeps its text: the pass reports no change, so the header test it
+// would canonicalize and the reduction it would commute stay as they
+// were, and the per-pass records still chain to the pipeline's result.
+func TestUnvectorizedLoopKeepsText(t *testing.T) {
+	fn := witnessFunc(t, `func "f" (int, int) -> int`, `
+block "entry":
+  param v0 _ #0 _ _
+  param v1 _ #1 _ _
+  br "head"
+block "head":
+  phi v2 _ _ _ _ ["entry": #0, "body": v5]
+  phi v3 _ _ _ _ ["entry": #0, "body": v6]
+  if.le v1 v2 "exit" "body"
+block "body":
+  load v4 v0 v2 _ _
+  div v7 v4 #3 _ _
+  add v5 v2 #1 _ _
+  add v6 v7 v3 _ _
+  br "head"
+block "exit":
+  ret v3
+`)
+	text := fn.appendText(nil)
+	var rep Report
+	if vectorizeLoops(fn, X86_64, 2, &rep) {
+		t.Fatal("vectorized a loop with a division")
+	}
+	if got := fn.appendText(nil); string(got) != string(text) {
+		t.Fatalf("unvectorized loop changed:\n%s", got)
+	}
+}
+
 func TestVectorEncodingsDisassemble(t *testing.T) {
 	for _, target := range []Target{AArch64, WASM32} {
 		m := mapLoopModule(6, OpAdd, 3)
@@ -302,6 +335,104 @@ func TestVectorizeProofNeedsNonnegativeCount(t *testing.T) {
 	}
 }
 
+// Two fill loops vectorized, then a join of three edges behind bounds
+// checks that trap in one shared block: the join's arms' conditions
+// read the arrays the loops wrote, so they differ in shape between the
+// strip-mined and the vectorized function, and a chain sorted by them
+// tests the arms in different orders. Gated by the branches that decide
+// the join (valuegraph.go, gated), both build one gamma tree and the
+// change proves; one storing another value on an arm does not, nor one
+// taking the inner branch the other way.
+func TestVectorizeProofGatesThreeWayJoin(t *testing.T) {
+	const before = `func "f" (int) -> int
+facts pure=false open=false effects=["alloc","shared"] slots={"alloc":0,"shared":1} const=_ cold=[] secret=[] flowsecret=[] noalloc=false size=0
+block "entry":
+  param v4 _ #0 _ _
+  alloc v6 #4 _ _ _
+  store _ v6 #0 #3 _
+  add v7 v6 #8 _ _
+  br "loop_head"
+block "loop_head":
+  phi v8 _ _ _ _ ["entry": #0, "loop_body": v9]
+  if.lt v8 #3 "loop_body" "loop_exit"
+block "loop_body":
+  store _ v7 v8 #0 _
+  add v9 v8 #1 _ _
+  br "loop_head"
+block "loop_exit":
+  load v10 v7 #-1 _ _
+  if.lt #2 v10 "bounds_hi_ok" "bounds_hi_trap"
+block "bounds_hi_ok":
+  alloc v13 #4 _ _ _
+  store _ v13 #0 #3 _
+  add v14 v13 #8 _ _
+  br "loop_head1"
+block "bounds_hi_trap" cold:
+  exit #70
+block "loop_head1":
+  phi v15 _ _ _ _ ["bounds_hi_ok": #0, "loop_body1": v16]
+  if.lt v15 #3 "loop_body1" "loop_exit1"
+block "loop_body1":
+  store _ v14 v15 #0 _
+  add v16 v15 #1 _ _
+  br "loop_head1"
+block "loop_exit1":
+  load v17 v14 #-1 _ _
+  if.lt #2 v17 "bounds_hi_ok1" "bounds_hi_trap"
+block "bounds_hi_ok1":
+  call v23 _ _ _ _ @"log$body" (v14 v4)
+  if.lt v23 #0 "then" "join"
+block "then":
+  load v25 v14 #-1 _ _
+  if.lt #1 v25 "bounds_hi_ok2" "bounds_hi_trap"
+block "join":
+  load v31 v14 #-1 _ _
+  if.lt #0 v31 "bounds_hi_ok4" "bounds_hi_trap"
+block "bounds_hi_ok2":
+  atomic v26 _ _ _ _ @"add" (v14 #1 #1)
+  addck v27 v26 #1 _ _
+  if.gt v27 #0 "then1" "join"
+block "then1":
+  load v29 v14 #-1 _ _
+  if.lt #0 v29 "bounds_hi_ok3" "bounds_hi_trap"
+block "bounds_hi_ok3":
+  atomic v30 _ _ _ _ @"set" (v14 #0 #1)
+  br "join"
+block "bounds_hi_ok4":
+  atomic v32 _ _ _ _ @"get" (v14 #0)
+  ret #0
+`
+	vectorized := strings.NewReplacer(
+		"  add v7 v6 #8 _ _\n", "  add v7 v6 #8 _ _\n  vector _ v7 _ #0 #2 @\"fill:\"\n",
+		"  add v14 v13 #8 _ _\n", "  add v14 v13 #8 _ _\n  vector _ v14 _ #0 #2 @\"fill:\"\n",
+		`["entry": #0, "loop_body": v9]`, `["entry": #2, "loop_body": v9]`,
+		`["bounds_hi_ok": #0, "loop_body1": v16]`, `["bounds_hi_ok": #2, "loop_body1": v16]`,
+	).Replace(before)
+	parse := func(text string) *Function {
+		fn, err := ParseFunction(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fn
+	}
+	b := parse(before)
+	if _, ok := vectorProof(b, parse(vectorized)); !ok {
+		t.Fatal("vectorized fill loops before a three-way join not proved")
+	}
+	for name, bad := range map[string][2]string{
+		"stored value": {`@"set" (v14 #0 #1)`, `@"set" (v14 #0 #2)`},
+		"inner branch": {`if.gt v27 #0 "then1" "join"`, `if.le v27 #0 "then1" "join"`},
+	} {
+		changed := strings.Replace(vectorized, bad[0], bad[1], 1)
+		if changed == vectorized {
+			t.Fatalf("%s: not changed", name)
+		}
+		if _, ok := vectorProof(b, parse(changed)); ok {
+			t.Errorf("vectorized fill loops proved with the %s changed", name)
+		}
+	}
+}
+
 // A fused map loop in the form vector-fuse generates — stage closures as
 // parameters, a requires bounding the index by both arrays, the result
 // built in place — vectorizes: the closures are known at the call, so
@@ -365,5 +496,163 @@ func TestFusedMapLoopVectorizes(t *testing.T) {
 		if want := 2*(7*(n-1)+1) + 3; res.Trapped || res.Exit&0xff != want&0xff {
 			t.Fatalf("n=%d: exit %d (trapped %t), want %d", n, res.Exit, res.Trapped, want)
 		}
+	}
+}
+
+// An integer map over several loop invariants, ((x·3) ⊕ 0x55) + 7, is
+// vectorized with its invariants in C and Args and computes the scalar
+// loop's values, in the interpreter and natively (SSE2, AVX2).
+func TestVectorizedMapWithInvariants(t *testing.T) {
+	r := func(id int) Value { return Value{Kind: VReg, ID: id} }
+	cpus := []Features{0}
+	if hostX86Features(t).Has(FeatureAVX2) {
+		cpus = append(cpus, featureSet(FeatureAVX2))
+	}
+	for _, cpu := range cpus {
+		for _, n := range []uint64{4, 9, 64} {
+			m := mapLoopModule(n, OpMul, 3)
+			for bi := range m.Functions[0].Blocks {
+				if b := &m.Functions[0].Blocks[bi]; b.Label == "map_body" {
+					b.Insts = append(b.Insts[:2:2],
+						Inst{Op: OpXor, Dst: r(16), A: r(10), B: immediate(0x55)},
+						Inst{Op: OpAdd, Dst: r(17), A: r(16), B: immediate(7)},
+						Inst{Op: OpStore, A: r(4), B: r(7), C: r(17)},
+						Inst{Op: OpAdd, Dst: r(8), A: r(7), B: immediate(1)})
+				}
+			}
+			m.CPU = cpu
+			var rep Report
+			if !vectorizeLoops(&m.Functions[0], X86_64, vectorLanes(X86_64, cpu), &rep) {
+				t.Fatalf("cpu %s n=%d: not vectorized", cpu, n)
+			}
+			want := uint64(0)
+			for k := range n {
+				want += (k*3 ^ 0x55) + 7
+			}
+			got, err := Interpret(m, nil, 1<<22, nil)
+			if err != nil || got.Exit != want {
+				t.Fatalf("cpu %s n=%d: interpreted %d (%v), want %d", cpu, n, got.Exit, err, want)
+			}
+			if runtime.GOARCH != "amd64" {
+				continue
+			}
+			if err := lowerFromSSA(m, &rep); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Allocate(m, 2); err != nil {
+				t.Fatal(err)
+			}
+			code, err := Encode(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := runX86(t, code); uint64(got) != want&0xff {
+				t.Fatalf("cpu %s n=%d: exit %d, want %d", cpu, n, got, want&0xff)
+			}
+		}
+	}
+}
+
+// stridedReductionModule fills data[i] = 7i² + 3 over an n×n matrix,
+// then exits with Σₖ data[16k + c]·data[k + 16c] for k < n, c = data[0] & 7:
+// a column read at stride 16 from a register offset times a row read at
+// unit stride from another.
+func stridedReductionModule(n uint64) *Module {
+	r := func(id int) Value { return Value{Kind: VReg, ID: id} }
+	imm := immediate
+	blocks := []Block{
+		{Label: "entry", Insts: []Inst{
+			{Op: OpAlloc, Dst: r(1), A: imm(n*n + 1)},
+			{Op: OpStore, A: r(1), B: imm(0), C: imm(n * n)},
+			{Op: OpAdd, Dst: r(2), A: r(1), B: imm(8)},
+		}, Term: Term{Kind: TermBranch, Then: "init_head"}},
+		{Label: "init_head", Insts: []Inst{{Op: OpPhi, Dst: r(5), Phi: []PhiArg{{Pred: "entry", Value: imm(0)}, {Pred: "init_body", Value: r(6)}}}},
+			Term: Term{Kind: TermIf, Cmp: CondLt, A: r(5), B: imm(n * n), Then: "init_body", Else: "red_pre"}},
+		{Label: "init_body", Insts: []Inst{
+			{Op: OpMul, Dst: r(30), A: r(5), B: r(5)},
+			{Op: OpMul, Dst: r(31), A: r(30), B: imm(7)},
+			{Op: OpAdd, Dst: r(32), A: r(31), B: imm(3)},
+			{Op: OpStore, A: r(2), B: r(5), C: r(32)},
+			{Op: OpAdd, Dst: r(6), A: r(5), B: imm(1)},
+		}, Term: Term{Kind: TermBranch, Then: "init_head"}},
+		{Label: "red_pre", Insts: []Inst{
+			{Op: OpLoad, Dst: r(40), A: r(2), B: imm(0)},
+			{Op: OpAnd, Dst: r(41), A: r(40), B: imm(7)},
+			{Op: OpShl, Dst: r(42), A: r(41), B: imm(4)},
+		}, Term: Term{Kind: TermBranch, Then: "red_head"}},
+		{Label: "red_head", Insts: []Inst{
+			{Op: OpPhi, Dst: r(11), Phi: []PhiArg{{Pred: "red_pre", Value: imm(0)}, {Pred: "red_body", Value: r(12)}}},
+			{Op: OpPhi, Dst: r(13), Phi: []PhiArg{{Pred: "red_pre", Value: imm(0)}, {Pred: "red_body", Value: r(14)}}},
+		}, Term: Term{Kind: TermIf, Cmp: CondLt, A: r(11), B: imm(n), Then: "red_body", Else: "done"}},
+		{Label: "red_body", Insts: []Inst{
+			{Op: OpShl, Dst: r(15), A: r(11), B: imm(4)},
+			{Op: OpAdd, Dst: r(16), A: r(15), B: r(41)},
+			{Op: OpLoad, Dst: r(17), A: r(2), B: r(16)},
+			{Op: OpAdd, Dst: r(18), A: r(11), B: r(42)},
+			{Op: OpLoad, Dst: r(19), A: r(2), B: r(18)},
+			{Op: OpMul, Dst: r(20), A: r(19), B: r(17)},
+			{Op: OpAdd, Dst: r(14), A: r(13), B: r(20)},
+			{Op: OpAdd, Dst: r(12), A: r(11), B: imm(1)},
+		}, Term: Term{Kind: TermBranch, Then: "red_head"}},
+		{Label: "done", Term: Term{Kind: TermExit, Value: r(13)}},
+	}
+	return &Module{Entry: "main", Target: X86_64, Heap: true, Functions: []Function{{Name: "main", Blocks: blocks}}}
+}
+
+// With AVX2 a reduction over a column (stride 16) and a row (offset)
+// vectorizes into a strided OpVector whose strip-mining proof holds, and
+// its gather (vpgatherqq, quadword indices: the dword-index form reads
+// the wrong lanes) computes the scalar loop's sum.
+func TestStridedReductionGathers(t *testing.T) {
+	const n = 16
+	data := func(i uint64) uint64 { return 7*i*i + 3 }
+	c := data(0) & 7
+	want := uint64(0)
+	for k := uint64(0); k < n; k++ {
+		want += data(16*k+c) * data(k+16*c)
+	}
+	cpu := featureSet(FeatureAVX2)
+	m := stridedReductionModule(n)
+	m.CPU = cpu
+	var rep Report
+	fn := &m.Functions[0]
+	changed, err := runStage(stageVector, fn, m, &rep, func() bool { return vectorizeLoops(fn, X86_64, vectorLanes(X86_64, cpu), &rep) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed || rep.ChangesRefused != 0 {
+		t.Fatalf("strided reduction: changed %v, %d changes refused", changed, rep.ChangesRefused)
+	}
+	var target string
+	for _, b := range m.Functions[0].Blocks {
+		for _, in := range b.Insts {
+			if in.Op == OpVector {
+				target = in.Target
+			}
+		}
+	}
+	if !strings.HasPrefix(target, "reduce-add@1,16:") {
+		t.Fatalf("vector program %q, want a reduction over a stride-16 y", target)
+	}
+	// The SSE2 encoder has no gather: the vectorizer keeps such loops scalar.
+	sse := stridedReductionModule(n)
+	if vectorizeLoops(&sse.Functions[0], X86_64, vectorLanes(X86_64, 0), &rep) {
+		t.Fatal("strided reduction vectorized without AVX2")
+	}
+	if runtime.GOARCH != "amd64" || !hostX86Features(t).Has(FeatureAVX2) {
+		return
+	}
+	if err := lowerFromSSA(m, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Allocate(m, 2); err != nil {
+		t.Fatal(err)
+	}
+	code, err := Encode(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runX86(t, code); uint64(got) != want&0xff {
+		t.Fatalf("exit %d, want %d", got, want&0xff)
 	}
 }

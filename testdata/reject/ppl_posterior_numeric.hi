@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ppl line=6 message="rainy: @[posterior(v, lo, hi)] bounds the probability of a numeric result, but rainy"
 module example::ppl_posterior_numeric where
   @[open] import std::dist
 

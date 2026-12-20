@@ -1,9 +1,10 @@
+// expect-error: E.PASS kernel-code=domain-rt line=10 message="sensors: slow (every 6 of base) and other (every 4 of base) are not synchronous"
 module example::rt_clocks where
   @[open] import std::rt
 
   // slow ticks every 6 base ticks, other every 4: not synchronous.
   total fn sensors : Unit ! {RealTime}
-    = let a = perform clock({ signal := "fast", base := "base", every := 2 }) in
-      let b = perform clock({ signal := "slow", base := "fast", every := 3 }) in
-      let c = perform clock({ signal := "other", base := "base", every := 4 }) in
+    = let a = perform RealTime.clock({ signal := "fast", base := "base", every := 2 }) in
+      let b = perform RealTime.clock({ signal := "slow", base := "fast", every := 3 }) in
+      let c = perform RealTime.clock({ signal := "other", base := "base", every := 4 }) in
       perform sync("slow", "other")

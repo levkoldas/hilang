@@ -224,9 +224,10 @@ func (d *machineDecoder) decode(target Target, code []byte, start, end int) ([]m
 				inst.Len = 4
 			}
 		}
+		signExtendDisp32(&inst)
 		mi.x86, mi.size = inst, inst.Len
-		for i := range inst.Args {
-			if rel, ok := inst.Args[i].(x86asm.Rel); ok {
+		for _, a := range inst.Args {
+			if rel, ok := a.(x86asm.Rel); ok {
 				mi.target, mi.hasTo = at+inst.Len+int(rel), true
 			}
 		}
@@ -340,7 +341,8 @@ func isArmBranch(op arm64asm.Op) bool {
 // alone (level 1); the payload is the target, NUL, the hex of the
 // function's bytes, NUL, and the function-relative offsets (decimal,
 // comma-separated) of its calls into other objects, whose fields the
-// linker fills.
+// linker fills. A Wasm function's bytes are its body, checked by
+// wasmBodyStructure.
 const relDecoded = "decoded"
 
 // decodedPayload is fm's relDecoded payload.
@@ -389,6 +391,11 @@ func checkDecodedPayload(_, afterHash hash.Hash, payload []byte) error {
 	target := Target(tgt)
 	switch target {
 	case X86_64, AArch64, RISCV64, BPF:
+	case WASM32, WASM64:
+		if calls != nil {
+			return fmt.Errorf("backend: decoded claim: Wasm calls need no fields")
+		}
+		return wasmBodyStructure(code)
 	default:
 		return fmt.Errorf("backend: decoded claim: unsupported target %q", tgt)
 	}
@@ -418,7 +425,10 @@ func validateWasmBinary(code []byte) error {
 		pos += n
 		return v, nil
 	}
-	lastSec := byte(0)
+	// sectionRank is each known section's place in a module: the data
+	// count section (12) comes between the element and code sections.
+	sectionRank := [13]byte{1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 12: 10, 10: 11, 11: 12}
+	lastRank, lastSec := byte(0), byte(0)
 	var funcCount, codeCount uint64
 	hasStartExport := false
 	for pos < len(code) {
@@ -433,10 +443,10 @@ func validateWasmBinary(code []byte) error {
 		}
 		end := pos + int(size)
 		if secID != 0 {
-			if secID <= lastSec || secID > 12 {
+			if secID > 12 || sectionRank[secID] <= lastRank {
 				return fmt.Errorf("backend: wasm validation: section %d out of order after %d", secID, lastSec)
 			}
-			lastSec = secID
+			lastRank, lastSec = sectionRank[secID], secID
 		}
 		switch secID {
 		case 1: // type section: reject GC / struct / array composite types (0x5e, 0x5f, 0x4e, 0x50)
@@ -476,6 +486,23 @@ func validateWasmBinary(code []byte) error {
 		case 3: // function section
 			if funcCount, err = readU(); err != nil {
 				return err
+			}
+		case 4: // table section: MVP funcref tables only (indirect calls)
+			cnt, err := readU()
+			if err != nil {
+				return err
+			}
+			for range cnt {
+				if pos+2 > end || code[pos] != 0x70 {
+					return fmt.Errorf("backend: wasm validation: table of a reference type other than funcref violates Axiom A13")
+				}
+				flags := code[pos+1]
+				pos += 2
+				for range 1 + int(flags&1) {
+					if _, err := readU(); err != nil {
+						return err
+					}
+				}
 			}
 		case 7: // export section
 			cnt, err := readU()
@@ -531,22 +558,22 @@ func checkWasmValidatedPayload(_, afterHash hash.Hash, payload []byte) error {
 	return validateWasmBinary(payload)
 }
 
+// MachineGap is a function whose encoded code was only decoded and
+// structure-checked (level 1), with the reason it is not machine-proved:
+// the instruction the lifter does not cover, or the proof that failed.
+type MachineGap struct {
+	Function, Reason string
+}
+
 // validateMachine checks m's encoded code (maps from EncodeObject) per
 // function: the structure always (an error is an encoder bug), then the
-// semantics by lifting (relMachineValueGraph), recording relDecoded when
-// the lift or the proof does not succeed. For Wasm targets it validates the
-// complete binary module structure and Axiom A13 compliance.
+// semantics by lifting (relMachineValueGraph), recording relDecoded and
+// the reason in Report.MachineDecoded when the lift or the proof does not
+// succeed. Wasm modules are validated structurally as a whole (Axiom A13)
+// and each function body is lifted from the stack machine (mclift_wasmisa.go).
 func validateMachine(m *Module, code []byte, maps []FuncMap, rep *Report) error {
 	if m.Target == WASM32 || m.Target == WASM64 {
-		if err := validateWasmBinary(code); err != nil {
-			return err
-		}
-		h := hash.Bytes(code)
-		v := PassValidation{Pass: stageEncode, Function: m.Entry, Before: m.Functions[0].Hash(), After: h}
-		v.claim(relWasmValidated, code)
-		rep.Validation = append(rep.Validation, v)
-		rep.MachineProved = append(rep.MachineProved, m.Entry)
-		return nil
+		return validateWasmModule(m, code, rep)
 	}
 	rf := regFileOf(m)
 	byName := make(map[string]*Function, len(m.Functions))
@@ -554,43 +581,101 @@ func validateMachine(m *Module, code []byte, maps []FuncMap, rep *Report) error 
 		byName[m.Functions[i].Name] = &m.Functions[i]
 	}
 	starts := indexMachineFunctions(maps)
+	target := m.Target
+	if target == "" {
+		target = X86_64
+	}
 	var decoder machineDecoder
 	for _, fm := range maps {
-		insts, err := decoder.checked(m.Target, code, fm, starts, len(maps) == 1)
+		insts, err := decoder.checked(target, code, fm, starts, len(maps) == 1)
 		if err != nil {
 			return err
 		}
 		fn := byName[fm.Name]
-		bytes := code[fm.Start:fm.End]
-		v := PassValidation{Pass: stageEncode, Function: fm.Name, Before: fn.Hash(), After: hash.Bytes(bytes)}
+		fm.Vectors = vectorInsts(fn)
+		v := PassValidation{Pass: stageEncode, Function: fm.Name, Before: fn.Hash(), After: hash.Bytes(code[fm.Start:fm.End])}
 		g := &vg.Graph{}
-		ra, ok := valueGraphAllocated(g, fn, rf, m.Target)
-		var rb int32
-		if ok {
-			rb, ok = liftMachine(g, m.Target, insts, fm, starts, rf)
-		}
-		if ok && vg.Prove(g, ra, rb, vgBudget) {
-			payload := binary.AppendUvarint(g.Encode(), uint64(ra))
-			v.claim(relMachineValueGraph, binary.AppendUvarint(payload, uint64(rb)))
+		ra, rb, err := proveLifted(g, kernelReference(fn, target), rf, target, func() (*Function, error) {
+			return liftFunction(target, insts, fm, starts, rf)
+		})
+		if err == nil {
+			v.claim(relMachineValueGraph, machineGraphPayload(g, ra, rb))
 			rep.MachineProved = append(rep.MachineProved, fm.Name)
 		} else {
-			target := m.Target
-			if target == "" {
-				target = X86_64
-			}
 			v.claim(relDecoded, decodedPayload(target, code, fm))
-			rep.MachineDecoded = append(rep.MachineDecoded, fm.Name)
+			rep.MachineDecoded = append(rep.MachineDecoded, MachineGap{Function: fm.Name, Reason: err.Error()})
 		}
 		rep.Validation = append(rep.Validation, v)
 	}
 	return nil
 }
 
+// vectorInsts lists fn's OpVector instructions.
+func vectorInsts(fn *Function) []Inst {
+	var out []Inst
+	for bi := range fn.Blocks {
+		for _, inst := range fn.Blocks[bi].Insts {
+			if inst.Op == OpVector {
+				out = append(out, inst)
+			}
+		}
+	}
+	return out
+}
+
+// vectorPrograms lists the distinct programs of vectors.
+func vectorPrograms(vectors []Inst) []string {
+	var out []string
+	for _, v := range vectors {
+		if !slices.Contains(out, v.Target) {
+			out = append(out, v.Target)
+		}
+	}
+	return out
+}
+
+// proveLifted graphs fn (allocated MIR) and the function lift returns into
+// g and proves them equal, or explains which step failed. On success g
+// holds the subgraph the two roots ra and rb reach.
+func proveLifted(g *vg.Graph, fn *Function, rf *regFile, target Target, lift func() (*Function, error)) (ra, rb int32, err error) {
+	ra, ok := valueGraphAllocated(g, fn, rf, target)
+	if !ok {
+		return 0, 0, fmt.Errorf("allocated MIR has no value graph (irreducible or over %d nodes)", vgBudget)
+	}
+	lifted, err := lift()
+	if err != nil {
+		return 0, 0, fmt.Errorf("lift: %w", err)
+	}
+	if rb, ok = valueGraphAllocated(g, lifted, rf, target); !ok {
+		return 0, 0, fmt.Errorf("lifted code has no value graph (irreducible or over %d nodes)", vgBudget)
+	}
+	// The proof needs only the values the two outcomes reach: the
+	// lifted code also defines registers no instruction reads (the
+	// addresses lea computes into scratch registers).
+	reached, roots := g.Reachable(ra, rb)
+	*g = *reached
+	ra, rb = roots[0], roots[1]
+	if !vg.Prove(g, ra, rb, vgBudget) {
+		return 0, 0, fmt.Errorf("value graphs of the lifted code and the allocated MIR not proved equal")
+	}
+	return ra, rb, nil
+}
+
+// machineGraphPayload is a relMachineValueGraph claim's payload: the graph
+// and the two roots it proves equal.
+func machineGraphPayload(g *vg.Graph, ra, rb int32) []byte {
+	payload := binary.AppendUvarint(g.Encode(), uint64(ra))
+	return binary.AppendUvarint(payload, uint64(rb))
+}
+
 // validateCFProtect implements the §4.4 cf-protect pass: it verifies that
-// emitted code has no unguarded indirect branches and that CET landing pads
-// (endbr64 on x86-64) appear at every indirect-branch target (exported
-// functions and the stack-overflow signal handler) if and only if the target
-// CPU enables FeatureIBT (Axiom A14: zero landing-pad cost when disabled).
+// emitted code has no indirect branch other than an OpCallIndirect's
+// call or tail jump, and that CET landing pads (endbr64 on x86-64) appear at every
+// indirect-branch target (exported and address-taken functions, the
+// stack-overflow signal handler) if and only if the target CPU enables
+// FeatureIBT (Axiom A14: zero landing-pad cost when disabled). An
+// indirect call's targets are exactly the address-taken functions, so
+// under IBT every one it may reach starts with endbr64.
 func validateCFProtect(m *Module, code []byte, maps []FuncMap, rep *Report) error {
 	byName := make(map[string]*Function, len(m.Functions))
 	for i := range m.Functions {
@@ -610,10 +695,10 @@ func validateCFProtect(m *Module, code []byte, maps []FuncMap, rep *Report) erro
 			if err != nil {
 				return err
 			}
-			needPad := ibt && env.exports[fm.Name]
+			needPad := ibt && env.indirect[fm.Name]
 			hasPad := len(insts) > 0 && insts[0].endbr
 			if needPad && !hasPad {
-				return fmt.Errorf("backend: cf-protect: exported function %s missing endbr64 under IBT", fm.Name)
+				return fmt.Errorf("backend: cf-protect: indirect-branch target %s missing endbr64 under IBT", fm.Name)
 			}
 			if !needPad && hasPad {
 				return fmt.Errorf("backend: cf-protect: unexpected endbr64 at start of %s", fm.Name)
@@ -622,7 +707,7 @@ func validateCFProtect(m *Module, code []byte, maps []FuncMap, rep *Report) erro
 				if mi.endbr && !ibt {
 					return fmt.Errorf("backend: cf-protect: %s emitted endbr64 without FeatureIBT", fm.Name)
 				}
-				if (mi.x86.Op == x86asm.CALL || mi.x86.Op == x86asm.JMP) && !mi.hasTo {
+				if (mi.x86.Op == x86asm.CALL || mi.x86.Op == x86asm.JMP) && !mi.hasTo && fm.Indirect[mi.at] == "" {
 					return fmt.Errorf("backend: cf-protect: %s has unguarded indirect branch %s at %#x", fm.Name, mi.x86.Op, mi.at)
 				}
 			}
@@ -630,4 +715,19 @@ func validateCFProtect(m *Module, code []byte, maps []FuncMap, rep *Report) erro
 	}
 	recordChecks(stageCFProtect, m, rep)
 	return nil
+}
+
+// signExtendDisp32 fixes the memory operands of inst: x86asm v0.28.0
+// zero-extends a disp32, and 64-bit addressing sign-extends it (Intel
+// SDM vol. 2, 2.2.1.3), so [r - 1000000] is not [r + 0xfff0bdc0].
+func signExtendDisp32(inst *x86asm.Inst) {
+	if inst.AddrSize != 64 {
+		return
+	}
+	for i, a := range inst.Args {
+		if m, ok := a.(x86asm.Mem); ok {
+			m.Disp = int64(int32(m.Disp))
+			inst.Args[i] = m
+		}
+	}
 }

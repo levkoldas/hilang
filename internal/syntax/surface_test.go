@@ -27,7 +27,7 @@ func declNamed(t *testing.T, f *File, name string) *Decl {
 	return nil
 }
 
-// The example module of IMPLEMENTABLE-SPEC.md §12.1, verbatim.
+// The example module of specification.md §12.1, verbatim.
 const specExample = `module example::search where
 
 effect Counter { get : Nat; inc : () -> () }
@@ -244,6 +244,30 @@ func TestFormulaTree(t *testing.T) {
 	}
 }
 
+// A Float literal is a formula term of its own kind, kept as written.
+func TestFormulaFloatLiteral(t *testing.T) {
+	f := mustParse(t, `module t where
+  fn f (x : {v : Float | 0.0 ≤ v ∧ v ≤ 1.5e3}) : Float
+    requires -0.5 < x
+    = x
+`)
+	d := declNamed(t, f, "f")
+	ref := d.Binders[0].Type.Pred
+	if lo := ref.Args[0].Args[0]; lo.Kind != FormulaFloat || lo.Name != "0.0" {
+		t.Fatalf("lower bound: %s (%s)", lo, lo.Kind)
+	}
+	if hi := ref.Args[1].Args[1]; hi.Kind != FormulaFloat || hi.Name != "1.5e3" {
+		t.Fatalf("upper bound: %s (%s)", hi, hi.Kind)
+	}
+	req := d.Contracts[0].Pred
+	if neg := req.Args[0]; neg.Kind != FormulaUnary || neg.Op != "-" || neg.Args[0].Kind != FormulaFloat {
+		t.Fatalf("negated literal: %s", neg)
+	}
+	if got := ref.String() + "; " + req.String(); got != "0.0 ≤ v ∧ v ≤ 1.5e3; -0.5 < x" {
+		t.Fatalf("canonical text %q", got)
+	}
+}
+
 func TestFormatterPreservesCommentsAndPrecedence(t *testing.T) {
 	src := `/* header */
 module t where
@@ -292,16 +316,92 @@ module t where
 	}
 }
 
+// A binder or result type on its own source line keeps its line, and each
+// trailing comment stays a separate comment after its own code — also
+// when several would otherwise land on one output line.
+func TestFormatterKeepsTrailingCommentsApart(t *testing.T) {
+	src := `module t where
+  total fn f
+      [Ord a]      // constraint
+      (x : a)      // value
+      : a          // result
+    requires 0 ≤ 1 // pre
+    = x
+  total fn g (x : Int) : Int
+    = let y = x // one
+      y + 1 // two
+`
+	want := `module t where
+    total fn f
+            [Ord a] // constraint
+            (x : a) // value
+            : a // result
+        requires 0 ≤ 1 // pre
+        = x
+`
+	f := mustParse(t, src)
+	got, err := Format(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(got), want) {
+		t.Fatalf("formatted:\n%s\nwant prefix:\n%s", got, want)
+	}
+	again := mustParse(t, string(got))
+	if len(again.Comments) != len(f.Comments) {
+		t.Fatalf("%d comments became %d:\n%s", len(f.Comments), len(again.Comments), got)
+	}
+	for i := range f.Comments {
+		if again.Comments[i].Text != f.Comments[i].Text {
+			t.Fatalf("comment %d: %q became %q", i, f.Comments[i].Text, again.Comments[i].Text)
+		}
+	}
+	// Two trailing comments inside a type the formatter prints on one
+	// line stay two comments.
+	split := mustParse(t, "module t where\n  total fn h (p : Pair Int // a\n                        Bool) // b\n    : Int = 0\n")
+	out, err := Format(split)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back := mustParse(t, string(out)); len(back.Comments) != 2 || back.Comments[0].Text != " a" || back.Comments[1].Text != " b" {
+		t.Fatalf("the comments merged:\n%s", out)
+	}
+}
+
 func TestMacroErrorsCarrySpans(t *testing.T) {
 	src := "module t where\n  macro twice (x : Expr) = quote { unquote x + unquote x }\n  fn f : Int\n    = twice 1 2\n"
 	f := mustParse(t, src)
-	err := Expand(f)
+	err := Expand(f, nil)
 	errs := Errors(err)
 	if len(errs) != 1 || errs[0].Line != 4 || errs[0].Column != 7 {
 		t.Fatalf("got %v", err)
 	}
 	if s := errs[0].Span; string(f.Source[s.Lo:s.Hi]) != "twice 1 2" {
 		t.Fatalf("span covers %q", f.Source[s.Lo:s.Hi])
+	}
+}
+
+// An imported macro's free references to its own module are qualified by
+// that module's path, so the use site's own names neither capture them
+// nor are rejected; the use site's local macro shadows an imported one.
+func TestImportedMacroReferencesItsModule(t *testing.T) {
+	lib := mustParse(t, "module util::m where\n  fn helper (x : Int) : Int = x\n  macro twice (e : Expr) = helper e + helper e\n")
+	imported := map[string]Macro{}
+	for _, m := range ModuleMacros(lib) {
+		imported["U::"+m.Decl.Name] = m
+	}
+	f := mustParse(t, "module app where\n  fn g (helper : Int) : Int = U::twice helper\n")
+	if err := Expand(f, imported); err != nil {
+		t.Fatal(err)
+	}
+	body := f.Decls[0].Body
+	if body.Kind != ExprOp || body.Fn.Fn.Name != "util::m::helper" || body.Fn.Args[0].Name != "helper" {
+		t.Fatalf("U::twice helper = %+v", body)
+	}
+	f = mustParse(t, "module app where\n  macro twice (e : Expr) = e\n  fn g : Int = twice 3\n")
+	imported["twice"] = imported["U::twice"]
+	if err := Expand(f, imported); err != nil || f.Decls[0].Body.Kind != ExprLit {
+		t.Fatalf("local macro did not shadow the imported one: %v %+v", err, f.Decls[0].Body)
 	}
 }
 
@@ -356,6 +456,12 @@ func TestFormatRoundTripsLayoutForms(t *testing.T) {
       | 0 => 1
       | _ => match (let m = n in m) with
         | _ => 2
+  fn arm (r : Int) : Int
+    = match r with
+      | 0 => 0
+      | n => let s = n + 1 in (match s with
+                                 | 1 => s
+                                 | _ => if (let c = s in c > 2) then 3 else 4)
 `
 	f := mustParse(t, src)
 	out, err := Format(f)

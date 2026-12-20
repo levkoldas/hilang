@@ -1,0 +1,68 @@
+/// The maximal annotation surface (README §2, implementation.md §3.4): one
+/// module whose signatures carry every kind of semantic information the
+/// compiler checks — class constraints, multiplicities, dependent
+/// refinements, contracts, termination, measured stack and allocation
+/// bounds, effect exclusions, solver policy, information flow,
+/// constant-time mode, tuples, capabilities with rights and roles, session
+/// endpoints, effect rows and effectful arrows, and an optimizer law.
+module example::maximal_signature where
+
+  effect Chan { send : Int -> Int; recv : Int -> Int }
+  effect Device { give : 1 cap<MMIO(0x1000), W> -> Int -> Int }
+  protocol ClientServer { client : !Int.end; server : ?Int.end }
+
+  class Ordered (a : Type) where
+    le : a -> a -> Bool
+
+  instance : Ordered Int where
+    le x y = x ≤ y
+
+  @[law] theorem add_zero (x : Int) : x + 0 = x := by { omega }
+
+  /// Binary search: a class constraint (specialized away), an unrestricted
+  /// key, dependent refinements that prove every array access in bounds,
+  /// termination over the halved interval and a logarithmic stack bound.
+  total fn search
+      [Ordered a]                                        // class constraint, specialized away
+      (xs  : Array a)                                    // borrowed array
+      (key : ω a)                                        // unrestricted multiplicity
+      (lo  : {l : Int | 0 ≤ l})                          // refinement
+      (hi  : {h : Int | lo ≤ h ∧ h ≤ len(xs)})           // dependent refinement: no bounds check
+      : Int
+    requires lo ≤ hi                                     // precondition
+    ensures result ≥ -1                                  // postcondition
+    termination_by hi - lo                               // well-founded measure
+    decreasing_by omega                                  // kernel-checked decrease
+    stack ≤ 1 + ⌈log₂(hi - lo + 1)⌉, allocation ≤ 0      // measured resource bounds
+    no_alloc, no_syscall, no_race                        // effect exclusions
+    proof_budget 5000, solver kernel                     // solver policy
+    = if hi ≤ lo then -1
+      else
+        let mid = lo + (hi - lo) / 2 in
+        let x = array_get xs mid in
+        if le key x then (if le x key then mid else search xs key lo mid)
+        else search xs key (mid + 1) hi
+
+  /// The index is public although the secret flows into the result.
+  total fn locate (xs : Array Int) (key : Int) (secret : Int) : Int ** Bool
+    flow { secret : Secret ⇒ result.1 : Public }, constant_time(secret)
+    = let i = search xs key 0 (array_len xs) in (i, secret > 0)
+
+  /// A unique read-write device capability, attenuated to write-only
+  /// before use, and a linear session endpoint.
+  total fn signal
+      (1 dev : cap<MMIO(0x1000), R|W, iso>)              // unique device capability
+      (1 c   : sess client)                              // linear session endpoint
+      (i     : Int)
+      : Int ! {Device, Chan}                             // effect row
+    = let w = revise(dev, cap<MMIO(0x1000), W, iso>) in  // attenuated to write-only
+      let sent = perform send(c, i) in
+      perform give(w, sent)
+
+  /// Effectful arrows: `=>` is the default effectful row.
+  total fn twice (f : Int => Int) : Int => Int
+    = fn (x : Int) => f (f x)
+
+  total fn main : Int
+    = let xs = array_set (array_set (array_set (array_new 3 0) 0 2) 1 5) 2 9 in
+      (locate xs 5 7).1

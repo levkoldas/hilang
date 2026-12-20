@@ -7,6 +7,7 @@ package native
 import (
 	"hilang/internal/backend"
 	"hilang/internal/core"
+	"hilang/internal/domains"
 	"hilang/internal/hash"
 	"hilang/internal/query"
 )
@@ -32,34 +33,10 @@ func Engine() (*query.Engine, error) {
 	return engine, nil
 }
 
-// Lower is the optimized SSA MIR of md (backend.Lower).
-func Lower(md *core.ModuleData, opt int) (*backend.Module, backend.Report, error) {
-	o, err := Options(opt)
-	if err != nil {
-		return nil, backend.Report{}, err
-	}
-	engine, err := Engine()
-	if err != nil {
-		return nil, backend.Report{}, err
-	}
-	return backend.Lower(*md, hash.Bytes(core.Encode(*md)), o, engine)
-}
-
-// Emit is the relocatable object of md (backend.Emit).
-func Emit(md *core.ModuleData, opt int) (*backend.Object, backend.Report, error) {
-	o, err := Options(opt)
-	if err != nil {
-		return nil, backend.Report{}, err
-	}
-	engine, err := Engine()
-	if err != nil {
-		return nil, backend.Report{}, err
-	}
-	return backend.Emit(*md, hash.Bytes(core.Encode(*md)), o, engine)
-}
-
-// Regions are the list scheduler's regions of md (backend.SchedulingRegions).
-func Regions(md *core.ModuleData, opt int) ([]backend.SchedRegion, error) {
+// Lower is the optimized SSA MIR of md (backend.Lower), a module v's
+// derives from; the optimization changes the backend refused are noted on
+// v (domains.View.NoteRefused).
+func Lower(v *domains.View, md *core.ModuleData, opt int) (*backend.Module, error) {
 	o, err := Options(opt)
 	if err != nil {
 		return nil, err
@@ -68,5 +45,39 @@ func Regions(md *core.ModuleData, opt int) ([]backend.SchedRegion, error) {
 	if err != nil {
 		return nil, err
 	}
-	return backend.SchedulingRegions(*md, o, engine)
+	m, rep, err := backend.Lower(*md, hash.Bytes(core.Encode(*md)), o, engine)
+	v.NoteRefused(rep.ChangesRefused)
+	return m, err
+}
+
+// Emit is the relocatable object of md (backend.Emit), noting refused
+// changes on v as Lower does.
+func Emit(v *domains.View, md *core.ModuleData, opt int) (*backend.Object, error) {
+	o, err := Options(opt)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := Engine()
+	if err != nil {
+		return nil, err
+	}
+	obj, rep, err := backend.Emit(*md, hash.Bytes(core.Encode(*md)), o, engine)
+	v.NoteRefused(rep.ChangesRefused)
+	return obj, err
+}
+
+// Regions are the list scheduler's regions of v's module
+// (backend.SchedulingRegions), noting refused changes on v as Lower does.
+func Regions(v *domains.View, opt int) ([]backend.SchedRegion, error) {
+	o, err := Options(opt)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := Engine()
+	if err != nil {
+		return nil, err
+	}
+	rs, rep, err := backend.SchedulingRegions(*v.Data, o, engine)
+	v.NoteRefused(rep.ChangesRefused)
+	return rs, err
 }

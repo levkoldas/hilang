@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-txn line=15 message="deposits: key Acct merges conflicts but has a non-commutative write"
 module example::txn_merge where
   @[open] import std::transaction
 

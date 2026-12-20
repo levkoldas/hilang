@@ -1,0 +1,8 @@
+module example::hls_clamp where
+  // A saturating datapath (§52.2): two signed comparisons on comparators
+  // and two conditionals on multiplexers, within 4 cycles on 4 units.
+  @[hls(4, 4)]
+  total fn clamp (x : Int) (lo : Int) (hi : Int) : Int
+    = if x < lo then lo else if x > hi then hi else x
+
+  total fn main (k : Int) : Int = clamp k 0 3

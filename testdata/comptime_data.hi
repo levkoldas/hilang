@@ -1,0 +1,22 @@
+/// Compile-time evaluation over data and strings: the values are computed
+/// when the module is elaborated and quoted back as constructors and
+/// literals, so `table` and `label` are constants in CORE.
+module example::comptime_data where
+
+  data Seq where
+    Done : Seq
+    More : Int -> Seq -> Seq
+
+  total fn upto (n : Int) : Seq
+    = if n ≤ 0 then Done else More n (upto (n - 1))
+
+  total fn sumSeq (s : Seq) : Int
+    = match s with
+      | Done => 0
+      | More x rest => x + sumSeq rest
+
+  total fn table : Seq = comptime { upto 6 }
+
+  total fn label : String = comptime { string_concat "seq" (string_slice "!?" 0 1) }
+
+  total fn main : Int = sumSeq table + string_len label

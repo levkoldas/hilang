@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-lang line=7 message="sandboxed: operation Clock.now is not provided by platform Console"
 module reject::platform_escape where
   effect Console { log : String -> Int }
   effect Clock { now : Unit -> Int }

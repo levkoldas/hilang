@@ -118,7 +118,8 @@ func computeModRef(m *Module) map[string]*modRef {
 			for ii := range b.Insts {
 				inst := &b.Insts[ii]
 				switch inst.Op {
-				case OpLoad, OpLoadByte, OpAtomic, OpSys, OpJoin, OpHeapMark, OpRegionEnter, OpProfileBase:
+				case OpLoad, OpLoadByte, OpAtomic, OpSys, OpJoin, OpHeapMark, OpRegionEnter, OpProfileBase,
+					OpCallIndirect, OpMMIORead, OpMMIOWrite:
 					flag(&s.reads)
 				case OpVector:
 					flag(&s.reads)
@@ -126,12 +127,35 @@ func computeModRef(m *Module) map[string]*modRef {
 					flag(&s.allocates)
 				}
 				switch inst.Op {
+				case OpMMIORead, OpMMIOWrite:
+					// A device may write memory by DMA.
+					if !s.modIndirect {
+						s.modIndirect, changed = true, true
+					}
+				case OpCallIndirect:
+					// Its callee does what its declared row allows.
+					allocates, anything := indirectWrites(inst)
+					if anything && !s.modIndirect {
+						s.modIndirect, changed = true, true
+					}
+					if allocates {
+						flag(&s.allocates)
+					}
+					for _, arg := range inst.Args {
+						if allocates || anything {
+							written(arg)
+						}
+						captured(arg)
+					}
 				case OpStore, OpStoreByte:
 					written(inst.A)
 					captured(inst.C)
 				case OpVector:
-					if inst.A.Kind != NoValue {
+					if vectorStores(inst) {
 						written(inst.A)
+					}
+					if inst.Target == "fill:" {
+						captured(inst.C) // stored into every element
 					}
 				case OpAtomic:
 					if inst.Target != atomicGet {
@@ -144,11 +168,8 @@ func computeModRef(m *Module) map[string]*modRef {
 						s.modIndirect, changed = true, true
 					}
 				case OpSys:
-					switch inst.Target {
-					case sysRead:
-						written(inst.Args[1])
-					case sysPoll:
-						written(inst.Args[0])
+					for _, buf := range sysWrites(inst) {
+						written(buf)
 					}
 				case OpCall:
 					callee := sums[inst.Target]
@@ -310,11 +331,18 @@ func originsOf(fn *Function, sums map[string]*modRef) *origins {
 					for _, arg := range inst.Phi {
 						add(from(arg.Value))
 					}
+				case OpCallIndirect:
+					addOne(originUnknown)
+					for _, arg := range inst.Args {
+						add(from(arg))
+					}
 				case OpCall:
 					// A call's result may be anything it can reach: its
-					// captured arguments or unknown memory.
+					// captured arguments or unknown memory. An evacuation's
+					// is a copy outside the region it ends (evacuate.go),
+					// whose objects the call made or the region did not.
 					addOne(originUnknown)
-					if s := sums[inst.Target]; s != nil {
+					if s := sums[inst.Target]; s != nil && !isRegionEvacuation(inst) {
 						for j, arg := range inst.Args {
 							if s.captures[j] {
 								add(from(arg))
@@ -427,6 +455,14 @@ func newMemAnalysis(fn *Function, sums map[string]*modRef) *memAnalysis {
 			switch inst.Op {
 			case OpStore, OpStoreByte:
 				escape(inst.C)
+			case OpVector:
+				if inst.Target == "fill:" {
+					escape(inst.C) // stored into every element
+				}
+			case OpCallIndirect:
+				for _, arg := range inst.Args {
+					escape(arg)
+				}
 			case OpCall:
 				s := sums[inst.Target]
 				for j, arg := range inst.Args {
@@ -495,17 +531,16 @@ func (a *memAnalysis) clobbers(inst *Inst, ac access) bool {
 	case OpStoreByte:
 		return a.mayAlias(a.accessOf(inst.A, inst.B, 1), ac)
 	case OpVector:
-		return inst.A.Kind != NoValue && a.mayAlias(a.wholeObject(inst.A), ac)
+		return vectorStores(inst) && a.mayAlias(a.wholeObject(inst.A), ac)
 	case OpAtomic:
 		return inst.Target != atomicGet && a.mayAlias(a.wholeObject(inst.Args[0]), ac)
 	case OpSpawn, OpJoin:
 		return true
 	case OpSys:
-		switch inst.Target {
-		case sysRead:
-			return a.mayAlias(a.wholeObject(inst.Args[1]), ac)
-		case sysPoll:
-			return a.mayAlias(a.wholeObject(inst.Args[0]), ac)
+		for _, buf := range sysWrites(inst) {
+			if a.mayAlias(a.wholeObject(buf), ac) {
+				return true
+			}
 		}
 		return false
 	case OpCall:
@@ -522,7 +557,20 @@ func (a *memAnalysis) clobbers(inst *Inst, ac access) bool {
 			}
 		}
 		return false
-	case OpHeapReset, OpFence, OpRegionExit, OpFreeTop:
+	case OpCallIndirect:
+		allocates, anything := indirectWrites(inst)
+		if anything {
+			return true
+		}
+		for _, arg := range inst.Args {
+			if allocates && a.mayAlias(a.wholeObject(arg), ac) {
+				return true
+			}
+		}
+		return false
+	case OpHeapReset, OpFence, OpRegionExit, OpFreeTop, OpMMIORead, OpMMIOWrite:
+		// A device access may start or complete a device's DMA into
+		// memory: it orders every memory access.
 		return true
 	}
 	return false
@@ -531,19 +579,22 @@ func (a *memAnalysis) clobbers(inst *Inst, ac access) bool {
 // isMemoryDef reports whether inst may write memory.
 func isMemoryDef(inst *Inst, sums map[string]*modRef) bool {
 	switch inst.Op {
-	case OpStore, OpStoreByte, OpHeapReset, OpFence, OpRegionExit, OpFreeTop:
+	case OpStore, OpStoreByte, OpHeapReset, OpFence, OpRegionExit, OpFreeTop, OpMMIORead, OpMMIOWrite:
 		return true
 	case OpVector:
-		return inst.A.Kind != NoValue
+		return vectorStores(inst)
 	case OpAtomic:
 		return inst.Target != atomicGet
 	case OpSpawn, OpJoin:
 		return true
 	case OpSys:
-		return inst.Target == sysRead || inst.Target == sysPoll
+		return len(sysWrites(inst)) > 0
 	case OpCall:
 		s := sums[inst.Target]
 		return s == nil || s.writes()
+	case OpCallIndirect:
+		allocates, anything := indirectWrites(inst)
+		return allocates || anything
 	}
 	return false
 }

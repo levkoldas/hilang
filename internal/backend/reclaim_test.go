@@ -32,6 +32,13 @@ func TestVerifyReclaim(t *testing.T) {
 				{Op: OpFreeTop, A: r(1)},
 			}, Term: Term{Kind: TermIf, Cmp: CondNZ, A: r(1), Then: "loop", Else: "out"}},
 			Block{Label: "out", Term: ret}),
+		// The shared overflow exit of targets without overflow flags is
+		// reached from inside and outside a region: it ends the process.
+		"shared trap exit": fn("t",
+			Block{Label: "entry", Term: Term{Kind: TermIf, Cmp: CondNZ, A: r(5), Then: "trap", Else: "body"}},
+			Block{Label: "body", Insts: []Inst{{Op: OpRegionEnter, Dst: r(0)}}, Term: Term{Kind: TermIf, Cmp: CondNZ, A: r(5), Then: "trap", Else: "done"}},
+			Block{Label: "done", Insts: []Inst{{Op: OpRegionExit, A: r(0)}}, Term: ret},
+			Block{Label: "trap", Insts: []Inst{{Op: OpCall, Dst: r(6), Target: "t"}}, Term: Term{Kind: TermExit, Value: immediate(74)}}),
 	}
 	for name, m := range ok {
 		if _, err := verifyReclaim(m, nil); err != nil {
@@ -51,6 +58,10 @@ func TestVerifyReclaim(t *testing.T) {
 			Block{Label: "entry", Insts: []Inst{{Op: OpRegionEnter, Dst: r(0)}}, Term: Term{Kind: TermIf, Cmp: CondNZ, A: r(0), Then: "a", Else: "c"}},
 			Block{Label: "a", Insts: []Inst{{Op: OpRegionExit, A: r(0)}}, Term: Term{Kind: TermBranch, Then: "c"}},
 			Block{Label: "c", Term: ret})},
+		{"allocation after a join of different regions", stageReclaimRegion, fn("m",
+			Block{Label: "entry", Term: Term{Kind: TermIf, Cmp: CondNZ, A: r(5), Then: "join", Else: "body"}},
+			Block{Label: "body", Insts: []Inst{{Op: OpRegionEnter, Dst: r(0)}}, Term: Term{Kind: TermBranch, Then: "join"}},
+			Block{Label: "join", Insts: []Inst{{Op: OpAlloc, Dst: r(1), A: immediate(4)}}, Term: Term{Kind: TermExit, Value: immediate(74)}})},
 		{"return inside a region", stageReclaimRegion, fn("i", Block{Label: "entry", Insts: []Inst{
 			{Op: OpRegionEnter, Dst: r(0)},
 		}, Term: ret})},

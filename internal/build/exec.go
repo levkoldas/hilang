@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -17,7 +18,6 @@ import (
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -26,24 +26,51 @@ import (
 )
 
 // command is one process an action runs: argv over the declared inputs
-// (workspace-relative paths), producing the declared outputs.
+// (paths relative to the input root), producing the declared outputs.
 type command struct {
 	Argv       []string
 	Env        map[string]string
 	Inputs     map[string][]byte
 	Executable map[string]bool
-	Outputs    []string
+	// Symlinks are input symbolic links by path: their targets, relative
+	// and inside the input root.
+	Symlinks map[string]string
+	// Dir is the working directory relative to the input root; empty is
+	// the root. Outputs are relative to it.
+	Dir     string
+	Outputs []string
 	// Tools are the digests of the tool binaries the command needs; an
 	// executor runs it only with exactly these tools.
 	Tools map[string]hash.Hash
 }
 
+// outputNode is one node of an output tree.
+type outputNode struct {
+	Kind       nodeKind
+	Data       []byte
+	Executable bool
+	// Target is a symlink's target.
+	Target string
+}
+
+type nodeKind uint8
+
+const (
+	nodeFile nodeKind = iota
+	nodeDir
+	nodeSymlink
+)
+
 // commandResult is a finished command.
 type commandResult struct {
 	ExitCode int
-	Outputs  map[string][]byte
-	Stdout   []byte
-	Stderr   []byte
+	// Outputs are the nodes the command left at its declared output
+	// paths, by slash-separated path relative to its working directory: a
+	// declared file or symlink, or a declared directory with every node
+	// beneath it. A declared path the command did not create is absent.
+	Outputs map[string]outputNode
+	Stdout  []byte
+	Stderr  []byte
 	// Enforced is the isolation the executor reports; Worker names it.
 	Enforced Enforcement
 	Worker   string
@@ -59,6 +86,18 @@ func (r *commandResult) err(argv []string) error {
 		msg = strings.TrimSpace(string(r.Stdout))
 	}
 	return fmt.Errorf("%s: exit status %d: %s", strings.Join(argv, " "), r.ExitCode, msg)
+}
+
+// file is the content of the declared output file p.
+func (r *commandResult) file(p string) ([]byte, error) {
+	n, ok := r.Outputs[p]
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("declared output %s was not produced", p)
+	case n.Kind != nodeFile:
+		return nil, fmt.Errorf("declared output %s is not a regular file", p)
+	}
+	return n.Data, nil
 }
 
 // executor runs commands.
@@ -86,6 +125,9 @@ func (l *localExecutor) run(_ context.Context, cmd command) (commandResult, erro
 	if err := l.checkTools(cmd.Tools); err != nil {
 		return res, err
 	}
+	if cmd.Dir != "" && !filepath.IsLocal(cmd.Dir) {
+		return res, fmt.Errorf("working directory %q is not inside the input root", cmd.Dir)
+	}
 	keys := make([]string, 0, len(cmd.Env))
 	for k := range cmd.Env {
 		keys = append(keys, k)
@@ -103,33 +145,48 @@ func (l *localExecutor) run(_ context.Context, cmd command) (commandResult, erro
 		}
 		extra = append(extra, bind{Host: real, Target: toolDir + "/hic"})
 	}
-	root, binds, err := prepareRoot(cmd.Inputs, cmd.Executable, extra)
+	root, binds, err := prepareRoot(cmd.Inputs, cmd.Executable, cmd.Symlinks, extra)
 	if err != nil {
 		return res, err
 	}
 	defer os.RemoveAll(root)
+	wd := filepath.Join(root, "work", filepath.FromSlash(cmd.Dir))
+	// The command finds its working directory and the parents of its
+	// outputs in place.
+	if err := os.MkdirAll(wd, 0o755); err != nil {
+		return res, err
+	}
+	for _, o := range cmd.Outputs {
+		if !filepath.IsLocal(o) {
+			return res, fmt.Errorf("output %q is not inside the working directory", o)
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(wd, o)), 0o755); err != nil {
+			return res, err
+		}
+	}
 	var stdout, stderr bytes.Buffer
 	var c *exec.Cmd
 	if l.sandbox == "none" {
 		argv0 := cmd.Argv[0]
 		if argv0 == "hic" {
 			argv0 = l.hic
-		} else if rel, ok := strings.CutPrefix(argv0, "./"); ok {
-			argv0 = filepath.Join(root, "work", rel)
+		} else if strings.Contains(argv0, "/") && !filepath.IsAbs(argv0) {
+			argv0 = filepath.Join(wd, argv0)
 		}
 		path, err := exec.LookPath(argv0)
 		if err != nil {
 			return res, err
 		}
 		c = exec.Command(path, cmd.Argv[1:]...)
-		c.Dir, c.Env = filepath.Join(root, "work"), env
+		c.Dir, c.Env = wd, env
 		c.Stdout, c.Stderr = &stdout, &stderr
 		res.Enforced = Enforcement{Kind: "none", Env: envKeys(env)}
 		if err := c.Start(); err != nil {
 			return res, err
 		}
 	} else {
-		c, res.Enforced, err = startSandboxed(sandboxSpec{Root: root, Binds: binds, Argv: cmd.Argv, Env: env}, nil, &stdout, &stderr)
+		spec := sandboxSpec{Root: root, Binds: binds, Argv: cmd.Argv, Env: env, Dir: cmd.Dir}
+		c, res.Enforced, err = startSandboxed(spec, nil, &stdout, &stderr)
 		if err != nil {
 			return res, err
 		}
@@ -148,15 +205,60 @@ func (l *localExecutor) run(_ context.Context, cmd command) (commandResult, erro
 	if err != nil {
 		return res, err
 	}
-	res.Outputs = map[string][]byte{}
-	for _, o := range cmd.Outputs {
-		data, err := os.ReadFile(filepath.Join(root, "work", o))
+	res.Outputs, err = collectOutputs(wd, cmd.Outputs)
+	return res, err
+}
+
+// collectOutputs reads the declared output paths under dir: files,
+// symlinks, and directories with everything beneath them.
+func collectOutputs(dir string, declared []string) (map[string]outputNode, error) {
+	out := map[string]outputNode{}
+	var add func(rel string) error
+	add = func(rel string) error {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
 		if err != nil {
-			return res, fmt.Errorf("declared output %s was not produced: %w", o, err)
+			return err
 		}
-		res.Outputs[o] = data
+		switch mode := info.Mode(); {
+		case mode.IsRegular():
+			data, err := os.ReadFile(full)
+			if err != nil {
+				return err
+			}
+			out[rel] = outputNode{Kind: nodeFile, Data: data, Executable: mode&0o111 != 0}
+		case mode&fs.ModeSymlink != 0:
+			target, err := os.Readlink(full)
+			if err != nil {
+				return err
+			}
+			out[rel] = outputNode{Kind: nodeSymlink, Target: target}
+		case mode.IsDir():
+			out[rel] = outputNode{Kind: nodeDir}
+			entries, err := os.ReadDir(full)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if err := add(path.Join(rel, e.Name())); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("output %s is a %s, not a file, directory or symlink", rel, mode.Type())
+		}
+		return nil
 	}
-	return res, nil
+	for _, o := range declared {
+		rel := path.Clean(filepath.ToSlash(o))
+		if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel))); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := add(rel); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // checkTools refuses a command whose tools differ from this executor's.
@@ -186,19 +288,21 @@ type remoteExecutor struct {
 
 func (x *remoteExecutor) name() string { return x.r.endpoint }
 
-// inputTree encodes inputs as REAPI Directory messages: the root's digest
-// and every blob (files and directories) by address.
-func inputTree(inputs map[string][]byte, executable map[string]bool) (*repb.Digest, map[hash.Hash][]byte, error) {
-	blobs := map[hash.Hash][]byte{}
+// inputTree encodes an input root as REAPI Directory messages: the root's
+// digest, with every blob (files and directories) added to blobs.
+func inputTree(inputs map[string][]byte, executable map[string]bool, symlinks map[string]string, blobs wireBlobs) (*repb.Digest, error) {
 	type dir struct {
-		files map[string]*repb.FileNode
-		dirs  map[string]*dir
+		files    map[string]*repb.FileNode
+		symlinks map[string]*repb.SymlinkNode
+		dirs     map[string]*dir
 	}
-	newDir := func() *dir { return &dir{files: map[string]*repb.FileNode{}, dirs: map[string]*dir{}} }
+	newDir := func() *dir {
+		return &dir{files: map[string]*repb.FileNode{}, symlinks: map[string]*repb.SymlinkNode{}, dirs: map[string]*dir{}}
+	}
 	root := newDir()
-	for name, data := range inputs {
+	parent := func(name string) (*dir, string, error) {
 		if !filepath.IsLocal(name) {
-			return nil, nil, fmt.Errorf("input %q is not inside the workspace", name)
+			return nil, "", fmt.Errorf("input %q is not inside the input root", name)
 		}
 		parts := strings.Split(filepath.ToSlash(name), "/")
 		d := root
@@ -208,9 +312,21 @@ func inputTree(inputs map[string][]byte, executable map[string]bool) (*repb.Dige
 			}
 			d = d.dirs[p]
 		}
-		h := hash.Bytes(data)
-		blobs[h] = data
-		d.files[parts[len(parts)-1]] = &repb.FileNode{Name: parts[len(parts)-1], Digest: digestOf(h, len(data)), IsExecutable: executable[name]}
+		return d, parts[len(parts)-1], nil
+	}
+	for name, data := range inputs {
+		d, base, err := parent(name)
+		if err != nil {
+			return nil, err
+		}
+		d.files[base] = &repb.FileNode{Name: base, Digest: blobs.add(data), IsExecutable: executable[name]}
+	}
+	for name, target := range symlinks {
+		d, base, err := parent(name)
+		if err != nil {
+			return nil, err
+		}
+		d.symlinks[base] = &repb.SymlinkNode{Name: base, Target: target}
 	}
 	var encode func(*dir) (*repb.Digest, error)
 	encode = func(d *dir) (*repb.Digest, error) {
@@ -225,10 +341,12 @@ func inputTree(inputs map[string][]byte, executable map[string]bool) (*repb.Dige
 			}
 			msg.Directories = append(msg.Directories, &repb.DirectoryNode{Name: n, Digest: child})
 		}
-		return putProto(blobs, msg)
+		for _, n := range sortedNames(d.symlinks) {
+			msg.Symlinks = append(msg.Symlinks, d.symlinks[n])
+		}
+		return blobs.addProto(msg)
 	}
-	digest, err := encode(root)
-	return digest, blobs, err
+	return encode(root)
 }
 
 func sortedNames[V any](m map[string]V) []string {
@@ -240,20 +358,10 @@ func sortedNames[V any](m map[string]V) []string {
 	return names
 }
 
-// putProto adds msg's deterministic encoding to blobs.
-func putProto(blobs map[hash.Hash][]byte, msg proto.Message) (*repb.Digest, error) {
-	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
-	if err != nil {
-		return nil, err
-	}
-	h := hash.Bytes(data)
-	blobs[h] = data
-	return digestOf(h, len(data)), nil
-}
-
 func (x *remoteExecutor) run(ctx context.Context, cmd command) (commandResult, error) {
 	var res commandResult
-	rootDigest, blobs, err := inputTree(cmd.Inputs, cmd.Executable)
+	blobs := wireBlobs{}
+	rootDigest, err := inputTree(cmd.Inputs, cmd.Executable, cmd.Symlinks, blobs)
 	if err != nil {
 		return res, err
 	}
@@ -262,16 +370,19 @@ func (x *remoteExecutor) run(ctx context.Context, cmd command) (commandResult, e
 		platform.Properties = append(platform.Properties, &repb.Platform_Property{Name: toolProperty(name), Value: cmd.Tools[name].String()})
 	}
 	sort.Slice(platform.Properties, func(i, j int) bool { return platform.Properties[i].Name < platform.Properties[j].Name })
-	command := &repb.Command{Arguments: cmd.Argv, OutputPaths: append([]string(nil), cmd.Outputs...), Platform: platform}
+	command := &repb.Command{
+		Arguments: cmd.Argv, OutputPaths: append([]string(nil), cmd.Outputs...), Platform: platform,
+		WorkingDirectory: cmd.Dir,
+	}
 	sort.Strings(command.OutputPaths)
 	for _, k := range sortedNames(cmd.Env) {
 		command.EnvironmentVariables = append(command.EnvironmentVariables, &repb.Command_EnvironmentVariable{Name: k, Value: cmd.Env[k]})
 	}
-	commandDigest, err := putProto(blobs, command)
+	commandDigest, err := blobs.addProto(command)
 	if err != nil {
 		return res, err
 	}
-	actionDigest, err := putProto(blobs, &repb.Action{CommandDigest: commandDigest, InputRootDigest: rootDigest, Platform: platform})
+	actionDigest, err := blobs.addProto(&repb.Action{CommandDigest: commandDigest, InputRootDigest: rootDigest, Platform: platform})
 	if err != nil {
 		return res, err
 	}
@@ -296,22 +407,22 @@ func (x *remoteExecutor) run(ctx context.Context, cmd command) (commandResult, e
 	if ar == nil {
 		return res, fmt.Errorf("remote execution on %s returned no result", x.r.endpoint)
 	}
-	want := map[hash.Hash]int64{}
-	paths := map[string]hash.Hash{}
+	want := map[wireHash]int64{}
+	files := map[string]wireHash{}
 	for _, f := range ar.OutputFiles {
-		h, err := parseDigest(f.Digest)
+		h, err := parseWire(f.Digest)
 		if err != nil {
 			return res, err
 		}
-		want[h], paths[f.Path] = f.Digest.SizeBytes, h
+		want[h], files[f.Path] = f.Digest.SizeBytes, h
 	}
-	var stdoutH, stderrH hash.Hash
+	var stdoutH, stderrH wireHash
 	for _, s := range []struct {
 		d *repb.Digest
-		h *hash.Hash
+		h *wireHash
 	}{{ar.StdoutDigest, &stdoutH}, {ar.StderrDigest, &stderrH}} {
 		if s.d != nil {
-			if *s.h, err = parseDigest(s.d); err != nil {
+			if *s.h, err = parseWire(s.d); err != nil {
 				return res, err
 			}
 			want[*s.h] = s.d.SizeBytes
@@ -340,13 +451,9 @@ func (x *remoteExecutor) run(ctx context.Context, cmd command) (commandResult, e
 	if res.ExitCode != 0 {
 		return res, nil
 	}
-	res.Outputs = map[string][]byte{}
-	for _, o := range cmd.Outputs {
-		h, ok := paths[path.Clean(o)]
-		if !ok {
-			return res, fmt.Errorf("remote execution on %s did not produce %s", x.r.endpoint, o)
-		}
-		res.Outputs[o] = fetched[h]
+	res.Outputs = map[string]outputNode{}
+	for _, f := range ar.OutputFiles {
+		res.Outputs[path.Clean(f.Path)] = outputNode{Kind: nodeFile, Data: fetched[files[f.Path]], Executable: f.IsExecutable}
 	}
 	return res, nil
 }

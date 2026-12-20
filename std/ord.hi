@@ -2,8 +2,9 @@
 module std::ord where
   @[open] import std::eq
 
-  /// Totally ordered types: `le` is the order; `lt`, `ge` and `gt` default
-  /// to its derived forms.
+  /// Totally ordered types: `le` is a total order whose antisymmetry is
+  /// the class's equality; `lt`, `ge` and `gt` are its derived forms (the
+  /// defaults). Every instance proves the laws.
   class Ord (a : Type) extends Eq a where
     le : a -> a -> Bool
     lt : a -> a -> Bool
@@ -12,6 +13,18 @@ module std::ord where
     lt x y = if le x y then ne x y else false
     ge x y = le y x
     gt x y = lt y x
+    /// Any two values are ordered.
+    @[law] theorem le_total (x : a) (y : a) : le x y = true ∨ le y x = true
+    /// The order is transitive.
+    @[law] theorem le_trans (x : a) (y : a) (z : a) (h1 : {p : Prop | le x y = true}) (h2 : {p : Prop | le y z = true}) : le x z = true
+    /// Values ordered both ways are equal.
+    @[law] theorem le_antisymm (x : a) (y : a) (h1 : {p : Prop | le x y = true}) (h2 : {p : Prop | le y x = true}) : eq x y = true
+    /// `lt` is the strict order: ordered and unequal.
+    @[law] theorem lt_def (x : a) (y : a) : (lt x y = true ∧ le x y = true ∧ ne x y = true) ∨ (lt x y = false ∧ (le x y = false ∨ ne x y = false))
+    /// `ge` is the converse order.
+    @[law] theorem ge_def (x : a) (y : a) : ge x y = le y x
+    /// `gt` is the converse strict order.
+    @[law] theorem gt_def (x : a) (y : a) : gt x y = lt y x
 
   instance ordInt : Ord Int where
     le x y = x ≤ y
@@ -23,6 +36,11 @@ module std::ord where
 
   instance ordBool : Ord Bool where
     le x y = if x then y else true
+
+  /// Characters in code-point order.
+  instance ordChar : Ord Char where
+    le x y = x ≤ y
+    lt x y = x < y
 
   /// The larger of two values.
   total fn maxOf [o : Ord a] (x : a) (y : a) : a = if le x y then y else x

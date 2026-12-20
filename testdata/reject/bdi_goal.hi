@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-bdi line=9 message="courier: goal delivered cannot be achieved by any plan"
 module example::bdi_goal where
   @[open] import std::bdi
 

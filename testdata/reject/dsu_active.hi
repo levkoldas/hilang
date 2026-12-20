@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-resilience line=5 message="update point in swap, reached from get1: get1 is active when it is replaced by get2"
 module example::dsu_active where
   @[open] import std::resilience
 

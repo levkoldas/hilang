@@ -31,7 +31,7 @@ func bpfTestWord(t *testing.T, code []byte, index int) uint64 {
 
 func bpfTestEncode(t *testing.T, blocks ...Block) []byte {
 	t.Helper()
-	code, _, err := encodeBPFModule(&Module{
+	code, _, _, _, _, err := encodeBPFModule(&Module{
 		Entry: "main", Target: BPF,
 		Functions: []Function{{Name: "main", Blocks: blocks}},
 	})
@@ -91,7 +91,7 @@ func TestBPFEncodeCallPatchesRelativePseudoCall(t *testing.T) {
 			}}},
 		},
 	}
-	code, _, err := encodeBPFModule(m)
+	code, _, _, _, _, err := encodeBPFModule(m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestBPFEncodeSelectSignedCompareBothArms(t *testing.T) {
 }
 
 func TestBPFEncodeRejectsPhi(t *testing.T) {
-	_, _, err := encodeBPFModule(&Module{
+	_, _, _, _, _, err := encodeBPFModule(&Module{
 		Entry: "main", Target: BPF,
 		Functions: []Function{{Name: "main", Blocks: []Block{{
 			Label: "entry",
@@ -321,24 +321,29 @@ func TestBPFEncodeRejectsPhi(t *testing.T) {
 	}
 }
 
-// TestBPFEncodeCallSwapsArgumentCycle: arguments move into r1–r5 as one
-// parallel copy; a cycle (r1 ↔ r2) is broken by exchanging the registers
-// with three xors, since r4/r5 may be destinations and nothing is free.
-func TestBPFEncodeCallSwapsArgumentCycle(t *testing.T) {
-	code, _, err := encodeBPFModule(&Module{Entry: "main", Target: BPF, Functions: []Function{
+// TestBPFEncodeCallBreaksArgumentCycle: arguments move into r1–r5 as one
+// parallel copy; a cycle (r1 ↔ r2) is broken by parking r1 in r0, which
+// the call clobbers anyway, never by xor exchanges: the verifier rejects
+// xor on a context or map pointer.
+func TestBPFEncodeCallBreaksArgumentCycle(t *testing.T) {
+	code, _, _, _, _, err := encodeBPFModule(&Module{Entry: "main", Target: BPF, Functions: []Function{
 		{Name: "main", Blocks: []Block{{Label: "entry", Insts: []Inst{
-			{Op: OpCall, Dst: bpfTestReg(0), Target: "main", Args: []Value{bpfTestReg(3), bpfTestReg(2), bpfTestImm(7)}},
+			{Op: OpCall, Dst: bpfTestReg(0), Target: "worker", Args: []Value{bpfTestReg(3), bpfTestReg(2), bpfTestImm(7)}},
 		}, Term: Term{Kind: TermExit, Value: bpfTestReg(0)}}}},
+		{Name: "worker", Params: []Class{ClassInt, ClassInt, ClassInt}, Result: ClassInt,
+			Blocks: []Block{{Label: "entry", Term: Term{Kind: TermReturn, Value: bpfTestImm(0)}}}},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	bpfTestExpect(t, code,
-		[]byte{0xb7, 0x03, 0, 0, 0x07, 0, 0, 0},          // r3 = 7
-		[]byte{0xaf, 0x21, 0, 0, 0, 0, 0, 0},             // r1 ^= r2
-		[]byte{0xaf, 0x12, 0, 0, 0, 0, 0, 0},             // r2 ^= r1
-		[]byte{0xaf, 0x21, 0, 0, 0, 0, 0, 0},             // r1 ^= r2
-		[]byte{0x85, 0x10, 0, 0, 0xfb, 0xff, 0xff, 0xff}, // call main (pc-relative -5)
+		[]byte{0xb7, 0x03, 0, 0, 0x07, 0, 0, 0}, // r3 = 7
+		[]byte{0xbf, 0x10, 0, 0, 0, 0, 0, 0},    // r0 = r1
+		[]byte{0xbf, 0x21, 0, 0, 0, 0, 0, 0},    // r1 = r2
+		[]byte{0xbf, 0x02, 0, 0, 0, 0, 0, 0},    // r2 = r0
+		[]byte{0x85, 0x10, 0, 0, 0x01, 0, 0, 0}, // call worker (pc-relative +1)
+		bpfTestExitInsn,
+		[]byte{0xb7, 0x00, 0, 0, 0, 0, 0, 0}, // worker: r0 = 0
 		bpfTestExitInsn,
 	)
 }

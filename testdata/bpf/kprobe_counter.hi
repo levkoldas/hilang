@@ -1,0 +1,20 @@
+module example::kprobe_counter where
+  /// A kprobe counter on do_unlinkat(dfd, name): it counts the calls of
+  /// each process, records the time of each call in a ring buffer and
+  /// traces the first argument.
+  @[open] import std::bpf
+
+  @[bpf_map(hash, 4096)]
+  total fn calls : Map Int Int = declared
+
+  @[bpf_map(ringbuf, 4096)]
+  total fn events : RingBuf = declaredRing
+
+  @[section("kprobe/do_unlinkat")]
+  @[license("GPL")]
+  total fn main (c : PtRegs) : Int ! {Bpf}
+    = let pid = currentPid in
+      let counted = add calls pid 1 in
+      let logged = output events ktimeGetNs in
+      let traced = perform Bpf.tracePrintk("unlinkat dfd=%lld pid=%lld", arg1 c, pid, 0) in
+      0

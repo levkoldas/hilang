@@ -1,0 +1,598 @@
+/// The lexer of the self-hosted front end: internal/syntax's scanner and
+/// layout (lexer.go) for the parser's token stream, step for step —
+/// tokens with their byte spans and 1-based lines and columns (tab stops
+/// every 8), comments kept, NEWLINE, INDENT and DEDENT synthesized by the
+/// offside rule, and every lexical and layout error recorded.
+module bootstrap::hi1::lexer where
+  @[open] import std::list
+  import std::string as S
+  import bootstrap::hi1::unicode as U
+
+  // Token kinds, numbered as internal/syntax.TokenKind.
+  fn tEOF : Int = 0
+  fn tIdent : Int = 1
+  fn tQIdent : Int = 2
+  fn tInt : Int = 3
+  fn tFloat : Int = 4
+  fn tString : Int = 5
+  fn tChar : Int = 6
+  fn tKeyword : Int = 7
+  fn tSymbol : Int = 8
+  fn tComment : Int = 9
+  fn tDoc : Int = 10
+  fn tProofNote : Int = 11
+  fn tNewline : Int = 12
+  fn tIndent : Int = 13
+  fn tDedent : Int = 14
+  fn tInvalid : Int = 15
+
+  /// A token: kind, text, line, column and byte span [lo, hi).
+  data Tok where
+    MkTok : Int -> String -> Int -> Int -> Int -> Int -> Tok
+
+  fn tokKind (t : Tok) : Int
+    = match t with
+      | MkTok k x l c lo hi => k
+
+  fn tokText (t : Tok) : String
+    = match t with
+      | MkTok k x l c lo hi => x
+
+  fn tokLine (t : Tok) : Int
+    = match t with
+      | MkTok k x l c lo hi => l
+
+  fn tokCol (t : Tok) : Int
+    = match t with
+      | MkTok k x l c lo hi => c
+
+  fn tokLo (t : Tok) : Int
+    = match t with
+      | MkTok k x l c lo hi => lo
+
+  fn tokHi (t : Tok) : Int
+    = match t with
+      | MkTok k x l c lo hi => hi
+
+  /// A diagnostic (internal/syntax.Error): message, line, column, byte
+  /// span and the sorted distinct expected spellings.
+  data Err where
+    MkErr : String -> Int -> Int -> Int -> Int -> List String -> Err
+
+  fn errLo (e : Err) : Int
+    = match e with
+      | MkErr m l c lo hi x => lo
+
+  partial fn insertSorted (s : String) (xs : List String) : List String
+    = match xs with
+      | Nil => Cons s Nil
+      | Cons x rest => if S::compare s x ≤ 0 then Cons s xs else Cons x (insertSorted s rest)
+
+  partial fn sortStrings (xs : List String) (acc : List String) : List String
+    = match xs with
+      | Nil => acc
+      | Cons x rest => sortStrings rest (insertSorted x acc)
+
+  partial fn dedupe (xs : List String) : List String
+    = match xs with
+      | Nil => Nil
+      | Cons x rest => (match rest with
+                        | Nil => xs
+                        | Cons y more => if string_eq x y then dedupe rest else Cons x (dedupe rest))
+
+  /// internal/syntax newSpanError.
+  fn spanError (msg : String) (line : Int) (col : Int) (lo : Int) (hi : Int) (expected : List String) : Err
+    = MkErr msg line col lo (if hi ≤ lo then lo + 1 else hi) (dedupe (sortStrings expected Nil))
+
+  /// internal/syntax newError: a one-byte span at offset.
+  fn newError (msg : String) (line : Int) (col : Int) (offset : Int) (expected : List String) : Err
+    = spanError msg line col offset (offset + 1) expected
+
+  partial fn insertErr (e : Err) (xs : List Err) : List Err
+    = match xs with
+      | Nil => Cons e Nil
+      | Cons x rest => if errLo e < errLo x then Cons e xs else Cons x (insertErr e rest)
+
+  partial fn sortErrsFrom (xs : List Err) (acc : List Err) : List Err
+    = match xs with
+      | Nil => reverse acc
+      | Cons x rest => sortErrsFrom rest (insertErrRev x acc)
+
+  /// acc is sorted by descending offset, later errors first among equal
+  /// offsets: x goes before the first entry not after it.
+  partial fn insertErrRev (e : Err) (xs : List Err) : List Err
+    = match xs with
+      | Nil => Cons e Nil
+      | Cons x rest => if errLo e ≥ errLo x then Cons e xs else Cons x (insertErrRev e rest)
+
+  /// The errors in discovery order, stably sorted by offset.
+  fn sortErrs (xs : List Err) : List Err = sortErrsFrom xs Nil
+
+  // ---- Keywords and symbols ----
+
+  partial fn member (s : String) (xs : List String) : Bool
+    = match xs with
+      | Nil => false
+      | Cons x rest => if string_eq s x then true else member s rest
+
+  fn keywordsFor (c : Int) : List String
+    = if c = 97 then Cons "as" (Cons "allocation" (Cons "atomic" (Cons "assume" (Cons "alloc" (Cons "atom" Nil)))))
+      else if c = 98 then Cons "by" (Cons "borrow" Nil)
+      else if c = 99 then Cons "constant_time" (Cons "consume" (Cons "cap" (Cons "comptime" Nil)))
+      else if c = 100 then Cons "data" (Cons "decreases" (Cons "decreasing_by" (Cons "drop" (Cons "div" Nil))))
+      else if c = 101 then Cons "effect" (Cons "else" (Cons "ensures" (Cons "erased" (Cons "exn" Nil))))
+      else if c = 102 then Cons "fn" (Cons "flow" (Cons "false" Nil))
+      else if c = 104 then Cons "hash" (Cons "handler" (Cons "handle" Nil))
+      else if c = 105 then Cons "import" (Cons "in" (Cons "if" (Cons "instance" (Cons "inl" (Cons "inr" (Cons "io" Nil))))))
+      else if c = 108 then Cons "let" (Cons "let0" (Cons "let1" (Cons "lemma" (Cons "linear" (Cons "lens" Nil)))))
+      else if c = 109 then Cons "module" (Cons "multishot" (Cons "match" (Cons "measure" (Cons "macro" (Cons "min" (Cons "max" Nil))))))
+      else if c = 110 then Cons "no_race" (Cons "no_syscall" (Cons "no_alloc" (Cons "net" Nil)))
+      else if c = 111 then Cons "oneshot" (Cons "op" Nil)
+      else if c = 112 then Cons "partial" (Cons "proof_budget" (Cons "protocol" (Cons "pure" (Cons "perform" Nil))))
+      else if c = 113 then Cons "quote" Nil
+      else if c = 114 then Cons "requires" (Cons "region" (Cons "revoke" (Cons "revise" (Cons "resume" (Cons "refl" Nil)))))
+      else if c = 115 then Cons "stack" (Cons "solver" (Cons "synchronous" (Cons "sess" (Cons "state" Nil))))
+      else if c = 116 then Cons "type" (Cons "then" (Cons "theorem" (Cons "total" (Cons "termination_by" (Cons "true" (Cons "tick" Nil))))))
+      else if c = 117 then Cons "unquote" (Cons "unrestricted" Nil)
+      else if c = 119 then Cons "where" (Cons "with" Nil)
+      else if c = 65 then Cons "Array" Nil
+      else if c = 80 then Cons "Prop" Nil
+      else if c = 83 then Cons "SProp" (Cons "Stream" Nil)
+      else if c = 84 then Cons "Type" Nil
+      else Nil
+
+  /// Whether s is a reserved word.
+  fn isKeyword (s : String) : Bool = if string_len s = 0 then false else member s (keywordsFor (string_byte s 0))
+
+  /// The symbol spellings in internal/syntax's order: the first one that
+  /// prefixes the source wins.
+  fn symbolSpells : List String
+    = Cons "::" (Cons ":=" (Cons "=>" (Cons "->" (Cons "||" (Cons "**" (Cons "&&" (Cons "++" (Cons "+%" (Cons "-%" (Cons "*%"
+      (Cons "≤" (Cons "≥" (Cons "≡" (Cons "≠" (Cons "∈" (Cons "∉" (Cons "∧" (Cons "∨" (Cons "¬" (Cons "∀" (Cons "∃" (Cons "λ" (Cons "Π" (Cons "Σ"
+      (Cons "⊢" (Cons "⇒" (Cons "▹" (Cons "⌈" (Cons "⌉" (Cons "←" (Cons "→" (Cons "∅" (Cons "⊕" (Cons "<<" (Cons ">>" (Cons "&" (Cons "^"
+      (Cons "(" (Cons ")" (Cons "{" (Cons "}" (Cons "[" (Cons "]" (Cons "<" (Cons ">" (Cons "|" (Cons ":" (Cons "=" (Cons "%" (Cons "+" (Cons "-"
+      (Cons "*" (Cons "/" (Cons "!" (Cons "?" (Cons "." (Cons "," (Cons ";" (Cons "@" Nil)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+  partial fn prefixAt (src : String) (i : Int) (s : String) (k : Int) : Bool
+    = if k ≥ string_len s then true
+      else if i + k ≥ string_len src then false
+      else if string_byte src (i + k) = string_byte s k then prefixAt src i s (k + 1)
+      else false
+
+  partial fn matchFrom (src : String) (i : Int) (spells : List String) : String
+    = match spells with
+      | Nil => ""
+      | Cons s rest => if string_byte s 0 = string_byte src i then (if prefixAt src i s 1 then s else matchFrom src i rest) else matchFrom src i rest
+
+  // ---- Character classes ----
+
+  fn isAsciiLetter (c : Int) : Bool = if c ≥ 97 then c ≤ 122 else if c ≥ 65 then c ≤ 90 else false
+
+  fn isAsciiDigit (c : Int) : Bool = if c ≥ 48 then c ≤ 57 else false
+
+  /// internal/syntax identContinues.
+  fn identContinues (c : Int) : Bool
+    = if isAsciiDigit c then true else if c = 95 then true else if c = 39 then true else if c = 33 then true else c = 63
+
+  /// internal/syntax identStart at i: the width of a name's first scalar
+  /// value, or 0.
+  fn identStart (u : U::Uni) (src : String) (i : Int) : Int
+    = let c = string_byte src i in
+      if c < 128 then (if isAsciiLetter c then 1 else if c = 95 then 1 else 0)
+      else
+        let d = U::decodeAt src i in
+        if U::isLetter u (U::runeOf d) then U::widthOf d else 0
+
+  /// The end of a name's tail from i and its excess UTF-8 bytes, packed
+  /// as end * 2^32 + extra.
+  partial fn identTail (u : U::Uni) (src : String) (i : Int) (extra : Int) : Int
+    = if i ≥ string_len src then i * 4294967296 + extra
+      else
+        let c = string_byte src i in
+        if isAsciiLetter c then identTail u src (i + 1) extra
+        else if identContinues c then identTail u src (i + 1) extra
+        else if c < 128 then i * 4294967296 + extra
+        else
+          let d = U::decodeAt src i in
+          let r = U::runeOf d in
+          if U::isLetter u r then identTail u src (i + U::widthOf d) (extra + U::widthOf d - 1)
+          else if U::isDigit u r then identTail u src (i + U::widthOf d) (extra + U::widthOf d - 1)
+          else if r ≥ 8320 then (if r ≤ 8329 then identTail u src (i + U::widthOf d) (extra + U::widthOf d - 1) else i * 4294967296 + extra)
+          else i * 4294967296 + extra
+
+  fn isHex (c : Int) : Bool = if isAsciiDigit c then true else if c ≥ 97 then c ≤ 102 else if c ≥ 65 then c ≤ 70 else false
+
+  fn hexOf (c : Int) : Int = if c ≥ 97 then c - 87 else if c ≥ 65 then c - 55 else c - 48
+
+  // ---- Layout ----
+
+  /// The layout state: the tokens so far (latest first), the indentation
+  /// stack, the unclosed opening delimiters (innermost first), the last
+  /// significant token (line 0 before the first), the errors (latest
+  /// first) and the offset of the module header's `where` (-1 after
+  /// `module` until it is seen, 0 without a header).
+  data Ly where
+    MkLy : List Tok -> List Int -> List Tok -> Tok -> List Err -> Int -> Ly
+
+  fn lyFail (ly : Ly) (e : Err) : Ly
+    = match ly with
+      | MkLy ts st opn pr es mw => MkLy ts st opn pr (Cons e es) mw
+
+  fn lyEmit (ly : Ly) (t : Tok) : Ly
+    = match ly with
+      | MkLy ts st opn pr es mw => MkLy (Cons t ts) st opn pr es mw
+
+  fn closerOf (open : String) : String = if string_eq open "(" then ")" else if string_eq open "[" then "]" else "}"
+
+  /// internal/syntax lineIndent: the visual indentation of the line
+  /// holding off.
+  partial fn lineStart (src : String) (i : Int) : Int
+    = if i > 0 then (if string_byte src (i - 1) = 10 then i else lineStart src (i - 1)) else i
+
+  partial fn indentFrom (src : String) (i : Int) (off : Int) (n : Int) : Int
+    = if i < off then
+        (let c = string_byte src i in
+         if c = 32 then indentFrom src (i + 1) off (n + 1)
+         else if c = 9 then indentFrom src (i + 1) off ((n / 8 + 1) * 8)
+         else n)
+      else n
+
+  fn lineIndent (src : String) (off : Int) : Int = indentFrom src (lineStart src off) off 0
+
+  partial fn dedentTo (ts : List Tok) (st : List Int) (ind : Int) (off : Int) (t : Tok) : Ly
+    = match st with
+      | Nil => MkLy ts st Nil t Nil 0
+      | Cons top rest => if ind < top then dedentTo (Cons (MkTok tDedent "" (tokLine t) (tokCol t) off off) ts) rest ind off t else MkLy ts st Nil t Nil 0
+
+  /// The layout tokens before t: a NEWLINE when t starts a later line
+  /// outside brackets, then an INDENT after `where` or DEDENTs.
+  fn layoutBefore (src : String) (ly : Ly) (t : Tok) : Ly
+    = match ly with
+      | MkLy ts st opn pr es mw =>
+        if tokLine pr = 0 then ly
+        else if tokLine t ≤ tokLine pr then ly
+        else (match opn with
+              | Cons o more => ly
+              | Nil =>
+                let off = tokHi pr in
+                let ts1 = Cons (MkTok tNewline "\n" (tokLine pr) (tokCol pr) off off) ts in
+                let afterWhere = (if tokKind pr = tKeyword then string_eq (tokText pr) "where" else false) in
+                let ind = tokCol t - 1 in
+                if afterWhere then
+                  (if string_eq (tokText t) "{" then MkLy ts1 st opn pr es mw
+                   else
+                     let moduleBody = (match st with
+                                       | Nil => mw = tokLo pr
+                                       | Cons s r => false) in
+                     let li = lineIndent src (tokLo pr) in
+                     if ind < li then MkLy ts1 st opn pr (Cons (newError "expected an indented block after 'where'" (tokLine t) (tokCol t) (tokLo t) (Cons "INDENT" (Cons "{" Nil))) es) mw
+                     else if ind = li then
+                       (if moduleBody then MkLy (Cons (MkTok tIndent "" (tokLine t) (tokCol t) off off) ts1) (Cons ind st) opn pr es mw
+                        else MkLy ts1 st opn pr (Cons (newError "expected an indented block after 'where'" (tokLine t) (tokCol t) (tokLo t) (Cons "INDENT" (Cons "{" Nil))) es) mw)
+                     else MkLy (Cons (MkTok tIndent "" (tokLine t) (tokCol t) off off) ts1) (Cons ind st) opn pr es mw)
+                else
+                  (match dedentTo ts1 st ind off t with
+                   | MkLy ts2 st2 x y z w => MkLy ts2 st2 opn pr es mw))
+
+  /// The delimiter bookkeeping after the significant token t.
+  fn delimiters (ly : Ly) (t : Tok) : Ly
+    = if tokKind t = tSymbol then
+        (let x = tokText t in
+         if string_eq x "(" then pushOpen ly t
+         else if string_eq x "[" then pushOpen ly t
+         else if string_eq x "{" then pushOpen ly t
+         else if string_eq x ")" then closeOpen ly t
+         else if string_eq x "]" then closeOpen ly t
+         else if string_eq x "}" then closeOpen ly t
+         else ly)
+      else ly
+
+  fn pushOpen (ly : Ly) (t : Tok) : Ly
+    = match ly with
+      | MkLy ts st opn pr es mw => MkLy ts st (Cons t opn) pr es mw
+
+  fn closeOpen (ly : Ly) (t : Tok) : Ly ! {alloc}
+    = match ly with
+      | MkLy ts st opn pr es mw =>
+        match opn with
+        | Nil => MkLy ts st opn pr (Cons (newError (S::concat "unmatched closing delimiter " (tokText t)) (tokLine t) (tokCol t) (tokLo t) Nil) es) mw
+        | Cons o rest =>
+          let want = closerOf (tokText o) in
+          if string_eq want (tokText t) then MkLy ts st rest pr es mw
+          else MkLy ts st rest pr (Cons (newError (S::join "" (Cons "closing delimiter " (Cons (tokText t) (Cons " does not match " (Cons (tokText o) (Cons " at " (Cons (S::showInt (tokLine o)) (Cons ":" (Cons (S::showInt (tokCol o)) Nil))))))))) (tokLine t) (tokCol t) (tokLo t) (Cons want Nil)) es) mw
+
+  /// internal/syntax tokenLayout.push in the parser's mode: comments go
+  /// straight out, invalid tokens are dropped (their errors are
+  /// recorded), and a significant token gets its layout tokens first.
+  fn push (src : String) (ly : Ly) (t : Tok) : Ly ! {alloc}
+    = let k = tokKind t in
+      if k = tComment then lyEmit ly t
+      else if k = tDoc then lyEmit ly t
+      else if k = tProofNote then lyEmit ly t
+      else if k = tInvalid then ly
+      else
+        let ly1 = lyEmit (layoutBefore src ly t) t in
+        let ly2 = (match ly1 with
+                   | MkLy ts st opn pr es mw =>
+                     if k = tKeyword then
+                       (if string_eq (tokText t) "module" then (if tokLine pr = 0 then MkLy ts st opn pr es (-1) else ly1)
+                        else if string_eq (tokText t) "where" then (if mw = -1 then MkLy ts st opn pr es (tokLo t) else ly1)
+                        else ly1)
+                     else ly1) in
+        match delimiters ly2 t with
+        | MkLy ts st opn pr es mw => MkLy ts st opn t es mw
+
+  partial fn unclosed (opn : List Tok) (es : List Err) : List Err ! {alloc}
+    = match opn with
+      | Nil => es
+      | Cons o rest => unclosed rest (Cons (newError (S::concat "unclosed delimiter " (tokText o)) (tokLine o) (tokCol o) (tokLo o) (Cons (closerOf (tokText o)) Nil)) es)
+
+  partial fn countNewlines (src : String) (i : Int) (n : Int) : Int
+    = if i ≥ string_len src then n else countNewlines src (i + 1) (if string_byte src i = 10 then n + 1 else n)
+
+  partial fn dedents (ts : List Tok) (st : List Int) (line : Int) (off : Int) : List Tok
+    = match st with
+      | Nil => ts
+      | Cons s rest => dedents (Cons (MkTok tDedent "" line 1 off off) ts) rest line off
+
+  /// internal/syntax tokenLayout.finish.
+  fn finish (src : String) (ly : Ly) : Ly ! {alloc}
+    = match ly with
+      | MkLy ts st opn pr es mw =>
+        let es1 = unclosed (reverse opn) es in
+        let ts1 = (if tokLine pr = 0 then ts else Cons (MkTok tNewline "\n" (tokLine pr) (tokCol pr) (tokHi pr) (tokHi pr)) ts) in
+        let ts2 = (match st with
+                   | Nil => ts1
+                   | Cons s r => dedents ts1 st (1 + countNewlines src 0 0) (string_len src)) in
+        MkLy ts2 st opn pr es1 mw
+
+  // ---- Scanning ----
+
+  /// A scanned quoted literal: its decoded text and end, or an error and
+  /// the offset where it was detected.
+  data Quoted where
+    QOk : String -> Int -> Quoted
+    QErr : Err -> Int -> Quoted
+
+  /// The first index from i of the quote qc, a line break or a backslash.
+  partial fn plainEnd (src : String) (i : Int) (qc : Int) : Int
+    = if i ≥ string_len src then i
+      else
+        let c = string_byte src i in
+        if c = qc then i else if c = 10 then i else if c = 13 then i else if c = 92 then i else plainEnd src (i + 1) qc
+
+  partial fn hex4 (src : String) (i : Int) (k : Int) (acc : Int) : Int
+    = if k ≥ 4 then acc
+      else
+        let c = string_byte src (i + k) in
+        if isHex c then hex4 src i (k + 1) (acc * 16 + hexOf c) else -1
+
+  /// The escaped part of a quoted literal from i (internal/syntax
+  /// scanQuoted after its first backslash); acc holds the scalar values
+  /// decoded so far, latest first.
+  partial fn escaped (src : String) (start : Int) (qc : Int) (line : Int) (col : Int) (i : Int) (acc : List Int) : Quoted ! {alloc}
+    = if i ≥ string_len src then QErr (newError "unterminated literal" line col start Nil) i
+      else
+        let c = string_byte src i in
+        if c = qc then QOk (runesToString acc) (i + 1)
+        else if c = 10 then QErr (newError "unterminated literal" line col start Nil) i
+        else if c = 13 then QErr (newError "unterminated literal" line col start Nil) i
+        else if c ≠ 92 then (let d = U::decodeAt src i in escaped src start qc line col (i + U::widthOf d) (Cons (U::runeOf d) acc))
+        else if i + 1 ≥ string_len src then QErr (newError "unterminated escape" line col start Nil) (i + 1)
+        else
+          let e = string_byte src (i + 1) in
+          if e = 110 then escaped src start qc line col (i + 2) (Cons 10 acc)
+          else if e = 116 then escaped src start qc line col (i + 2) (Cons 9 acc)
+          else if e = 114 then escaped src start qc line col (i + 2) (Cons 13 acc)
+          else if e = 48 then escaped src start qc line col (i + 2) (Cons 0 acc)
+          else if e = 92 then escaped src start qc line col (i + 2) (Cons 92 acc)
+          else if e = 39 then escaped src start qc line col (i + 2) (Cons 39 acc)
+          else if e = 34 then escaped src start qc line col (i + 2) (Cons 34 acc)
+          else if e = 117 then unicodeEscape src start qc line col (i + 1) acc
+          else QErr (newError (S::concat "invalid escape \\" (runesToString (Cons e Nil))) line col start Nil) (i + 1)
+
+  /// A \u escape whose `u` is at i.
+  partial fn unicodeEscape (src : String) (start : Int) (qc : Int) (line : Int) (col : Int) (i : Int) (acc : List Int) : Quoted ! {alloc}
+    = if i + 4 ≥ string_len src then QErr (newError "incomplete \\u escape" line col start (Cons "4 hex digits" Nil)) i
+      else
+        let v = hex4 src (i + 1) 0 0 in
+        if v < 0 then QErr (newError "invalid \\u escape" line col start (Cons "4 hex digits" Nil)) i
+        else
+          let j = i + 4 in
+          let low = (if v ≥ 55296 then (if v ≤ 56319 then (if j + 6 < string_len src then (if string_byte src (j + 1) = 92 then (if string_byte src (j + 2) = 117 then hex4 src (j + 3) 0 0 else -1) else -1) else -1) else -1) else -1) in
+          if low ≥ 56320 then
+            (if low ≤ 57343 then escaped src start qc line col (j + 7) (Cons (65536 + (v - 55296) * 1024 + (low - 56320)) acc)
+             else escaped src start qc line col (j + 1) (Cons v acc))
+          else escaped src start qc line col (j + 1) (Cons v acc)
+
+  partial fn addRunes (1 b : S::Builder) (rs : List Int) : S::Builder ! {alloc}
+    = match rs with
+      | Nil => b
+      | Cons r rest => addRunes (U::addRune b r) rest
+
+  /// The UTF-8 text of the scalar values rs (latest first).
+  fn runesToString (rs : List Int) : String ! {alloc} = S::build (addRunes S::builder (reverse rs))
+
+  partial fn bytesToRunes (src : String) (i : Int) (j : Int) (acc : List Int) : List Int
+    = if i ≥ j then acc else (let d = U::decodeAt src i in bytesToRunes src (i + U::widthOf d) j (Cons (U::runeOf d) acc))
+
+  /// internal/syntax scanQuoted from the opening quote qc at start.
+  fn scanQuoted (u : U::Uni) (src : String) (start : Int) (qc : Int) (line : Int) (col : Int) : Quoted ! {alloc}
+    = let i = plainEnd src (start + 1) qc in
+      if i < string_len src then
+        (let c = string_byte src i in
+         if c = qc then QOk (string_slice src (start + 1) i) (i + 1)
+         else if c = 92 then escaped src start qc line col i (bytesToRunes src (start + 1) i Nil)
+         else QErr (newError "unterminated literal" line col start Nil) i)
+      else QErr (newError "unterminated literal" line col start Nil) i
+
+  partial fn lineEnd (src : String) (j : Int) : Int
+    = if j ≥ string_len src then j else if string_byte src j = 10 then j else if string_byte src j = 13 then j else lineEnd src (j + 1)
+
+  partial fn digitsEnd (src : String) (j : Int) : Int
+    = if j < string_len src then (if isAsciiDigit (string_byte src j) then digitsEnd src (j + 1) else j) else j
+
+  partial fn radixEnd (src : String) (j : Int) (hex : Bool) : Int
+    = if j < string_len src then
+        (let c = string_byte src j in
+         if hex then (if isHex c then radixEnd src (j + 1) hex else j)
+         else if c = 48 then radixEnd src (j + 1) hex
+         else if c = 49 then radixEnd src (j + 1) hex
+         else j)
+      else j
+
+  /// A scanned number: its end, negated (minus one) for a float.
+  fn numberEnd (src : String) (i : Int) : Int
+    = let n = string_len src in
+      let c = string_byte src i in
+      if c = 48 then
+        (if i + 1 < n then
+           (let x = string_byte src (i + 1) in
+            if x = 120 then radixEnd src (i + 2) true
+            else if x = 98 then radixEnd src (i + 2) false
+            else decimalEnd src i)
+         else decimalEnd src i)
+      else decimalEnd src i
+
+  fn decimalEnd (src : String) (i : Int) : Int
+    = let n = string_len src in
+      let j = digitsEnd src i in
+      let fraction = (if j + 1 < n then (if string_byte src j = 46 then (if isAsciiDigit (string_byte src (j + 1)) then (if i = 0 then true else string_byte src (i - 1) ≠ 46) else false) else false) else false) in
+      let j1 = (if fraction then digitsEnd src (j + 1) else j) in
+      let expo = (if j1 < n then (if string_byte src j1 = 101 then true else string_byte src j1 = 69) else false) in
+      let k0 = j1 + 1 in
+      let k = (if expo then (if k0 < n then (if string_byte src k0 = 43 then k0 + 1 else if string_byte src k0 = 45 then k0 + 1 else k0) else k0) else k0) in
+      let hasExp = (if expo then (if k < n then isAsciiDigit (string_byte src k) else false) else false) in
+      if hasExp then 0 - 1 - digitsEnd src k
+      else if fraction then 0 - 1 - j1
+      else j1
+
+  /// The width of the block comment from i, packed with its lines and
+  /// final column: end * 2^40 + lines * 2^20 + column, or negated when
+  /// unterminated.
+  partial fn blockComment (src : String) (j : Int) (depth : Int) (line : Int) (col : Int) : Int
+    = if j ≥ string_len src then (if depth = 0 then j * 1099511627776 + line * 1048576 + col else 0 - (j * 1099511627776 + line * 1048576 + col))
+      else if depth = 0 then j * 1099511627776 + line * 1048576 + col
+      else if j + 1 < string_len src then
+        (if string_byte src j = 47 then (if string_byte src (j + 1) = 42 then blockComment src (j + 2) (depth + 1) line col else blockStep src j depth line col)
+         else if string_byte src j = 42 then (if string_byte src (j + 1) = 47 then blockComment src (j + 2) (depth - 1) line col else blockStep src j depth line col)
+         else blockStep src j depth line col)
+      else blockStep src j depth line col
+
+  partial fn blockStep (src : String) (j : Int) (depth : Int) (line : Int) (col : Int) : Int
+    = if string_byte src j = 10 then blockComment src (j + 1) depth (line + 1) 1 else blockComment src (j + 1) depth line (col + 1)
+
+  partial fn trimRightEnd (src : String) (lo : Int) (hi : Int) : Int
+    = if hi > lo then
+        (let c = string_byte src (hi - 1) in
+         if c = 32 then trimRightEnd src lo (hi - 1) else if c = 9 then trimRightEnd src lo (hi - 1) else if c = 13 then trimRightEnd src lo (hi - 1) else hi)
+      else hi
+
+  /// The end and excess bytes of a name from i (packed as identTail's),
+  /// with its `::` continuations; negated when qualified.
+  partial fn qualified (u : U::Uni) (src : String) (j : Int) (extra : Int) (q : Bool) : Int
+    = if j + 2 < string_len src then
+        (if string_byte src j = 58 then
+           (if string_byte src (j + 1) = 58 then
+              (let size = identStart u src (j + 2) in
+               if size = 0 then finishName j extra q
+               else
+                 let te = identTail u src (j + 2 + size) 0 in
+                 qualified u src (te / 4294967296) (extra + size - 1 + te % 4294967296) true)
+            else finishName j extra q)
+         else finishName j extra q)
+      else finishName j extra q
+
+  fn finishName (j : Int) (extra : Int) (q : Bool) : Int = if q then 0 - (j * 4294967296 + extra) - 1 else j * 4294967296 + extra
+
+  /// internal/syntax scanTokens with the layout of push and finish.
+  partial fn scan (u : U::Uni) (src : String) (i : Int) (line : Int) (col : Int) (ly : Ly) : Ly ! {alloc}
+    = if i ≥ string_len src then finish src ly
+      else
+        let c = string_byte src i in
+        let n = string_len src in
+        if c = 10 then scan u src (i + 1) (line + 1) 1 ly
+        else if c = 13 then scan u src (if i + 1 < n then (if string_byte src (i + 1) = 10 then i + 2 else i + 1) else i + 1) (line + 1) 1 ly
+        else if c = 32 then scan u src (i + 1) line (col + 1) ly
+        else if c = 9 then scan u src (i + 1) line (((col - 1) / 8 + 1) * 8 + 1) ly
+        else if c = 12 then scan u src (i + 1) line (col + 1) ly
+        else if c = 11 then scan u src (i + 1) line (col + 1) ly
+        else if c = 47 then
+          (if i + 1 < n then
+             (let c1 = string_byte src (i + 1) in
+              if c1 = 47 then lineComment u src i line col ly
+              else if c1 = 42 then scanBlock u src i line col ly
+              else scanOther u src i line col ly)
+           else scanOther u src i line col ly)
+        else if c = 34 then scanLiteral u src i line col ly
+        else if c = 39 then scanLiteral u src i line col ly
+        else scanOther u src i line col ly
+
+  partial fn lineComment (u : U::Uni) (src : String) (i : Int) (line : Int) (col : Int) (ly : Ly) : Ly ! {alloc}
+    = let n = string_len src in
+      let third = (if i + 2 < n then string_byte src (i + 2) else 0) in
+      let kind = (if third = 47 then tDoc else if third = 33 then tProofNote else tComment) in
+      let textStart = (if kind = tComment then i + 2 else i + 3) in
+      let e = lineEnd src textStart in
+      let text = string_slice src textStart (trimRightEnd src textStart e) in
+      scan u src e line (col + e - i) (push src ly (MkTok kind text line col i e))
+
+  partial fn scanBlock (u : U::Uni) (src : String) (i : Int) (line : Int) (col : Int) (ly : Ly) : Ly ! {alloc}
+    = let packed = blockComment src (i + 2) 1 line col in
+      let p = (if packed < 0 then 0 - packed else packed) in
+      let j = p / 1099511627776 in
+      let line1 = (p / 1048576) % 1048576 in
+      let col1 = p % 1048576 in
+      if packed < 0 then scan u src j line1 col1 (lyFail ly (newError "unterminated block comment" line col i (Cons "*/" Nil)))
+      else scan u src j line1 col1 (push src ly (MkTok tComment (string_slice src (i + 2) (j - 2)) line col i j))
+
+  partial fn scanLiteral (u : U::Uni) (src : String) (i : Int) (line : Int) (col : Int) (ly : Ly) : Ly ! {alloc}
+    = let qc = string_byte src i in
+      match scanQuoted u src i qc line col with
+      | QErr e j0 =>
+        let j = lineEnd src j0 in
+        scan u src j line (col + U::runeCount (string_slice src i j) 0 0) (lyFail ly e)
+      | QOk text j =>
+        if qc = 39 then
+          (let ok = (if string_len text = 0 then false else (let d = U::decodeAt text 0 in if U::widthOf d ≠ string_len text then false else d ≠ U::bad)) in
+           if ok then scan u src j line (col + j - i) (push src ly (MkTok tChar text line col i j))
+           else scan u src j line (col + j - i) (lyFail ly (newError "a character literal holds exactly one Unicode scalar value" line col i Nil)))
+        else scan u src j line (col + j - i) (push src ly (MkTok tString text line col i j))
+
+  /// Wildcards, names, numbers, symbols and unexpected characters.
+  partial fn scanOther (u : U::Uni) (src : String) (i : Int) (line : Int) (col : Int) (ly : Ly) : Ly ! {alloc}
+    = let n = string_len src in
+      let c = string_byte src i in
+      let wildcard = (if c = 95 then (if i + 1 = n then true else (if identStart u src (i + 1) = 0 then (if identContinues (string_byte src (i + 1)) then false else true) else false)) else false) in
+      if wildcard then scan u src (i + 1) line (col + 1) (push src ly (MkTok tSymbol "_" line col i (i + 1)))
+      else
+        let size = identStart u src i in
+        if size ≠ 0 then
+          (let te = identTail u src (i + size) 0 in
+           let q = qualified u src (te / 4294967296) (te % 4294967296 + size - 1) false in
+           let isQ = q < 0 in
+           let p = (if isQ then 0 - q - 1 else q) in
+           let j = p / 4294967296 in
+           let extra = p % 4294967296 in
+           let text = string_slice src i j in
+           let kind = (if isQ then tQIdent else if isKeyword text then tKeyword else tIdent) in
+           scan u src j line (col + j - i - extra) (push src ly (MkTok kind text line col i j)))
+        else if isAsciiDigit c then
+          (let e = numberEnd src i in
+           let j = (if e < 0 then 0 - e - 1 else e) in
+           scan u src j line (col + j - i) (push src ly (MkTok (if e < 0 then tFloat else tInt) (string_slice src i j) line col i j)))
+        else
+          let sym = matchFrom src i symbolSpells in
+          if string_len sym > 0 then scan u src (i + string_len sym) line (col + string_len sym) (push src ly (MkTok tSymbol sym line col i (i + string_len sym)))
+          else
+            let d = U::decodeAt src i in
+            scan u src (i + U::widthOf d) line (col + 1) (lyFail ly (newError (S::concat "unexpected character " (U::quoteString u (runesToString (Cons (U::runeOf d) Nil)))) line col i Nil))
+
+  /// The tokens of the normalized source src (in order) and the lexical
+  /// and layout errors (latest first).
+  data Lexed where
+    MkLexed : List Tok -> List Err -> Lexed
+
+  fn lex (u : U::Uni) (src : String) : Lexed ! {alloc}
+    = match scan u src 0 1 1 (MkLy Nil Nil Nil (MkTok tEOF "" 0 0 0 0) Nil 0) with
+      | MkLy ts st opn pr es mw => MkLexed (reverse ts) es

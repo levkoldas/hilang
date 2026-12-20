@@ -1,0 +1,7 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="@[numa(node)]: node is a natural number, not \"near\""
+module reject::attr_malformed where
+  /// A known attribute with a malformed argument is rejected at the value,
+  /// before any pass could misread it.
+  @[prefetch]
+  @[numa(near)]
+  total fn sum (n : Nat) : Nat = n

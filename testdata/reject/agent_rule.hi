@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agentloop line=5 message="learned rule refund_free is proved only from contradictory hypotheses; it is not admitted"
 module example::agent_rule where
   /// Observed a thousand times, but proved only from contradictory
   /// hypotheses.

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 )
@@ -13,9 +14,23 @@ import (
 // aegraph folds the straight-line copies. The instruction-cache budget
 // bounds the trip count and the size of the unrolled code.
 
+//
+// A small innermost loop of pure arithmetic whose trip count is unknown
+// ("unroll-twice") has its body copied once into the loop instead: the
+// first copy's latch enters the copy of the header, which exits like the
+// original or runs the second copy, whose latch closes the loop. Each
+// copy then reads the other's values where the loop carried them through
+// phis, so a recurrence rotating values between registers (fib's
+// a, b ← b, f(a, b)) needs no copies on the back edge, and the counter
+// and branch cost half as much per iteration. Loops that access memory
+// are left to the vectorizer, which wants their original shape.
+
 const (
 	unrollMaxTrip  = 8
 	unrollMaxInsts = 96
+	// unrollTwiceInsts bounds the size of a loop unrolled twice, so a
+	// loop is unrolled at most to about twice this size in all.
+	unrollTwiceInsts = 16
 )
 
 func unrollLoops(fn *Function, rep *Report) bool {
@@ -25,21 +40,26 @@ func unrollLoops(fn *Function, rep *Report) bool {
 		if !s.build(fn, c, l) {
 			continue
 		}
-		tc, ok := s.trip(fn)
-		if !ok {
-			continue
-		}
-		n, ok := s.constantTrip(fn, tc)
-		if !ok || n > unrollMaxTrip {
-			continue
-		}
 		size := 0
 		for b := range fn.Blocks {
 			if c.reachable(b) && s.inLoop(b) {
 				size += len(fn.Blocks[b].Insts) + 1
 			}
 		}
-		if size*int(n) > unrollMaxInsts {
+		tc, ok := s.trip(fn)
+		var n uint64
+		if ok {
+			n, ok = s.constantTrip(fn, tc)
+		}
+		if !ok || n > unrollMaxTrip || size*int(n) > unrollMaxInsts {
+			if size <= unrollTwiceInsts && unrollTwiceCandidate(fn, s) {
+				toLCSSA(fn, s)
+				s.build(fn, analyzeCFG(fn), l)
+				unrollTwice(fn, s)
+				rep.LoopsUnrolled++
+				rep.Strategies = append(rep.Strategies, "unroll-twice")
+				return true
+			}
 			continue
 		}
 		toLCSSA(fn, s)
@@ -133,6 +153,7 @@ func toLCSSA(fn *Function, s *loopShape) {
 		return
 	}
 	visit(func(v *Value) { *v = subst.resolve(*v) })
+	fn.witnessSubst(subst)
 	exit := &fn.Blocks[s.exit]
 	exit.Insts = append(phis, exit.Insts...)
 }
@@ -164,6 +185,14 @@ func peelIteration(fn *Function, s *loopShape, k uint64) {
 	for ii := range phiCount(header) {
 		v, _ := phiArgFor(&header.Insts[ii], preLabel)
 		values[header.Insts[ii].Dst.ID] = v
+	}
+	if fn.witness != nil {
+		// The witness: each peeled block copies its original, holding the
+		// original's registers in this iteration's.
+		copied := maps.Clone(values)
+		for _, b := range body {
+			fn.witnessCopy(labels[fn.Blocks[b].Label], fn.Blocks[b].Label, copied)
+		}
 	}
 	mapLabel := func(l string) string {
 		if m, ok := labels[l]; ok && l != headerLabel {
@@ -223,5 +252,134 @@ func peelIteration(fn *Function, s *loopShape, k uint64) {
 		phi.Phi = append(phi.Phi, PhiArg{Pred: labels[headerLabel], Value: values.resolve(v)})
 	}
 	retarget(&fn.Blocks[s.pre].Term, headerLabel, labels[headerLabel])
+	fn.Blocks = append(fn.Blocks, clones...)
+}
+
+// unrollTwiceCandidate reports whether the loop of s is innermost, does
+// only pure arithmetic (no memory access, call or trap) and leaves to an
+// exit block it alone enters, whose phis then take the second copy too.
+func unrollTwiceCandidate(fn *Function, s *loopShape) bool {
+	for i := range s.cfg.loops {
+		if s.cfg.loops[i].parent == s.loop {
+			return false
+		}
+	}
+	if len(s.cfg.pred[s.exit]) != 1 {
+		return false
+	}
+	for b := range fn.Blocks {
+		if !s.cfg.reachable(b) || !s.inLoop(b) {
+			continue
+		}
+		for _, inst := range fn.Blocks[b].Insts {
+			if inst.Op != OpPhi && !isPureOp(inst.Op) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// unrollTwice copies the body of the loop of s into the loop (see above).
+func unrollTwice(fn *Function, s *loopShape) {
+	used := labelSet(fn)
+	headerLabel := fn.Blocks[s.header].Label
+	latchLabel := fn.Blocks[s.latch].Label
+	next := maxVReg(fn) + 1
+	// values renames the second copy's registers: a definition of the
+	// loop to a fresh register, a header phi to the value the first
+	// copy's latch passes it. A single lookup: a phi's value is the first
+	// copy's own register.
+	values := map[int]Value{}
+	labels := map[string]string{}
+	var body []int
+	for b := range fn.Blocks {
+		if s.cfg.reachable(b) && s.inLoop(b) {
+			body = append(body, b)
+			labels[fn.Blocks[b].Label] = uniqueLabel(fn, used, fn.Blocks[b].Label+".twice")
+			for _, inst := range fn.Blocks[b].Insts {
+				if inst.Dst.Kind == VReg {
+					values[inst.Dst.ID] = regValue(next)
+					next++
+				}
+			}
+		}
+	}
+	header := &fn.Blocks[s.header]
+	for ii := range phiCount(header) {
+		values[header.Insts[ii].Dst.ID], _ = phiArgFor(&header.Insts[ii], latchLabel)
+	}
+	rename := func(v Value) Value {
+		if r, ok := values[v.ID]; ok && v.Kind == VReg {
+			return r
+		}
+		return v
+	}
+	if fn.witness != nil {
+		// The witness: each block of the second copy copies its
+		// original, holding the original's registers in its own.
+		copied := maps.Clone(values)
+		for _, b := range body {
+			fn.witnessCopy(labels[fn.Blocks[b].Label], fn.Blocks[b].Label, copied)
+		}
+	}
+	mapLabel := func(l string) string {
+		if m, ok := labels[l]; ok && l != headerLabel {
+			return m
+		}
+		return l
+	}
+	var clones []Block
+	for _, b := range body {
+		orig := &fn.Blocks[b]
+		nb := Block{Label: labels[orig.Label], Cold: orig.Cold}
+		for _, inst := range orig.Insts {
+			if b == s.header && inst.Op == OpPhi {
+				continue
+			}
+			if inst.Phi != nil {
+				// The arguments are renamed with the other uses below:
+				// once, as a phi's value is the first copy's register.
+				phi := make([]PhiArg, len(inst.Phi))
+				for i, arg := range inst.Phi {
+					phi[i] = PhiArg{Pred: labels[arg.Pred], Value: arg.Value}
+				}
+				inst.Phi = phi
+			}
+			inst.Dst = rename(inst.Dst)
+			inst.Args = slices.Clone(inst.Args)
+			forEachUse(&inst, func(v *Value) { *v = rename(*v) })
+			nb.Insts = append(nb.Insts, inst)
+		}
+		t := orig.Term
+		forEachTermUse(&t, func(v *Value) { *v = rename(*v) })
+		if t.Then != "" {
+			t.Then = mapLabel(t.Then)
+		}
+		if t.Kind == TermIf {
+			t.Else = mapLabel(t.Else)
+		}
+		// The second copy's back edge enters the original header.
+		nb.Term = t
+		clones = append(clones, nb)
+	}
+	// The first copy's latch continues in the second copy's header, and
+	// the original header's phis take the second copy's latch values.
+	retarget(&fn.Blocks[s.latch].Term, headerLabel, labels[headerLabel])
+	for ii := range phiCount(header) {
+		phi := &header.Insts[ii]
+		for k := range phi.Phi {
+			if phi.Phi[k].Pred == latchLabel {
+				phi.Phi[k] = PhiArg{Pred: labels[latchLabel], Value: rename(phi.Phi[k].Value)}
+			}
+		}
+	}
+	// The second copy's header leaves through the exit too.
+	exit := &fn.Blocks[s.exit]
+	for ii := range phiCount(exit) {
+		phi := &exit.Insts[ii]
+		v, _ := phiArgFor(phi, headerLabel)
+		phi.Phi = append(phi.Phi, PhiArg{Pred: labels[headerLabel], Value: rename(v)})
+	}
 	fn.Blocks = append(fn.Blocks, clones...)
 }

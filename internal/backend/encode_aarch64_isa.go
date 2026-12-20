@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -34,6 +35,7 @@ const (
 	armMaxSlotOffset        = 8 * 4095  // LDR/STR (unsigned immediate) reach
 	armNOP           uint32 = 0xd503201f
 	armRet           uint32 = 0xd65f03c0
+	armBR            uint32 = 0xd61f0000 // br xn (n in bits 9:5): an indirect tail call
 	armSVC           uint32 = 0xd4000001
 	armBRK           uint32 = 0xd4200000
 	armCondNE        uint32 = 1
@@ -195,6 +197,9 @@ func encodeArm64Module(m *Module) ([]byte, []FuncMap, []Reloc, []FuncDebug, []Li
 	for fi, ef := range encoded {
 		for _, patch := range ef.patches {
 			at := starts[ef.name] + patch.at*4
+			if armRecord(&maps[fi], patch, at) {
+				continue
+			}
 			if r, ok := armModuleReloc(m, &maps[fi], patch, at); ok {
 				relocs = append(relocs, r)
 				continue
@@ -279,10 +284,13 @@ func patchArm64Word(out []byte, at, target int, kind armPatchKind) error {
 }
 
 type armEncoder struct {
-	fn         Function
-	isEntry    bool
-	cpu        Features
-	frame      int
+	fn      Function
+	isEntry bool
+	cpu     Features
+	frame   int
+	// popBytes are the stack parameters the function pops on return
+	// (regFile.popped): its CFA is sp + popBytes at entry.
+	popBytes   int
 	out        int   // outgoing stack-argument bytes at the bottom of the frame
 	saved      []int // registers the prologue saves, from sp+out upwards
 	slotBase   int   // offset of spill slot 0 from sp
@@ -296,13 +304,21 @@ type armEncoder struct {
 	// freestanding: halt, write and the arena come from the startup
 	// object (freestanding.go).
 	freestanding bool
+	threadAreas  bool // spawn gives the child a TLS area (concurrency.go)
 	flush        bool // exits write the pending output first (io.go)
-	dbg          funcDebug
-	overflow     string // label of the overflow exit, once a check needs it
+	// heap and profile: the module reserves the arena registers and the
+	// profile base, which a C boundary hands over (cabi_aarch64.go).
+	heap, profile bool
+	dbg           funcDebug
+	overflow      string // label of the overflow exit, once a check needs it
 }
 
 func encodeArm64Function(fn Function, isEntry bool, env moduleEnv) (armFuncCode, error) {
-	layout, err := armFrameFor(fn, isEntry, env.sigs)
+	var extra []int
+	if fn.C != nil {
+		extra = cArenaColors(AArch64, env.heap, env.profileBytes > 0)
+	}
+	layout, err := armFrameFor(fn, isEntry, env.freestanding, env.sigs, extra)
 	if err != nil {
 		return armFuncCode{}, fmt.Errorf("backend: %s: %w", fn.Name, err)
 	}
@@ -320,6 +336,12 @@ func encodeArm64Function(fn Function, isEntry bool, env moduleEnv) (armFuncCode,
 
 		freestanding: env.freestanding,
 		flush:        env.flush && !isRuntimeFunction(fn.Name),
+		heap:         env.heap,
+		profile:      env.profileBytes > 0,
+		threadAreas:  env.threadAreas,
+	}
+	if !isEntry {
+		e.popBytes = 8 * armRegFile.popped(fn.Signature())
 	}
 	if isEntry && !env.freestanding {
 		// Before anything else: a stack overflow anywhere in the program
@@ -353,13 +375,23 @@ func encodeArm64Function(fn Function, isEntry bool, env moduleEnv) (armFuncCode,
 		if bi == 0 {
 			first = armParamHead(blk) // moved into place by the prologue
 		}
+		tail := tailJump(&e.fn, e.isEntry, e.sigs, blk)
 		for ii := first; ii < len(blk.Insts); ii++ {
 			inst := blk.Insts[ii]
 			e.dbg.point(4*len(e.code), bi, ii)
 			e.dbg.line(4*len(e.code), inst.pos, inst.scope)
-			if err := e.instruction(inst); err != nil {
+			var err error
+			if tail && ii == len(blk.Insts)-1 {
+				err = e.tailCall(inst)
+			} else {
+				err = e.instruction(inst)
+			}
+			if err != nil {
 				return armFuncCode{}, fmt.Errorf("backend: %s/%s: %w", fn.Name, blk.Label, err)
 			}
+		}
+		if tail {
+			continue
 		}
 		e.dbg.point(4*len(e.code), bi, -1)
 		switch blk.Term.Kind {
@@ -406,7 +438,7 @@ func encodeArm64Function(fn Function, isEntry bool, env moduleEnv) (armFuncCode,
 	}
 	fc := armFuncCode{name: fn.Name, code: e.code, labels: e.labels, patches: e.patches, slotBase: e.slotBase}
 	fc.debug, fc.lines = e.dbg.finish(&fn, isEntry, env.rf, e.saved, 4*len(e.code), armDwarf,
-		func(slot int) int64 { return int64(e.slotBase + slot - e.frame) })
+		func(slot int) int64 { return int64(e.slotBase + slot - e.frame - e.popBytes) })
 	return fc, nil
 }
 
@@ -420,8 +452,9 @@ func armParamHead(b *Block) int {
 }
 
 // armFrame is a function's stack frame, from sp upwards: outgoing stack
-// arguments, the saved callee-saved registers (and x30 when the function
-// calls), the spill slots. Incoming stack arguments lie just above it.
+// arguments, the saved callee-saved registers (and x30 when a call
+// returns into the function: overwritesLink), the spill slots. Incoming
+// stack arguments lie just above it.
 type armFrame struct {
 	frame, out, slotBase int
 	saved                []int
@@ -445,22 +478,11 @@ func savedCallee(fn *Function, callee uint64) []int {
 	return out
 }
 
-// hasCall reports whether fn calls a function (which overwrites the
-// link register).
-func hasCall(fn *Function) bool {
-	for _, b := range fn.Blocks {
-		for _, in := range b.Insts {
-			if in.Op == OpCall {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // armFrameFor lays fn's frame out; the entry never returns, so it saves
-// nothing.
-func armFrameFor(fn Function, isEntry bool, sigs map[string]Signature) (armFrame, error) {
+// nothing. extra are registers saved besides the callee-saved ones fn
+// writes (a function C calls saves the arena registers,
+// cabi_aarch64.go).
+func armFrameFor(fn Function, isEntry, freestanding bool, sigs map[string]Signature, extra []int) (armFrame, error) {
 	var f armFrame
 	f.out = outgoingBytes(&fn, &armRegFile, sigs)
 	if !isEntry {
@@ -472,7 +494,12 @@ func armFrameFor(fn Function, isEntry bool, sigs map[string]Signature) (armFrame
 			split++
 		}
 		f.saved = append(f.saved, saved[:split]...)
-		if hasCall(&fn) {
+		for _, r := range extra {
+			if !slices.Contains(f.saved, r) {
+				f.saved = append(f.saved, r)
+			}
+		}
+		if overwritesLink(&fn, isEntry, freestanding, sigs) {
 			f.saved = append(f.saved, armX30)
 		}
 		f.saved = append(f.saved, saved[split:]...)
@@ -490,27 +517,36 @@ func armFrameFor(fn Function, isEntry bool, sigs map[string]Signature) (armFrame
 // x0–x7, floats in d0–d7, the rest above the frame) into their allocated
 // locations as one parallel copy.
 func (e *armEncoder) prologue() error {
+	p := int64(e.popBytes)
+	if p > 0 {
+		// The CFA is the caller's sp after the return, which pops the
+		// stack parameters.
+		e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, p)
+	}
 	if e.frame > 0 {
 		if err := e.emitSubSP(e.frame); err != nil {
 			return err
 		}
 		if hi := e.frame &^ 0xfff; hi != 0 && hi != e.frame {
 			// Two subs: the first moves sp by the high part.
-			e.dbg.frameRow(4*len(e.code)-4, CFIDefCFAOffset, 0, int64(hi))
+			e.dbg.frameRow(4*len(e.code)-4, CFIDefCFAOffset, 0, int64(hi)+p)
 		}
-		e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, int64(e.frame))
+		e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, int64(e.frame)+p)
 	}
 	if err := e.saveRestore(false); err != nil {
 		return err
 	}
 	for i, r := range e.saved {
-		e.dbg.frameRow(4*len(e.code), CFIOffset, armDwarf(r), int64(e.out+8*i-e.frame))
+		e.dbg.frameRow(4*len(e.code), CFIOffset, armDwarf(r), int64(e.out+8*i-e.frame)-p)
+	}
+	if e.fn.C != nil {
+		e.cEnter()
 	}
 	e.dbg.moved = 4 * len(e.code)
 	defer func() { e.dbg.prologueEnd = 4 * len(e.code) }()
 	var moves []armMove
 	var buf [16]int
-	locs := armRegFile.argLocs(buf[:0], e.fn.Params)
+	locs := armRegFile.argLocs(buf[:0], e.fn.Signature())
 	for _, inst := range e.fn.Blocks[0].Insts[:armParamHead(&e.fn.Blocks[0])] {
 		dst, err := armOperandOf(inst.Dst)
 		if err != nil {
@@ -784,8 +820,25 @@ func (e *armEncoder) instruction(inst Inst) error {
 	case OpJoin:
 		return e.join(inst, dst)
 	case OpFence:
-		e.emitWord(0xd5033bbf) // dmb ish
+		if inst.Target == fenceIO {
+			e.addPatch(len(e.code), "", armPatchDevice)
+			e.emitWord(armDMBSY) // device accesses are outside the inner shareable domain
+			return nil
+		}
+		e.emitWord(armDMBISH)
 		return nil
+	case OpFuncAddr:
+		return e.funcAddr(inst, dst)
+	case OpCallIndirect:
+		return e.callIndirect(inst, dst, a)
+	case OpMMIORead:
+		return e.mmioRead(inst, dst, a)
+	case OpMMIOWrite:
+		c, err := armOperandOf(inst.C)
+		if err != nil {
+			return err
+		}
+		return e.mmioWrite(inst, a, c)
 	case OpPrefetch:
 		return e.prefetch(a, b)
 	case OpVector:
@@ -1468,6 +1521,30 @@ func (e *armEncoder) checked(op Opcode, dst, a, b armOperand) error {
 	return nil
 }
 
+// testBits emits TST a, b (ANDS XZR, a, b): the flags of a & b, with b
+// a logical immediate when it is one.
+func (e *armEncoder) testBits(a, b armOperand) error {
+	if a.kind == armImm {
+		a, b = b, a
+	}
+	left, err := e.intoReg(a, armX16)
+	if err != nil {
+		return err
+	}
+	if b.kind == armImm {
+		if f, ok := armBitmask(b.imm); ok {
+			e.emitWord(0xf200001f | f<<10 | uint32(left)<<5) // tst xn, #imm
+			return nil
+		}
+	}
+	right, err := e.intoReg(b, armX17)
+	if err != nil {
+		return err
+	}
+	e.emitWord(0xea00001f | uint32(right)<<16 | uint32(left)<<5) // tst xn, xm
+	return nil
+}
+
 func (e *armEncoder) compare(a, b armOperand) error {
 	if b.kind == armImm && a.kind != armImm {
 		left, err := e.intoReg(a, armX16)
@@ -1516,6 +1593,10 @@ func armCondCode(c Cond) (uint32, error) {
 		return 12, nil // GT
 	case CondGe:
 		return 10, nil // GE
+	case CondTestZ:
+		return 0, nil // EQ after TST
+	case CondTestNZ:
+		return 1, nil // NE after TST
 	default:
 		return 0, fmt.Errorf("unsupported comparison predicate %d", c)
 	}
@@ -1542,8 +1623,8 @@ func (e *armEncoder) setcc(cond Cond, dst, a, b armOperand) error {
 	}
 }
 
-// selectValue lowers OpSelect as CMP (CMP #0 for CondNZ) followed by CSEL.
-// The comparison consumes A and B before x16/x17 are reused for C and D, and
+// selectValue lowers OpSelect as CMP (CMP #0 for CondNZ, TST for a bit
+// test) followed by CSEL. The comparison consumes A and B before x16/x17 are reused for C and D, and
 // every input is read before CSEL writes the destination, so Dst may alias
 // any operand. MOVZ/MOVK and LDR leave the flags intact.
 func (e *armEncoder) selectValue(cond Cond, dst, a, b, c, d armOperand) error {
@@ -1560,7 +1641,11 @@ func (e *armEncoder) selectValue(cond Cond, dst, a, b, c, d armOperand) error {
 		if code, err = armCondCode(cond); err != nil {
 			return err
 		}
-		if err := e.compare(a, b); err != nil {
+		test := e.compare
+		if cond == CondTestZ || cond == CondTestNZ {
+			test = e.testBits
+		}
+		if err := test(a, b); err != nil {
 			return err
 		}
 	}
@@ -1626,7 +1711,11 @@ func (e *armEncoder) branch(term Term) error {
 	if err != nil {
 		return err
 	}
-	if err := e.compare(a, b); err != nil {
+	test := e.compare
+	if cmp == CondTestZ || cmp == CondTestNZ {
+		test = e.testBits
+	}
+	if err := test(a, b); err != nil {
 		return err
 	}
 	if e.nextLabel == term.Then {
@@ -1667,16 +1756,42 @@ func (e *armEncoder) zeroBranch(ifZero bool, value armOperand, term Term) error 
 }
 
 // call passes integer arguments in x0–x7, float ones in d0–d7 and the
-// rest in the outgoing area at the bottom of the frame: the stack
-// arguments are stored first, then the register arguments move into place
-// as one parallel copy.
+// rest in the outgoing area at the bottom of the frame (placeArguments).
 func (e *armEncoder) call(inst Inst) error {
 	sig, ok := e.sigs[inst.Target]
 	if !ok || len(sig.Params) != len(inst.Args) {
 		return fmt.Errorf("call to %q does not match its signature", inst.Target)
 	}
+	if err := e.placeArguments(inst, sig); err != nil {
+		return err
+	}
+	if sig.C != nil {
+		e.cCallBefore()
+	}
+	e.emitBL(inst.Target)
+	if sig.C != nil {
+		e.cCallAfter(sig)
+	}
+	if err := e.popped(sig); err != nil {
+		return err
+	}
+	dst, err := armOperandOf(inst.Dst)
+	if err != nil {
+		return err
+	}
+	if dst.kind == armNone {
+		return nil
+	}
+	result, _ := armOperandOf(regValue(armRegFile.resultColor(sig)))
+	return e.copy(dst, result)
+}
+
+// placeArguments places a call's arguments by sig: the stack arguments
+// are stored first, then the register arguments move into place as one
+// parallel copy.
+func (e *armEncoder) placeArguments(inst Inst, sig Signature) error {
 	var buf [16]int
-	locs := armRegFile.argLocs(buf[:0], sig.Params)
+	locs := armRegFile.argLocs(buf[:0], sig)
 	moves := make([]armMove, 0, len(inst.Args))
 	for i, arg := range inst.Args {
 		op, err := armOperandOf(arg)
@@ -1692,36 +1807,55 @@ func (e *armEncoder) call(inst Inst) error {
 		dst, _ := armOperandOf(regValue(locs[i]))
 		moves = append(moves, armMove{dst: dst, src: op})
 	}
-	if err := e.parallelMove(moves); err != nil {
-		return err
-	}
-	e.emitBL(inst.Target)
-	dst, err := armOperandOf(inst.Dst)
-	if err != nil {
-		return err
-	}
-	if dst.kind == armNone {
-		return nil
-	}
-	result, _ := armOperandOf(regValue(armRegFile.resultColor(sig.Result)))
-	return e.copy(dst, result)
+	return e.parallelMove(moves)
 }
 
+// popped re-reserves the outgoing stack words a callee of signature sig
+// popped on its return (regFile.popped): the frame keeps its size between
+// calls.
+func (e *armEncoder) popped(sig Signature) error {
+	pops := 8 * armRegFile.popped(sig)
+	if pops == 0 {
+		return nil
+	}
+	cfa := int64(e.frame + e.popBytes)
+	e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, cfa-int64(pops))
+	if err := e.emitSubSP(pops); err != nil {
+		return err
+	}
+	if hi := pops &^ 0xfff; hi != 0 && hi != pops {
+		e.dbg.frameRow(4*len(e.code)-4, CFIDefCFAOffset, 0, cfa-int64(pops)+int64(hi))
+	}
+	e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, cfa)
+	return nil
+}
+
+// epilogue restores the saved registers and frees the frame and the
+// function's stack parameters (callee-pops).
 func (e *armEncoder) epilogue() error {
 	e.dbg.epilogues = append(e.dbg.epilogues, 4*len(e.code))
+	if e.fn.C != nil {
+		e.cLeave()
+	}
 	if err := e.saveRestore(true); err != nil {
 		return err
 	}
-	if e.frame > 0 {
-		if err := e.emitAddImmediate(armSP, armSP, e.frame); err != nil {
-			return err
-		}
-		if lo := e.frame & 0xfff; lo != 0 && lo != e.frame {
-			// Two adds: the first leaves the low part.
-			e.dbg.frameRow(4*len(e.code)-4, CFIDefCFAOffset, 0, int64(lo))
-		}
-		e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, 0)
+	return e.freeFrame(e.frame+e.popBytes, 0)
+}
+
+// freeFrame adds free to sp, after which the CFA lies cfa above it.
+func (e *armEncoder) freeFrame(free int, cfa int64) error {
+	if free == 0 {
+		return nil
 	}
+	if err := e.emitAddImmediate(armSP, armSP, free); err != nil {
+		return err
+	}
+	if lo := free & 0xfff; lo != 0 && lo != free {
+		// Two adds: the first leaves the low part.
+		e.dbg.frameRow(4*len(e.code)-4, CFIDefCFAOffset, 0, int64(lo)+cfa)
+	}
+	e.dbg.frameRow(4*len(e.code), CFIDefCFAOffset, 0, cfa)
 	return nil
 }
 
@@ -1729,20 +1863,110 @@ func (e *armEncoder) ret(value armOperand) error {
 	if value.kind == armNone {
 		value = armImmOperand(0)
 	}
-	result, _ := armOperandOf(regValue(armRegFile.resultColor(e.fn.Result)))
+	result, _ := armOperandOf(regValue(armRegFile.resultColor(e.fn.Signature())))
 	if err := e.copy(result, value); err != nil {
 		return err
 	}
-	if e.frame > 0 {
+	unwound := e.frame+e.popBytes > 0
+	if unwound {
 		e.dbg.frameRow(4*len(e.code), CFIRemember, 0, 0)
 	}
 	if err := e.epilogue(); err != nil {
 		return err
 	}
 	e.emitWord(armRet)
-	if e.frame > 0 {
+	if unwound {
 		e.dbg.frameRow(4*len(e.code), CFIRestoreState, 0, 0)
 	}
+	return nil
+}
+
+// tailCall makes the tail call inst a branch: the arguments are placed as
+// for a call (an indirect callee's address in x17), the saved registers,
+// x30 among them, restored, the callee's stack words moved up from the
+// outgoing area to end where this function's stack parameters end, the
+// frame freed, and b (br x17) enters the callee with this function's
+// return address:
+//
+//	ldp/ldr ...                     ; the saved registers
+//	add x8, sp, #shift              ; the callee's sp (with stack words)
+//	ldr x16, [sp, #8j]              ; j = words−1 … 0
+//	str x16, [x8, #8j]
+//	add sp, sp, #shift
+//	b callee
+//
+// with shift = frame + popBytes − pops (pops the bytes the callee pops),
+// at least 0 as the frame holds the outgoing area: each word moves up, so
+// copying from the top down never overwrites one not yet copied, and
+// nothing is written below sp. A shift of 0 leaves the frame, which then
+// holds nothing but the callee's stack words, for the callee to pop: the
+// words stay where they are and no instruction frees the frame.
+func (e *armEncoder) tailCall(inst Inst) error {
+	sig, ok := callSig(e.sigs, &inst)
+	if !ok || len(sig.Params) != len(inst.Args) {
+		return fmt.Errorf("call to %q does not match its signature", inst.Target)
+	}
+	if sig.Result != e.fn.Result {
+		return fmt.Errorf("the tail call of %q returns its result in another register class", inst.Target)
+	}
+	var code armOperand
+	if inst.Op == OpCallIndirect {
+		var err error
+		if code, err = armOperandOf(inst.A); err != nil {
+			return err
+		}
+		if code.kind != armReg && code.kind != armSlot {
+			return fmt.Errorf("indirect tail call through %s", inst.A)
+		}
+	}
+	if err := e.placeArguments(inst, sig); err != nil {
+		return err
+	}
+	if inst.Op == OpCallIndirect {
+		// The restored registers and the freed slots may hold the code
+		// address: x17 keeps it.
+		if err := e.copy(armRegOperand(armX17), code); err != nil {
+			return err
+		}
+	}
+	pops := 8 * armRegFile.popped(sig)
+	shift := e.frame + e.popBytes - pops
+	e.dbg.frameRow(4*len(e.code), CFIRemember, 0, 0)
+	e.dbg.epilogues = append(e.dbg.epilogues, 4*len(e.code))
+	if err := e.saveRestore(true); err != nil {
+		return err
+	}
+	for _, r := range e.saved {
+		e.dbg.frameRow(4*len(e.code), CFISameValue, armDwarf(r), 0)
+	}
+	words := 0
+	if shift > 0 {
+		words = armRegFile.stackArgs(sig)
+	}
+	if words > 0 {
+		// x8 = sp + shift, the callee's sp: word j goes to [x8, #8j].
+		if err := e.emitAddImmediate(armX8, armSP, shift); err != nil {
+			return err
+		}
+	}
+	for j := words - 1; j >= 0; j-- {
+		if err := e.emitLoadReg(armX16, armSP, 8*j); err != nil {
+			return err
+		}
+		if err := e.emitStoreReg(armX16, armX8, 8*j); err != nil {
+			return err
+		}
+	}
+	if err := e.freeFrame(shift, int64(pops)); err != nil {
+		return err
+	}
+	if inst.Op == OpCallIndirect {
+		e.addPatch(len(e.code), inst.Target, armPatchIndirect)
+		e.emitWord(armBR | armX17<<5)
+	} else {
+		e.emitB(inst.Target)
+	}
+	e.dbg.frameRow(4*len(e.code), CFIRestoreState, 0, 0)
 	return nil
 }
 
@@ -1776,9 +2000,16 @@ func (e *armEncoder) halt() {
 	e.emitWord(armBRK) // exit must not return
 }
 
+// armVectorArg is the register of a vector instruction's first invariant
+// in Args (c1): they are staged in d18–d25 with the bases and broadcast
+// there in place.
+const armVectorArg = 18
+
 // vector encodes OpVector with NEON, two 64-bit lanes per iteration: x9
-// counts the byte offset down from 8·count; x10–x12 hold the bases; v0/v1
-// the source lanes, v2 the broadcast scalar, v3/v4 results.
+// counts the byte offset down from 8·count; x10–x12 hold the bases (x10
+// a fold's initial accumulator); v0/v1 the source lanes, v2 the
+// broadcast scalar, v18–v25 the other broadcast invariants, v3/v4
+// results.
 func (e *armEncoder) vector(inst Inst) error {
 	kind, steps, err := decodeProgram(inst.Target)
 	if err != nil {
@@ -1820,10 +2051,24 @@ func (e *armEncoder) vector(inst Inst) error {
 		moves = append(moves, armMove{dst: armRegOperand(12), src: cOp})
 	}
 	moves = append(moves, armMove{dst: armRegOperand(armX9), src: countOp})
+	for i, a := range inst.Args {
+		argOp, err := op(a)
+		if err != nil {
+			return err
+		}
+		moves = append(moves, armMove{dst: armOperand{kind: armFP, reg: armVectorArg + i}, src: argOp})
+	}
 	if err := e.parallelMove(moves); err != nil {
 		return err
 	}
 	e.emitWord(0xd3400000 | 61<<16 | 60<<10 | 9<<5 | 9) // lsl x9, x9, #3
+	for i := range inst.Args {
+		r := uint32(armVectorArg + i)
+		e.emitWord(0x4e080400 | r<<5 | r) // dup v_r.2d, v_r.d[0]
+	}
+	if fd := fold(kind); fd != "" {
+		return e.neonFold(inst, fd, steps, usesC, usesY)
+	}
 	// A reduction accumulates in v5, starting from its identity.
 	neonReduce := map[string]uint32{"add": 0x4ee08400, "xor": 0x6e201c00, "or": 0x4ea01c00, "and": 0x4e201c00}
 	switch red {
@@ -1852,35 +2097,8 @@ func (e *armEncoder) vector(inst Inst) error {
 		result = 2
 	case "copy":
 	default:
-		vreg := map[string]uint32{"x": 0, "y": 1, "c": 2}
-		out := uint32(3)
-		for _, st := range steps {
-			a, b := vreg[st.a], vreg[st.b]
-			switch st.op.name {
-			case "add":
-				e.emitWord(0x4ee08400 | b<<16 | a<<5 | out)
-			case "sub":
-				e.emitWord(0x6ee08400 | b<<16 | a<<5 | out)
-			case "and":
-				e.emitWord(0x4e201c00 | b<<16 | a<<5 | out)
-			case "or":
-				e.emitWord(0x4ea01c00 | b<<16 | a<<5 | out)
-			case "xor":
-				e.emitWord(0x6e201c00 | b<<16 | a<<5 | out)
-			case "shl":
-				e.emitWord(0x4f005400 | uint32(64+st.op.shift)<<16 | a<<5 | out)
-			case "sar":
-				e.emitWord(0x4f000400 | uint32(128-st.op.shift)<<16 | a<<5 | out)
-			case "mul":
-				for _, w := range neonMul64(a, b, out) {
-					e.emitWord(w)
-				}
-			default:
-				return fmt.Errorf("no NEON lane operation %s", st.op.name)
-			}
-			vreg["t0"] = out
-			result = int(out)
-			out = 7 - out // alternate v3 / v4
+		if result, err = e.neonSteps(steps); err != nil {
+			return err
 		}
 	}
 	if red == "" {

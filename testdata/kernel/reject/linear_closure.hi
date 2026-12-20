@@ -1,0 +1,5 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=5 message="linear variable f used more than once"
+module kernel::linear_closure where
+  // A closure capturing a linear value is itself linear: calling it twice
+  // uses the captured value twice.
+  total fn use (1 x : Int) : Int = let f = fn (u : Int) => x + u in f 0 + f 1

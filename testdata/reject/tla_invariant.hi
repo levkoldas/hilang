@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-tla line=17 message="spec: invariant small fails after 2 steps: (C 0), action 1 → (C 2), action 1 → (C 4)"
 module example::tla_invariant where
   data Counter where
     C : Int -> Counter

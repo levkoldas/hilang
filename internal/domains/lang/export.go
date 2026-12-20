@@ -76,11 +76,8 @@ func Exports(v *domains.View) ([]Export, error) {
 	var out []Export
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if !hasAttr(d, "export") {
+		if !d.HasAttr("export") {
 			continue
-		}
-		if d.Kind != "fn" {
-			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: only functions are exported", d.Name)
 		}
 		e := Export{Name: witName(d.Name)}
 		for _, p := range d.Params {

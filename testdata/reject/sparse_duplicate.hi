@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-sparse line=6 message="shadowed: entry (0, 1) is stored twice; the second is never read"
 module reject::sparse_duplicate where
   @[open] import std::sparse
 

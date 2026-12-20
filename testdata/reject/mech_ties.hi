@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-mech line=19 message="auction: on [0 0] bidders 0 and 1 tie and 0 wins, against HighestIndex"
 module example::mech_ties where
   @[open] import std::mech
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-persist line=10 message="batch: snapshot mid taken inside a transient batch would alias mutable nodes"
 /// A snapshot taken inside a transient batch would share nodes the batch
 /// still mutates: transient-batch-verify rejects it.
 module example::persist_snapshot where

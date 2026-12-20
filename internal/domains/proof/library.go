@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"hilang/internal/core"
@@ -66,25 +65,22 @@ func Extract(v *domains.View) (*Library, bool, error) {
 	lib := &Library{Module: v.Module, Data: v.Data}
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if (d.Kind != "theorem" && d.Kind != "lemma" && d.Kind != "law") || d.Proof == nil {
+		if (d.Kind != "theorem" && d.Kind != "lemma") || d.Proof == nil {
 			continue
 		}
 		t := Theorem{Decl: d, Local: !strings.Contains(d.Name, "::")}
 		t.TypeDeps = globals(v, d)
 		proofDeps(d.Proof, &t)
-		for _, a := range d.Attributes {
-			name := domains.AttributeName(a)
-			if name != "propose" && name != "failed" {
-				continue
-			}
-			s, err := script(a, d.Span)
-			if err != nil {
-				return nil, true, err
-			}
-			if name == "propose" {
-				t.Proposed = append(t.Proposed, s)
-			} else {
-				t.Failed = append(t.Failed, s)
+		for _, k := range []struct {
+			name string
+			into *[]Script
+		}{{"propose", &t.Proposed}, {"failed", &t.Failed}} {
+			for _, args := range d.AttrEach(k.name) {
+				s, err := script(k.name, args[0], d.Span)
+				if err != nil {
+					return nil, true, err
+				}
+				*k.into = append(*k.into, s)
 			}
 		}
 		lib.Theorems = append(lib.Theorems, t)
@@ -111,21 +107,12 @@ func Extract(v *domains.View) (*Library, bool, error) {
 // Prover is the kernel over the library's module.
 func (l *Library) Prover() *core.Prover { return l.prover }
 
-// script parses the string argument of a propose or failed attribute: a
-// tactic script in HILANG's syntax, tactics separated by semicolons.
-func script(attr string, at ir.Span) (Script, error) {
-	args := domains.AttributeArgs(attr)
-	if len(args) != 1 {
-		return Script{}, domains.Diagnostic(DiagCode, at, "@[%s] takes one tactic script, a string", domains.AttributeName(attr))
-	}
-	// CORE records a string argument by its contents.
-	text := args[0]
-	if unq, err := strconv.Unquote(text); err == nil {
-		text = unq
-	}
+// script parses the argument of a propose or failed attribute: a tactic
+// script in HILANG's syntax, tactics separated by semicolons.
+func script(attr, text string, at ir.Span) (Script, error) {
 	s, err := ParseScript(text)
 	if err != nil {
-		return Script{}, domains.Diagnostic(DiagCode, at, "@[%s(%q)]: %v", domains.AttributeName(attr), text, err)
+		return Script{}, domains.Diagnostic(DiagCode, at, "@[%s(%q)]: %v", attr, text, err)
 	}
 	return s, nil
 }

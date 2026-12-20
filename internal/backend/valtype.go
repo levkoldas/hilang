@@ -32,7 +32,7 @@ func joinType(a, b valType) valType {
 // resultType is the type inst produces given the types of its operands.
 func resultType(inst *Inst, typeOf func(Value) valType) valType {
 	switch op := inst.Op; {
-	case op == OpAlloc, op == OpRegionEnter, op == OpHeapMark, op == OpProfileBase, op == OpDataAddr:
+	case op == OpAlloc, op == OpRegionEnter, op == OpHeapMark, op == OpProfileBase, op == OpDataAddr, op == OpFrameAddr:
 		return tyPtr
 	case op == OpAdd || op == OpSub:
 		a, b := typeOf(inst.A), typeOf(inst.B)
@@ -56,7 +56,7 @@ func resultType(inst *Inst, typeOf func(Value) valType) valType {
 	case op >= OpFAdd && op <= OpFSqrt, op == OpIntToFloat:
 		return tyF64
 	case isSetOp(op), op >= OpFEq && op <= OpFLe, op == OpFloatToInt,
-		op == OpPopcnt, op == OpClz, op == OpCtz, op == OpLoadByte:
+		op == OpPopcnt, op == OpClz, op == OpCtz, op == OpLoadByte, op == OpMMIORead:
 		return tyInt
 	}
 	return tyWord
@@ -74,7 +74,7 @@ func typeError(inst *Inst, typeOf func(Value) valType, name func(Value) string) 
 		}
 	}
 	switch inst.Op {
-	case OpLoad, OpStore, OpLoadByte, OpStoreByte, OpFreeTop:
+	case OpLoad, OpStore, OpLoadByte, OpStoreByte, OpFreeTop, OpMMIORead, OpMMIOWrite, OpCallIndirect:
 		if typeOf(inst.A) == tyF64 {
 			return fmt.Errorf("float %s used as an address", name(inst.A))
 		}

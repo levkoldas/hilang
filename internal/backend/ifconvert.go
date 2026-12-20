@@ -124,14 +124,12 @@ func tryIfConvert(fn *Function, c *cfgInfo, h int) bool {
 		return false
 	}
 	// Loop control flow stays a branch: the arms and the join must sit in
-	// h's loop and the join must not be a loop header.
+	// h's loop, so no arm exits or enters a loop. The join may be that
+	// loop's header: both arms are then latches carrying different next
+	// values (collatz's `n&1 ? 3n+1 : n>>1`), and the select makes h the
+	// single latch, trading a data-dependent back-edge choice for a CMOV.
 	for _, x := range append(arms, join) {
 		if c.loopOf[x] != c.loopOf[h] {
-			return false
-		}
-	}
-	for _, l := range c.loops {
-		if l.header == join {
 			return false
 		}
 	}

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-temporal line=9 message="salaries: the transaction at 2 records key 1 over [1, 10) and [5, 20), which overlap"
 /// One transaction records two salaries for ann over overlapping valid
 /// times: bitemporal-nonoverlap rejects the second.
 module example::temporal_overlap where

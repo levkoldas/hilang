@@ -1,5 +1,5 @@
-// Package passes is the authoritative pass inventory of IMPLEMENTATION.md
-// (IMPLEMENTABLE-SPEC.md Appendix A) and the mechanism behind each entry.
+// Package passes is the authoritative pass inventory of implementation.md
+// (specification.md Appendix A) and the mechanism behind each entry.
 //
 // passes.json is generated from the document's pass tables by
 // `go generate ./internal/passes` and embedded here; a test re-parses the
@@ -22,7 +22,7 @@ import (
 	"strings"
 )
 
-// Spec is one pass row of IMPLEMENTATION.md. Every field is read from the
+// Spec is one pass row of implementation.md. Every field is read from the
 // document.
 type Spec struct {
 	Name           string `json:"name"`
@@ -34,10 +34,10 @@ type Spec struct {
 	Transformation string `json:"transformation"`
 }
 
-// The audited inventory size (IMPLEMENTABLE-SPEC.md Appendix A).
+// The audited inventory size (specification.md Appendix A).
 const (
 	FrontendCount = 20
-	MidendCount   = 510
+	MidendCount   = 509
 )
 
 //go:embed passes.json
@@ -85,7 +85,7 @@ var (
 	spaceRE     = regexp.MustCompile(`\s+`)
 )
 
-// ExtractSpecs parses the pass tables of IMPLEMENTATION.md as Appendix A
+// ExtractSpecs parses the pass tables of implementation.md as Appendix A
 // specifies: the §4.3 rows `| F<n> | `name` | … |`, and the rows of §4.4
 // and §§13–52 whose first column is a backtick-quoted pass name in tables
 // headed "Pass", "Pass / tool" or "New tool / pass". A name used in two

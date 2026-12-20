@@ -14,7 +14,7 @@ import (
 )
 
 // The committed passes.json is the canonical rendering of the document's
-// pass tables, with the audited 20 + 510 passes.
+// pass tables, with the audited 20 + 509 passes.
 func TestInventoryMatchesDocument(t *testing.T) {
 	doc, err := os.ReadFile("../../docs/spec/implementation.md")
 	if err != nil {
@@ -31,16 +31,16 @@ func TestInventoryMatchesDocument(t *testing.T) {
 	if !bytes.Equal(want, passesJSON) {
 		t.Fatal("passes.json is stale: run go generate ./internal/passes")
 	}
-	if len(FrontendNames()) != FrontendCount || len(MidendNames()) != MidendCount || len(AllNames()) != 530 {
-		t.Fatalf("inventory has %d frontend + %d mid-end passes, want 20 + 510",
+	if len(FrontendNames()) != FrontendCount || len(MidendNames()) != MidendCount || len(AllNames()) != 529 {
+		t.Fatalf("inventory has %d frontend + %d mid-end passes, want 20 + 509",
 			len(FrontendNames()), len(MidendNames()))
 	}
 	r, err := NewRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Len() != 530 {
-		t.Fatalf("registry has %d passes, want 530", r.Len())
+	if r.Len() != 529 {
+		t.Fatalf("registry has %d passes, want 529", r.Len())
 	}
 	for _, name := range AllNames() {
 		if _, ok := Explain(name); !ok {
@@ -110,7 +110,8 @@ func TestRegistryOrderFollowsDependencies(t *testing.T) {
 }
 
 // A level's plan is the single statement of what runs: checks at every
-// level, CORE rewrites from opt 1, a backend pass exactly when the backend
+// level, the in-place update (a lowering fixing asymptotic cost) at every
+// level, the other CORE rewrites from opt 1, a backend pass exactly when the backend
 // runs one of its stages, and unimplemented passes never.
 func TestPlanLevels(t *testing.T) {
 	for opt := 0; opt <= 4; opt++ {
@@ -118,7 +119,7 @@ func TestPlanLevels(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(plan) != 530 {
+		if len(plan) != 529 {
 			t.Fatalf("opt %d plan has %d passes", opt, len(plan))
 		}
 		for _, s := range plan {
@@ -128,7 +129,7 @@ func TestPlanLevels(t *testing.T) {
 			case Frontend, Domain:
 				want = true
 			case Core:
-				want = opt >= 1 || s.Name == erasurePass
+				want = opt >= 1 || s.Name == erasurePass || midendImplementation(s.Name) == inplacePass
 			case Backend:
 				want = slices.Contains(LevelNames(opt), s.Name)
 			case None:
@@ -145,6 +146,9 @@ func TestPlanLevels(t *testing.T) {
 	}
 	if at(0, "licm") || !at(1, "licm") {
 		t.Fatal("licm must run exactly when the backend optimizes (opt ≥ 1)")
+	}
+	if !at(0, "inplace-update") || !at(0, "fp2-inplace") {
+		t.Fatal("the in-place update runs at every level")
 	}
 	if !at(0, "no-alloc-verify") || at(0, "proof-rewrite") || !at(1, "proof-rewrite") {
 		t.Fatal("checks run at every level and CORE rewrites from opt 1")

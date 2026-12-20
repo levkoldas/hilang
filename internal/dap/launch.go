@@ -244,7 +244,7 @@ func nativeUnsupported(target, host string, hostErr error) string {
 	case hostErr != nil:
 		return hostErr.Error()
 	case nativeLaunch == nil:
-		return fmt.Sprintf("native debugging is implemented for x86_64 Linux hosts, not %s", host)
+		return fmt.Sprintf("native debugging is implemented for x86_64 and aarch64 Linux hosts, not %s", host)
 	case target != host:
 		return fmt.Sprintf("the host (%s) cannot run %s code natively; the interpreter stops only at source function calls", host, target)
 	}

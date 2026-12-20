@@ -10,20 +10,20 @@ import (
 	"hilang/internal/hash"
 )
 
-// Every testdata module formats to source that parses to the same tree
-// (comments included) and is a fixed point of the formatter.
-func TestFormatRoundTripsTestdata(t *testing.T) {
-	paths, err := filepath.Glob("../../testdata/*.hi")
-	if err != nil {
-		t.Fatal(err)
+// Every testdata and standard library module formats to source that
+// parses to the same tree (comments included) and is a fixed point of the
+// formatter.
+func TestFormatRoundTripsTestdataAndStd(t *testing.T) {
+	var paths []string
+	for _, glob := range []string{"../../testdata/*.hi", "../../testdata/bootstrap/*.hi", "../../std/*.hi"} {
+		more, err := filepath.Glob(glob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, more...)
 	}
-	more, err := filepath.Glob("../../testdata/bootstrap/*.hi")
-	if err != nil {
-		t.Fatal(err)
-	}
-	paths = append(paths, more...)
-	if len(paths) < 100 {
-		t.Fatalf("found only %d testdata modules", len(paths))
+	if len(paths) < 150 {
+		t.Fatalf("found only %d testdata and std modules", len(paths))
 	}
 	for _, path := range paths {
 		src, err := os.ReadFile(path)
@@ -200,5 +200,112 @@ func TestNormalizationPreservesOwnershipAndUnicode(t *testing.T) {
 		if err != nil || string(got) != tc.want {
 			t.Fatalf("Normalize(%q) got %q, %v; want %q", tc.src, got, err, tc.want)
 		}
+	}
+}
+
+// Instance binders are named or anonymous; a bracket after the result type
+// is still the declaration's grade.
+func TestInstanceBinders(t *testing.T) {
+	src := []byte("module t where\n  fn f [Ord a] [e : Eq a] (x : a) : Int = 1\n  fn g (x : Int) : Int [n] = x\n")
+	f, err := Parse(src, hash.Bytes(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := f.Decls[0].Binders
+	if len(bs) != 3 || bs[0].Kind != BinderInstance || bs[0].Name != "" || bs[0].Type.Name != "Ord" || len(bs[0].Type.Args) != 1 ||
+		bs[1].Kind != BinderInstance || bs[1].Name != "e" || bs[2].Kind != BinderExplicit {
+		t.Fatalf("binders of f: %+v", bs)
+	}
+	if g := f.Decls[1]; len(g.Binders) != 1 || g.Grade == nil && g.Result.Kind != TypeGraded {
+		t.Fatalf("g: binders %+v, result %+v", g.Binders, g.Result)
+	}
+}
+
+// A telescope's binders may each start a continuation line; a line at the
+// declaration's column starts the next declaration.
+func TestTelescopeContinuationLines(t *testing.T) {
+	src := []byte("module t where\n  fn f\n      {a : Type}\n      [Ord a]\n      (x : a)\n      : a\n    = x\n  fn g (y : Int) : Int = y\n")
+	f, err := Parse(src, hash.Bytes(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Decls) != 2 || len(f.Decls[0].Binders) != 3 || f.Decls[0].Result == nil || f.Decls[0].Body == nil || f.Decls[1].Name != "g" {
+		t.Fatalf("decls: %+v", f.Decls)
+	}
+	// Inside brackets an application continues only right of its head.
+	src = []byte("module t where\n  effect E {\n    get : Nat\n    put : Nat -> ()\n  }\n  fn h (p : Pair Int\n             Bool) : Int = 0\n")
+	if f, err = Parse(src, hash.Bytes(src)); err != nil {
+		t.Fatal(err)
+	}
+	if ops := f.Decls[0].Ops; len(ops) != 2 || len(ops[0].Type.Args) != 0 {
+		t.Fatalf("ops: %+v", ops)
+	}
+	if p := f.Decls[1].Binders[0].Type; p.Name != "Pair" || len(p.Args) != 2 {
+		t.Fatalf("p : %+v", p)
+	}
+}
+
+// A law is a theorem with the law attribute; there is no law keyword.
+func TestLawIsAnAttribute(t *testing.T) {
+	src := []byte("module t where\n  @[law] theorem z (x : Int) : x + 0 = x := by { omega }\n")
+	f, err := Parse(src, hash.Bytes(src))
+	if err != nil || f.Decls[0].Kind != DeclTheorem || f.Decls[0].Attributes[0].Name != "law" {
+		t.Fatalf("%v: %+v", err, f)
+	}
+	src = []byte("module t where\n  law z (x : Int) : x + 0 = x := by { omega }\n")
+	if _, err := Parse(src, hash.Bytes(src)); err == nil {
+		t.Fatal("a law declaration keyword parsed")
+	}
+}
+
+// A declaration begins with an attribute, a modifier of fn or a
+// declaration keyword. Any other token is one syntax error listing those,
+// and parsing resumes at the next declaration.
+func TestUnknownDeclarationStartIsASyntaxError(t *testing.T) {
+	for _, text := range []string{
+		"let u = 1 in u", "region r", "target t", "feature f { a : Int }",
+		"synthesize f (x : Int) : Int = x", "u = 1", `"fn"`, "end",
+	} {
+		src := []byte("module t where\n  " + text + "\n  fn g : Int = 1\n")
+		f, err := Parse(src, hash.Bytes(src))
+		errs := Errors(err)
+		if len(errs) != 1 || errs[0].Line != 2 || errs[0].Column != 3 ||
+			!slices.Contains(errs[0].Expected, "fn") || !slices.Contains(errs[0].Expected, "structure") {
+			t.Fatalf("%s: %v", text, err)
+		}
+		if len(f.Decls) != 1 || f.Decls[0].Name != "g" {
+			t.Fatalf("%s: declarations %+v", text, f.Decls)
+		}
+	}
+}
+
+// A protocol declares only its roles, each with a session type, separated
+// by `;` or line breaks.
+func TestProtocolDeclaresRoles(t *testing.T) {
+	src := []byte("module t where\n  protocol P {\n    a : !Int.end;\n    b : ?Int.end\n  }\n")
+	f, err := Parse(src, hash.Bytes(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fs := f.Decls[0].Fields; len(fs) != 2 || fs[0].Name != "a" || fs[1].Session == nil || fs[1].Type != nil {
+		t.Fatalf("roles %+v", fs)
+	}
+	for _, text := range []string{"protocol P", "protocol P {}", "protocol P (x : Int) { a : end }", "protocol P { a : end } = 1"} {
+		src := []byte("module t where\n  " + text + "\n")
+		if _, err := Parse(src, hash.Bytes(src)); err == nil {
+			t.Fatalf("%s parsed", text)
+		}
+	}
+}
+
+// Subscript digits continue a name, so `⌈log₂ n⌉` and `x₁` lex as names.
+func TestSubscriptDigitsInNames(t *testing.T) {
+	src := []byte("module t where\n  fn f (x₁ : Int) : Int\n    stack ≤ 1 + ⌈log₂(x₁)⌉\n    = x₁\n")
+	f, err := Parse(src, hash.Bytes(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := f.Decls[0].Binders; len(b) != 1 || b[0].Name != "x₁" {
+		t.Fatalf("binders %+v", b)
 	}
 }

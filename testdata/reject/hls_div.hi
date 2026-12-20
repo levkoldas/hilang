@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-hls line=5 message="ratio: prim / has no fixed-latency unit: a datapath uses +, -, *, &, |, ^, comparisons, ∧, ∨ and conditionals on Int"
 module example::hls_div where
   // Division has no fixed-latency unit (and may trap).
   @[hls]

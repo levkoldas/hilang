@@ -57,6 +57,66 @@ func abstractOpaque(a, b *Expr, next int) (*Expr, *Expr, int) {
 	return ra, rb, len(vars)
 }
 
+// abstractShared replaces, on each side, every outermost operation that
+// also occurs (structurally) in the other side by a variable numbered from
+// next, structurally equal subterms by the same variable. A claim between
+// the results holds for every value of those variables, so in particular
+// for the subterms' own values: it is a substitution instance away from
+// the original claim. Rewrites usually relate their sides through such
+// shared operands (x − y = 0 ⇔ x = y), whose own BDDs (products, quotient
+// templates) may be far larger than the identity. It returns the number of
+// variables introduced; with none, the results are a and b themselves.
+func abstractShared(a, b *Expr, next int) (*Expr, *Expr, int) {
+	id := structuralIDs()
+	occurs := func(root *Expr) map[int32]bool {
+		set := map[int32]bool{}
+		seen := map[*Expr]bool{}
+		var mark func(*Expr)
+		mark = func(e *Expr) {
+			if e == nil || e.op == opConst || e.op == opVar || seen[e] {
+				return
+			}
+			seen[e] = true
+			set[id(e)] = true
+			mark(e.a)
+			mark(e.b)
+			mark(e.c)
+		}
+		mark(root)
+		return set
+	}
+	inA, inB := occurs(a), occurs(b)
+	vars := map[int32]*Expr{}
+	abstract := func(root *Expr, other map[int32]bool) *Expr {
+		done := map[*Expr]*Expr{}
+		var walk func(*Expr) *Expr
+		walk = func(e *Expr) *Expr {
+			if e == nil || e.op == opConst || e.op == opVar {
+				return e
+			}
+			if r, ok := done[e]; ok {
+				return r
+			}
+			r := e
+			if k := id(e); other[k] {
+				if r = vars[k]; r == nil {
+					r = Var(next + len(vars))
+					vars[k] = r
+				}
+			} else if ra, rb, rc := walk(e.a), walk(e.b), walk(e.c); ra != e.a || rb != e.b || rc != e.c {
+				c := *e
+				c.a, c.b, c.c = ra, rb, rc
+				r = &c
+			}
+			done[e] = r
+			return r
+		}
+		return walk(root)
+	}
+	ra, rb := abstract(a, inB), abstract(b, inA)
+	return ra, rb, len(vars)
+}
+
 // witnessCount is how many counterexamples of an abstract proof are
 // evaluated on the original sides before the products' own BDD is built.
 const witnessCount = 32

@@ -1,0 +1,192 @@
+/// The concrete syntax tree of the self-hosted front end. A node of any
+/// internal/syntax struct is the list of the fields the parser set, latest
+/// first; the encoder spells every struct's fields in its declared order,
+/// a field never set as Go's zero value. Spans are packed: lo * 2^32 + hi
+/// within the parsed file.
+module bootstrap::hi1::cst where
+  @[open] import std::list
+  @[open] import std::option
+
+  /// One field value: an integer (or a Bool as 0 or 1), a string, a node
+  /// (a non-nil pointer), a list of nodes (a slice of structs or
+  /// pointers), a list of strings, or a packed span.
+  data Fld where
+    FdI : Int -> Int -> Fld
+    FdS : Int -> String -> Fld
+    FdN : Int -> Node -> Fld
+    FdL : Int -> List Node -> Fld
+    FdSS : Int -> List String -> Fld
+    FdSp : Int -> Int -> Fld
+
+  data Node where
+    Nd : List Fld -> Node
+
+  // Field names, one number each across all structs.
+  fn fKind : Int = 1
+  fn fName : Int = 2
+  fn fPath : Int = 3
+  fn fAlias : Int = 4
+  fn fHash : Int = 5
+  fn fModifiers : Int = 6
+  fn fTypeArgs : Int = 7
+  fn fExtends : Int = 8
+  fn fBinders : Int = 9
+  fn fResult : Int = 10
+  fn fEffect : Int = 11
+  fn fGrade : Int = 12
+  fn fContracts : Int = 13
+  fn fBody : Int = 14
+  fn fProof : Int = 15
+  fn fWhere : Int = 16
+  fn fOps : Int = 17
+  fn fCtors : Int = 18
+  fn fClauses : Int = 19
+  fn fFields : Int = 20
+  fn fAttributes : Int = 21
+  fn fDocs : Int = 22
+  fn fNotes : Int = 23
+  fn fSpan : Int = 24
+  fn fMult : Int = 25
+  fn fMultGiven : Int = 26
+  fn fType : Int = 27
+  fn fArgs : Int = 28
+  fn fUniverse : Int = 29
+  fn fBinder : Int = 30
+  fn fLeft : Int = 31
+  fn fRight : Int = 32
+  fn fRow : Int = 33
+  fn fPred : Int = 34
+  fn fCap : Int = 35
+  fn fTail : Int = 36
+  fn fItems : Int = 37
+  fn fValue : Int = 38
+  fn fTerm : Int = 39
+  fn fText : Int = 40
+  fn fTactics : Int = 41
+  fn fValues : Int = 42
+  fn fValueSpans : Int = 43
+  fn fSession : Int = 44
+  fn fPatterns : Int = 45
+  fn fLit : Int = 46
+  fn fFn : Int = 47
+  fn fThen : Int = 48
+  fn fElse : Int = 49
+  fn fScrut : Int = 50
+  fn fCases : Int = 51
+  fn fInits : Int = 52
+  fn fTerms : Int = 53
+  fn fOp : Int = 54
+  fn fVars : Int = 55
+  fn fDomain : Int = 56
+  fn fBoundOp : Int = 57
+  fn fBound : Int = 58
+  fn fResource : Int = 59
+  fn fIndex : Int = 60
+  fn fRights : Int = 61
+  fn fHasRights : Int = 62
+  fn fRole : Int = 63
+  fn fPeer : Int = 64
+  fn fPayload : Int = 65
+  fn fNext : Int = 66
+  fn fBranches : Int = 67
+  fn fLabel : Int = 68
+
+  fn fldId (f : Fld) : Int
+    = match f with
+      | FdI i v => i
+      | FdS i v => i
+      | FdN i v => i
+      | FdL i v => i
+      | FdSS i v => i
+      | FdSp i v => i
+
+  /// The latest value of field id, if set.
+  partial fn findFld (fs : List Fld) (id : Int) : Option Fld
+    = match fs with
+      | Nil => None
+      | Cons f rest => if fldId f = id then Some f else findFld rest id
+
+  fn lookup (n : Node) (id : Int) : Option Fld
+    = match n with
+      | Nd fs => findFld fs id
+
+  /// n with field f set.
+  fn set (n : Node) (f : Fld) : Node
+    = match n with
+      | Nd fs => Nd (Cons f fs)
+
+  fn node1 (a : Fld) : Node = Nd (Cons a Nil)
+  fn node2 (a : Fld) (b : Fld) : Node = Nd (Cons b (Cons a Nil))
+  fn node3 (a : Fld) (b : Fld) (c : Fld) : Node = Nd (Cons c (Cons b (Cons a Nil)))
+  fn node4 (a : Fld) (b : Fld) (c : Fld) (d : Fld) : Node = Nd (Cons d (Cons c (Cons b (Cons a Nil))))
+  fn node5 (a : Fld) (b : Fld) (c : Fld) (d : Fld) (e : Fld) : Node = Nd (Cons e (Cons d (Cons c (Cons b (Cons a Nil)))))
+  fn node6 (a : Fld) (b : Fld) (c : Fld) (d : Fld) (e : Fld) (f : Fld) : Node = Nd (Cons f (Cons e (Cons d (Cons c (Cons b (Cons a Nil))))))
+
+  /// Integer field id of n (0 when unset).
+  fn getI (n : Node) (id : Int) : Int
+    = match lookup n id with
+      | Some f => (match f with
+                   | FdI i v => v
+                   | FdS i v => 0
+                   | FdN i v => 0
+                   | FdL i v => 0
+                   | FdSS i v => 0
+                   | FdSp i v => v)
+      | None => 0
+
+  fn getS (n : Node) (id : Int) : String
+    = match lookup n id with
+      | Some f => (match f with
+                   | FdS i v => v
+                   | FdI i v => ""
+                   | FdN i v => ""
+                   | FdL i v => ""
+                   | FdSS i v => ""
+                   | FdSp i v => "")
+      | None => ""
+
+  fn getN (n : Node) (id : Int) : Option Node
+    = match lookup n id with
+      | Some f => (match f with
+                   | FdN i v => Some v
+                   | FdI i v => None
+                   | FdS i v => None
+                   | FdL i v => None
+                   | FdSS i v => None
+                   | FdSp i v => None)
+      | None => None
+
+  fn getL (n : Node) (id : Int) : List Node
+    = match lookup n id with
+      | Some f => (match f with
+                   | FdL i v => v
+                   | FdI i v => Nil
+                   | FdS i v => Nil
+                   | FdN i v => Nil
+                   | FdSS i v => Nil
+                   | FdSp i v => Nil)
+      | None => Nil
+
+  fn getSS (n : Node) (id : Int) : List String
+    = match lookup n id with
+      | Some f => (match f with
+                   | FdSS i v => v
+                   | FdI i v => Nil
+                   | FdS i v => Nil
+                   | FdN i v => Nil
+                   | FdL i v => Nil
+                   | FdSp i v => Nil)
+      | None => Nil
+
+  /// Whether pointer field id of n is set.
+  fn hasN (n : Node) (id : Int) : Bool
+    = match getN n id with
+      | Some x => true
+      | None => false
+
+  /// The packed span of n (0 when unset).
+  fn spanOf (n : Node) : Int = getI n fSpan
+
+  fn spanLo (s : Int) : Int = s / 4294967296
+  fn spanHi (s : Int) : Int = s % 4294967296
+  fn packSpan (lo : Int) (hi : Int) : Int = lo * 4294967296 + hi

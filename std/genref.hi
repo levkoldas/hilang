@@ -1,4 +1,4 @@
-/// Generational references (IMPLEMENTATION.md §14.3): non-linear aliases
+/// Generational references (docs/spec/implementation.md §14.3): non-linear aliases
 /// into storage whose slots are freed and reused. A generation table
 /// holds one generation per slot; a reference records its slot and the
 /// generation it was taken at, its epoch. Freeing a slot increments its

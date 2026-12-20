@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-secure line=13 message="across the trust boundary app → plugin into render"
 /// Rejected by capability-boundary-check: the application hands its
 /// file-system capability to the plugin across the declared boundary.
 module example::secure_boundary where

@@ -1,4 +1,4 @@
-// Package pass is the pass framework of IMPLEMENTABLE-SPEC.md §4.3: the
+// Package pass is the pass framework of specification.md §4.3: the
 // Pass contract, typed invariants, the dependency-ordered registry, and the
 // independent checking of every pass result.
 //
@@ -42,13 +42,16 @@ type Diagnostic struct {
 }
 
 // Context supplies shared services to the passes of one pipeline. The CORE
-// decoder it shares serves passes and invariants, never the checkers.
+// decoder it shares serves passes and invariants, never the checkers: the
+// checkers decode with their own, whose trees no pass sees.
 type Context struct {
 	Query   *query.Engine
 	core    core.Decoder
+	checker core.Decoder
 	program *core.ModuleData
 	input   core.PassInput
 	view    *domains.View
+	refused int // RefusedChanges
 	// addressed are the payloads whose addresses the pipeline computed
 	// last (a pass's input and output), with their addresses.
 	addressed [2]addressedPayload
@@ -110,9 +113,15 @@ func (c *Context) DomainView(data []byte) (*domains.View, error) {
 	}
 	if c.view == nil {
 		c.view = domains.Load(md)
+		c.view.TallyRefused(&c.refused)
 	}
 	return c.view, nil
 }
+
+// RefusedChanges is the number of backend optimization changes the
+// native compilations of the domain passes run in this context have
+// refused (domains.View.NoteRefused).
+func (c *Context) RefusedChanges() int { return c.refused }
 
 func (c *Context) decodeCore(data []byte) (*core.ModuleData, error) {
 	md, err := c.core.Decode(data)
@@ -265,7 +274,7 @@ func Execute(c *Context, p Pass, m ir.Module) (Result, error) {
 	before, after := c.address(m.Data), c.address(out.Module.Data)
 	// Translation validation: a rewrite whose relation does not hold is
 	// refused, and the pass declines with the checker's reason.
-	if err := checkRelation(res.Relation, m, out.Module, before, after); err != nil {
+	if err := checkRelation(res.Relation, m, out.Module, before, after, &c.checker); err != nil {
 		if out.Status == Transformed {
 			return Result{Outcome: Outcome{Module: m, Status: Declined, Reason: "rewrite refused: " + err.Error(),
 				Diagnostics: out.Diagnostics}}, nil
@@ -346,12 +355,12 @@ func CheckAddresses(name string, rel Relation, before, after, artifact hash.Hash
 // CheckRelation re-establishes rel between before and after from their
 // bytes alone.
 func CheckRelation(rel Relation, before, after ir.Module) error {
-	return checkRelation(rel, before, after, Address(before.Data), Address(after.Data))
+	return checkRelation(rel, before, after, Address(before.Data), Address(after.Data), nil)
 }
 
 // checkRelation is CheckRelation given the addresses of before's and
-// after's payloads.
-func checkRelation(rel Relation, before, after ir.Module, beforeAddress, afterAddress hash.Hash) error {
+// after's payloads, decoding with dec (nil: a fresh decode).
+func checkRelation(rel Relation, before, after ir.Module, beforeAddress, afterAddress hash.Hash, dec *core.Decoder) error {
 	switch rel {
 	case Identity:
 		if !bytes.Equal(before.Data, after.Data) || before.IR != after.IR {
@@ -362,7 +371,7 @@ func checkRelation(rel Relation, before, after ir.Module, beforeAddress, afterAd
 		if after.IR != ir.CORE && after.IR != ir.ELAB {
 			return fmt.Errorf("kernel re-admission: the output IR is %s", after.IR)
 		}
-		if _, err := core.CheckAndDecode(ir.Module{IR: after.IR, Hash: afterAddress, Data: after.Data}, nil); err != nil {
+		if _, err := core.CheckAndDecode(ir.Module{IR: after.IR, Hash: afterAddress, Data: after.Data}, dec); err != nil {
 			return fmt.Errorf("kernel re-admission: %w", err)
 		}
 		return nil

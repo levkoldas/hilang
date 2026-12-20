@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-types line=7 message="Tick is not a subtype of Point: it has no field y"
 module example::types_subtype where
   structure Point where
     x : Int

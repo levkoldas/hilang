@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-weakmem line=8 message="sb: the forbidden outcome {T0.r1=1 T1.r1=1} is reachable; the outcomes are [T0.r1=0"
 module example::litmus_forbid where
   total fn left (s : Shared) (k : Int) : Int = let u = atomic_set s 0 1 in atomic_get s 1
 

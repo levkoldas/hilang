@@ -3,16 +3,16 @@ package core
 import (
 	"fmt"
 	"hilang/internal/ir"
-	"slices"
 	"sort"
-	"strings"
 )
 
 // usage is one path's state: how often each linear variable was consumed,
+// the variables whose lifetime revoke, revise or consume ended (moved),
 // the regions in scope and reset, the borrowed variables, and whether the
 // path ends in a throw (a Never path, which agrees with any usage).
 type usage struct {
 	counts  map[string]int
+	moved   map[string]string
 	resets  map[string]bool
 	regions map[string]bool
 	borrows map[string]bool
@@ -21,7 +21,7 @@ type usage struct {
 
 func newUsage() *usage {
 	return &usage{
-		counts: map[string]int{}, resets: map[string]bool{},
+		counts: map[string]int{}, moved: map[string]string{}, resets: map[string]bool{},
 		regions: map[string]bool{}, borrows: map[string]bool{},
 	}
 }
@@ -30,6 +30,9 @@ func (u *usage) clone() *usage {
 	n := newUsage()
 	for k, v := range u.counts {
 		n.counts[k] = v
+	}
+	for k, v := range u.moved {
+		n.moved[k] = v
 	}
 	for k := range u.resets {
 		n.resets[k] = true
@@ -42,6 +45,17 @@ func (u *usage) clone() *usage {
 	}
 	n.never = u.never
 	return n
+}
+
+// rebind restores, in the states leaving a binder of name, whether the
+// enclosing scope's variable of that name was ended (and by what).
+func rebind(ends []*usage, name, why string, moved bool) {
+	for _, end := range ends {
+		delete(end.moved, name)
+		if moved {
+			end.moved[name] = why
+		}
+	}
 }
 
 // Usage scales of the {0, 1, ω} semiring.
@@ -225,6 +239,17 @@ func (c *qctx) argScales(t *Term) ([]int, []string) {
 	return scales, whys
 }
 
+// erasedUse is the error of an erased variable used at run time; it names
+// the variable, so the elaborator can infer the multiplicity of an
+// implicit binder written without one (inferMults).
+type erasedUse struct {
+	name string
+	diag Diagnostic
+}
+
+func (u erasedUse) Error() string { return u.diag.Error() }
+func (u erasedUse) Unwrap() error { return u.diag }
+
 // walkUsage returns the possible usage states after evaluating t. Branching
 // forms return one state per path; the caller checks agreement.
 func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
@@ -237,9 +262,12 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 		if !local || c.scale == scaleZero {
 			return []*usage{u}, nil
 		}
+		if why, ok := u.moved[t.Name]; ok {
+			return nil, typeError(t.Span, "%s is used after %s(%s) ended it", t.Name, why, t.Name)
+		}
 		switch m {
 		case ir.Erased:
-			return nil, typeError(t.Span, "erased variable %s used at runtime", t.Name)
+			return nil, erasedUse{name: t.Name, diag: Diagnostic{Code: "core-type", Span: t.Span, Message: "erased variable " + t.Name + " used at runtime"}}
 		case ir.Linear:
 			if u.borrows[t.Name] {
 				return nil, typeError(t.Span, "linear variable %s used while borrowed", t.Name)
@@ -393,6 +421,8 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 			inner := c.bind([]string{b.Name}, []ir.Mult{mult}, []*Term{b.Type})
 			saved, had := s.counts[b.Name]
 			delete(s.counts, b.Name)
+			why, wasMoved := s.moved[b.Name]
+			delete(s.moved, b.Name)
 			body, err := walkUsage(t.Args[1], s, inner)
 			if err != nil {
 				return nil, err
@@ -407,6 +437,7 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 				}
 				out = append(out, end)
 			}
+			rebind(body, b.Name, why, wasMoved)
 		}
 		return out, nil
 	case KLam, KNewRegion, KBorrow:
@@ -423,9 +454,13 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 				s.regions[b.Name] = true
 			}
 			if t.Kind == KBorrow {
+				if why, ok := u.moved[b.Name]; ok {
+					return nil, typeError(t.Span, "borrow of %s after %s(%s) ended it", b.Name, why, b.Name)
+				}
 				s.borrows[b.Name] = true
 			}
 			delete(s.counts, b.Name)
+			delete(s.moved, b.Name)
 		}
 		// A closure's body runs once per call; the closure's own scale
 		// is the scale of what it captures (a closure captured into an ω
@@ -458,6 +493,10 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 				// A closure does not throw when it is built.
 				end.never = u.never
 			}
+		}
+		for _, b := range t.Binds {
+			why, ok := u.moved[b.Name]
+			rebind(ends, b.Name, why, ok)
 		}
 		return ends, nil
 	case KIf:
@@ -516,6 +555,7 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 				arm := s.clone()
 				for _, n := range names {
 					delete(arm.counts, n)
+					delete(arm.moved, n)
 				}
 				branches, err := walkUsage(cs.Body, arm, c.bind(names, mults, types))
 				if err != nil {
@@ -531,6 +571,10 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 							end.counts[n] = v
 						}
 					}
+				}
+				for _, n := range names {
+					why, ok := s.moved[n]
+					rebind(branches, n, why, ok)
 				}
 				branchStates = append(branchStates, branches...)
 			}
@@ -569,9 +613,37 @@ func walkUsage(t *Term, u *usage, c *qctx) ([]*usage, error) {
 		// The value, then the handler's new parameters (resume … with).
 		scales, whys := uniform(c, len(t.Args))
 		return walkSeq(t.Args, scales, whys, []*usage{u}, c)
-	case KCast, KProj:
+	case KCast:
 		return walkUsage(t.Args[0], u, c)
-	case KAtomic, KPrim, KTick, KInl, KInr, KProd:
+	case KProj:
+		if t.Value == 1 && c.scale != scaleZero && erasedWitness(c.typeOf(t.Args[0])) {
+			return nil, typeError(t.Span, "%s.1 is an erased (multiplicity 0) component used at run time", t.Args[0])
+		}
+		return walkUsage(t.Args[0], u, c)
+	case KProd:
+		// A pair holds each component once; an erased witness is used
+		// only in types.
+		scales, whys := uniform(c, len(t.Args))
+		if len(scales) == 2 && erasedWitness(c.typeOf(t)) {
+			scales[0] = scaleZero
+		}
+		return walkSeq(t.Args, scales, whys, []*usage{u}, c)
+	case KAtomic, KPrim, KTick, KInl, KInr:
+		if t.Kind == KPrim && isAuthorityPrim(t.Name) {
+			// revoke(x), revise(x, T), consume(x) use x and end its
+			// lifetime on this path.
+			x := t.Args[0]
+			states, err := walkUsage(x, u, c)
+			if err != nil {
+				return nil, err
+			}
+			if c.scale != scaleZero {
+				for _, s := range states {
+					s.moved[x.Name] = t.Name
+				}
+			}
+			return states, nil
+		}
 		scales, whys := uniform(c, len(t.Args))
 		return walkSeq(t.Args, scales, whys, []*usage{u}, c)
 	}
@@ -609,8 +681,18 @@ func holdsLinear(v *Term, ty *Term, before, after *usage, c *qctx) bool {
 	switch v.Kind {
 	case KVar, KLam, KProd, KInl, KInr, KCast:
 	case KApp, KPerform:
-		ctor := v.Kind == KApp && len(v.Args) > 0 && v.Args[0].Kind == KVar && c.k.ctors[v.Args[0].Name] != nil
+		ctor := v.Kind == KApp && len(v.Args) > 0 && v.Args[0].Kind == KVar && c.k.ctors.At(v.Args[0].Name) != nil
 		if !ctor && scalar(ty) {
+			return false
+		}
+	case KPrim:
+		switch {
+		case v.Name == "revise":
+			// The capability revise yields is linear exactly when its
+			// role is unique; an aliasable one (ref, val, box, tag) may
+			// be shared, the original having been consumed.
+			return len(v.Args) == 2 && isUniqueCap(v.Args[1])
+		case v.Name != "consume":
 			return false
 		}
 	default:
@@ -658,7 +740,7 @@ func (c *qctx) patternMults(p *Pattern, scrut ir.Mult, ty *Term, names *[]string
 	case PatVar:
 		*names, *mults, *types = append(*names, p.Name), append(*mults, scrut), append(*types, ty)
 	case PatCtor:
-		ci := c.k.ctorInfo[p.Name]
+		ci := c.k.ctorInfo.At(p.Name)
 		for i, a := range p.Args {
 			m, ft := multMul(scrut, ir.Unrestricted), (*Term)(nil)
 			switch {
@@ -670,9 +752,33 @@ func (c *qctx) patternMults(p *Pattern, scrut ir.Mult, ty *Term, names *[]string
 			}
 			c.patternMults(a, m, ft, names, mults, types)
 		}
-	default:
+	case PatTuple:
+		// A pair holds each component once: its variables have the
+		// scrutinee's multiplicity, an erased witness none.
+		st := whnfType(c.k, ty)
+		first, second, _ := pairTypes(st, nil)
+		comps := []*Term{first, second}
+		for i, a := range p.Args {
+			m := scrut
+			if i == 0 && erasedWitness(st) {
+				m = ir.Erased
+			}
+			var at *Term
+			if i < len(comps) {
+				at = comps[i]
+			}
+			c.patternMults(a, m, at, names, mults, types)
+		}
+	case PatInl, PatInr:
+		var at *Term
+		if st := whnfType(c.k, ty); st != nil && st.Kind == KSum && len(st.Args) == 2 {
+			at = st.Args[0]
+			if p.Kind == PatInr {
+				at = st.Args[1]
+			}
+		}
 		for _, a := range p.Args {
-			c.patternMults(a, multMul(scrut, ir.Unrestricted), nil, names, mults, types)
+			c.patternMults(a, scrut, at, names, mults, types)
 		}
 	}
 }
@@ -719,131 +825,6 @@ func agreeLinear(states []*usage, span ir.Span, c *qctx) error {
 		}
 	}
 	return nil
-}
-
-// checkCapabilities enforces the no-ambient-authority rule: privileged effect
-// operations require a linear capability parameter carrying the right.
-type capability struct {
-	Resource string
-	Role     string
-	Rights   string
-	Holder   string
-}
-
-func parseCapability(text string) (capability, bool) {
-	if !strings.HasPrefix(text, "cap<") || !strings.HasSuffix(text, ">") {
-		return capability{}, false
-	}
-	parts := splitCapArgs(strings.TrimSuffix(strings.TrimPrefix(text, "cap<"), ">"))
-	if len(parts) < 2 {
-		return capability{}, false
-	}
-	return capability{Resource: parts[0], Role: strings.TrimSpace(parts[1]), Rights: strings.TrimSpace(parts[len(parts)-1])}, true
-}
-
-func splitCapArgs(s string) []string {
-	var out []string
-	depth := 0
-	start := 0
-	for i, r := range s {
-		switch r {
-		case '(', '<':
-			depth++
-		case ')', '>':
-			depth--
-		case ',':
-			if depth == 0 {
-				out = append(out, strings.TrimSpace(s[start:i]))
-				start = i + 1
-			}
-		}
-	}
-	out = append(out, strings.TrimSpace(s[start:]))
-	return out
-}
-
-var privilegedEffects = map[string]string{
-	"io": "W", "net<S>": "X", "alloc<R>": "W", "atom<L>": "W",
-	"enclave<A,I>": "X", "shader<Stage,G,U>": "X", "agent_action<C,P>": "X",
-	"crypto_protocol<M,A>": "X", "hls<T,A>": "X", "storage<C,L,S>": "W",
-	"qos<QoS>": "X", "reliability<R>": "X", "stm<I,C>": "W",
-	"transaction<I,L>": "W", "temporal<LTL>": "R", "tla<Spec>": "R",
-}
-
-func capabilityRights(cap capability) string {
-	if cap.Rights == "" {
-		return "R"
-	}
-	return strings.ToUpper(cap.Rights)
-}
-
-func checkCapabilities(d *Decl, globals map[string]*Decl) error {
-	caps := map[string]capability{}
-	for _, b := range d.Params {
-		text := ""
-		if b.Type != nil {
-			text = b.Type.Name
-			for _, a := range b.Type.Args {
-				text += "<" + a.Name + ">"
-			}
-		}
-		if c, ok := parseCapability(text); ok {
-			c.Holder = b.Name
-			caps[c.Resource] = c
-		}
-	}
-	holdsSBI := slices.ContainsFunc(d.Params, func(b *Binding) bool {
-		return b.Type != nil && b.Type.Kind == KCap && b.Type.Name == "SBI"
-	})
-	var walk func(*Term) error
-	walk = func(t *Term) error {
-		if t == nil {
-			return nil
-		}
-		if t.Kind == KApp && len(t.Args) > 0 && t.Args[0].Kind == KVar && (t.Args[0].Name == "sbi_call" || t.Args[0].Name == "sbi_value") && !holdsSBI {
-			return typeError(t.Span, "%s requires a cap<SBI> parameter (no ambient authority)", t.Args[0].Name)
-		}
-		if t.Kind == KPerform || (t.Kind == KPrim && (strings.HasPrefix(t.Name, "syscall") || strings.HasPrefix(t.Name, "mmio"))) {
-			need := privilegedEffects[effectLabelName(t.Name)]
-			if need == "" && t.Kind == KPrim {
-				need = "X"
-			}
-			if need != "" && len(caps) == 0 {
-				return typeError(t.Span, "effect %s requires a capability argument (no ambient authority)", t.Name)
-			}
-			for _, c := range caps {
-				rights := capabilityRights(c)
-				if need == "X" && !strings.Contains(rights, "X") {
-					return typeError(t.Span, "capability %s does not grant execute authority for %s", c.Resource, t.Name)
-				}
-				if need == "W" && !strings.Contains(rights, "W") {
-					return typeError(t.Span, "capability %s does not grant write authority for %s", c.Resource, t.Name)
-				}
-				if c.Role == "val" && need != "R" {
-					return typeError(t.Span, "role val is immutable and cannot authorize %s", t.Name)
-				}
-			}
-		}
-		for _, a := range t.Args {
-			if err := walk(a); err != nil {
-				return err
-			}
-		}
-		for _, c := range t.Cases {
-			if err := walk(c.Body); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return walk(d.Body)
-}
-
-func capabilityDescription(b *Binding) string {
-	if b == nil || b.Type == nil {
-		return ""
-	}
-	return fmt.Sprintf("%s: %s", b.Name, b.Type.String())
 }
 
 // checkBorrowEscape rejects a borrow whose view outlives it: the view's
@@ -913,7 +894,7 @@ func escapes(k *kenv, t *Term, view string) bool {
 			}
 		}
 		return false
-	case KProd, KInl, KInr, KCast, KAtomic:
+	case KProd, KInl, KInr, KCast, KAtomic, KTick:
 		for _, a := range t.Args {
 			if escapes(k, a, view) {
 				return true
@@ -982,7 +963,7 @@ func (k *kenv) canHoldView(ty *Term, seen map[string]bool) bool {
 	switch ty.Name {
 	case "View":
 		return true
-	case "Int", "Nat", "Bool", "Unit", "Never", "String", "Float", "Bytes", "FD":
+	case "Int", "Nat", "Bool", "Unit", "Never", "String", "Char", "Float", "Bytes", "FD":
 		return false
 	case "Array", "Matrix":
 		// Arrays hold words (an element type, when given, is checked).
@@ -993,7 +974,7 @@ func (k *kenv) canHoldView(ty *Term, seen map[string]bool) bool {
 		}
 		return false
 	}
-	info := k.data[ty.Name]
+	info := k.data.At(ty.Name)
 	if info == nil {
 		return true
 	}
@@ -1003,7 +984,7 @@ func (k *kenv) canHoldView(ty *Term, seen map[string]bool) bool {
 	}
 	seen[key] = true
 	for _, cn := range info.ctors {
-		ci := k.ctorInfo[cn]
+		ci := k.ctorInfo.At(cn)
 		if ci == nil {
 			return true
 		}

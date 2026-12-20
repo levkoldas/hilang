@@ -8,7 +8,7 @@ import (
 	"hilang/internal/syntax"
 )
 
-// Elaboration of the surface forms of IMPLEMENTABLE-SPEC.md §1 as amended by
+// Elaboration of the surface forms of specification.md §1 as amended by
 // choices.md C3: layout blocks with `let x ← e` and `pure e`, data parameter
 // telescopes, and index terms in type arguments (`Vect (n + 1) a`).
 
@@ -174,7 +174,7 @@ func (e *elaborator) autoImplicits(k *kenv, declared []string, types ...*syntax.
 		if _, ok := k.globalType(c); ok {
 			return true
 		}
-		return findOperation(e.effects, name) != nil
+		return findOperation(e.kernel.effects, name) != nil
 	}
 	add := func(name string, ty *Term) {
 		if name != "" && !bound(name) && name != "" && unicode.IsLower(rune(name[0])) {

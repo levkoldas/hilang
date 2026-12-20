@@ -1,0 +1,6 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="linear variable y is duplicated: argument 1 of twice is an unrestricted (ω) parameter"
+module kernel::linear_omega_param where
+  // Passing a linear value to an unrestricted (ω) parameter would let the
+  // callee duplicate it.
+  total fn twice (x : Int) : Int = x + x
+  total fn pass (1 y : Int) : Int = twice y

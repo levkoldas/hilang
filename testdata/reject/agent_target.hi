@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-agent line=14 message="session research: the argument of pay comes from untrusted tool output, which the toolbox"
 module example::agent_target where
   @[open] import std::agent
 

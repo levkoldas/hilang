@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-temporal line=18 message="forged: ValidHistory builds a valid-time history the bitemporal queries did not produce"
 /// A transaction-time history turned into a valid-time one: what was
 /// recorded when is passed off as what held when. temporal-query-type
 /// rejects the ValidHistory the program builds itself.

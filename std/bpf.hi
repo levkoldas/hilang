@@ -1,0 +1,277 @@
+/// eBPF programs (bpfel-unknown-none): the contexts the kernel passes each
+/// program type, maps, and the kernel's helper functions behind the native
+/// effect `Bpf`.
+///
+/// A program's entry takes its context as its one parameter, and the
+/// context's type is the program type: `XdpMd` an XDP program (ELF section
+/// `xdp`), `SkBuff` a socket filter (`socket`), `PtRegs` a kprobe and
+/// `TraceCtx` a tracepoint, whose section names the probed function or the
+/// tracepoint: `@[section("kprobe/do_unlinkat")]`,
+/// `@[section("kretprobe/do_unlinkat")]`,
+/// `@[section("tracepoint/syscalls/sys_enter_openat")]`. `@[license("…")]`
+/// on the entry sets the object's license (default `Dual MIT/GPL`, which
+/// the kernel's GPL-only helpers such as trace_printk accept).
+///
+/// A map is a parameterless function with the attribute
+/// `@[bpf_map(kind, maxEntries)]` whose body is `declared`: of type
+/// `Map k v` for kind `hash`, `lru_hash` or `percpu_hash`, `ArrayMap v`
+/// for `array` or `percpu_array` (keys are the Nat indexes below
+/// maxEntries, 32-bit in the kernel; a larger index is never present),
+/// and `RingBuf` for `ringbuf` (maxEntries is its size in bytes, a power
+/// of two of at least 4096). Keys and values are Int or Nat (`MapWord`),
+/// a word each. The object describes every map in BTF (`.maps`), so
+/// libbpf creates them.
+///
+/// `Bpf` is a native effect: only an eBPF program has it, and a function
+/// performing it says so in its row (`! {Bpf}`): there is no ambient
+/// authority to call the kernel. Its operations are words: a map is the
+/// address the loader patches into the program, a context the pointer
+/// the kernel passes. mapLookup m key d is the value at key, d when there
+/// is none; mapUpdate m key value flags stores it (flags: `updateAny`,
+/// `updateNoExist`, `updateExist`); mapDelete m key removes it; mapAdd m
+/// key delta adds delta atomically to the value at key, inserting delta
+/// when there is none; ringbufOutput m value flags submits the 8-byte
+/// record value; each returns 0 or a negated errno. ktimeGetNs is the
+/// monotonic clock in nanoseconds, smpProcessorId the CPU, currentPidTgid
+/// the thread group id in the upper and the thread id in the lower 32
+/// bits, prandomU32 a pseudo-random 32-bit number; tracePrintk fmt a b c
+/// writes to the trace pipe (fmt a string literal of at most 63 bytes);
+/// redirect ifindex flags is the XDP action redirecting the packet.
+/// ctxLoad c offset size reads the size-byte (1, 2, 4, 8) field at offset
+/// (both constants) of context c, which the compiler checks against the
+/// program type's context; packetLoad c offset size (size 1, 2 or 4) is
+/// the big-endian number at byte offset of the packet, or −1 when the
+/// packet is shorter: the code compares the end of the read with the
+/// packet's end before the read, so the verifier sees the access bounded,
+/// and offsets above 65535 read as missing.
+module std::bpf where
+  @[native] effect Bpf {
+    mapLookup : Int -> Int -> Int -> Int;
+    mapUpdate : Int -> Int -> Int -> Int -> Int;
+    mapDelete : Int -> Int -> Int;
+    mapAdd : Int -> Int -> Int -> Int;
+    ringbufOutput : Int -> Int -> Int -> Int;
+    ktimeGetNs : () -> Int;
+    smpProcessorId : () -> Int;
+    currentPidTgid : () -> Int;
+    prandomU32 : () -> Int;
+    tracePrintk : String -> Int -> Int -> Int -> Int;
+    redirect : Int -> Int -> Int;
+    ctxLoad : Int -> Int -> Int -> Int;
+    packetLoad : Int -> Int -> Int -> Int
+  }
+
+  /// The context of an XDP program (struct xdp_md).
+  data XdpMd where
+    Xdp : Int -> XdpMd
+
+  /// The context of a socket filter (struct __sk_buff).
+  data SkBuff where
+    Skb : Int -> SkBuff
+
+  /// The context of a kprobe: the probed function's registers (x86-64
+  /// struct pt_regs).
+  data PtRegs where
+    Regs : Int -> PtRegs
+
+  /// The context of a tracepoint: its record, whose layout the
+  /// tracepoint's format file describes.
+  data TraceCtx where
+    Trace : Int -> TraceCtx
+
+  /// A map with keys k and values v.
+  data Map (k : Type) (v : Type) where
+    MapRef : Int -> Map k v
+
+  /// An array map with values v.
+  data ArrayMap (v : Type) where
+    ArrayRef : Int -> ArrayMap v
+
+  /// A ring buffer of 8-byte records.
+  data RingBuf where
+    RingRef : Int -> RingBuf
+
+  /// The bodies of map declarations: the `bpf_map` attribute defines the
+  /// map, and every use of the declaration is the map.
+  total fn declared : Map k v = MapRef 0
+  total fn declaredArray : ArrayMap v = ArrayRef 0
+  total fn declaredRing : RingBuf = RingRef 0
+
+  /// The largest array index the kernel represents, plus one.
+  total fn arrayIndexLimit : Int = 4294967296
+
+  /// The types maps hold: a word each.
+  class MapWord (a : Type) where
+    toWord : a -> Int
+    ofWord : Int -> a
+
+  instance mapWordInt : MapWord Int where
+    toWord x = x
+    ofWord w = w
+
+  /// A Nat is stored as its word; a stored word above 2^63 − 1, which
+  /// only another program could write, reads as 0.
+  instance mapWordNat : MapWord Nat where
+    toWord x = x
+    ofWord w = if w < 0 then 0 else w
+
+  /// XDP actions.
+  total fn xdpAborted : Int = 0
+  total fn xdpDrop : Int = 1
+  total fn xdpPass : Int = 2
+  total fn xdpTx : Int = 3
+  total fn xdpRedirect : Int = 4
+
+  /// mapUpdate's flags: store whether or not key is present, only when
+  /// it is not, only when it is.
+  total fn updateAny : Int = 0
+  total fn updateNoExist : Int = 1
+  total fn updateExist : Int = 2
+
+  /// The value at key, or d when m has none.
+  total fn lookupOr [kw : MapWord k] [vw : MapWord v] (m : Map k v) (key : k) (d : v) : v ! {Bpf}
+    = match m with
+      | MapRef h => ofWord (perform Bpf.mapLookup(h, toWord key, toWord d))
+
+  /// Stores value at key under flags; 0 or a negated errno.
+  total fn update [kw : MapWord k] [vw : MapWord v] (m : Map k v) (key : k) (value : v) (flags : Int) : Int ! {Bpf}
+    = match m with
+      | MapRef h => perform Bpf.mapUpdate(h, toWord key, toWord value, flags)
+
+  /// Removes key; 0 or a negated errno (−2 when absent).
+  total fn delete [kw : MapWord k] (m : Map k v) (key : k) : Int ! {Bpf}
+    = match m with
+      | MapRef h => perform Bpf.mapDelete(h, toWord key)
+
+  /// Adds delta atomically to the value at key, inserting delta when
+  /// there is none; 0 or a negated errno.
+  total fn add [kw : MapWord k] (m : Map k Int) (key : k) (delta : Int) : Int ! {Bpf}
+    = match m with
+      | MapRef h => perform Bpf.mapAdd(h, toWord key, delta)
+
+  /// Submits the record value to the ring buffer m; 0 or a negated errno.
+  total fn output (r : RingBuf) (value : Int) : Int ! {Bpf}
+    = match r with
+      | RingRef h => perform Bpf.ringbufOutput(h, value, 0)
+
+  /// Element i of array map m, or d when i is not below its maxEntries.
+  total fn get [vw : MapWord v] (m : ArrayMap v) (i : Nat) (d : v) : v ! {Bpf}
+    = match m with
+      | ArrayRef h => if i ≥ arrayIndexLimit then d else ofWord (perform Bpf.mapLookup(h, i, toWord d))
+
+  /// Stores value as element i; 0, or −7 (E2BIG) when i is not below
+  /// maxEntries.
+  total fn set [vw : MapWord v] (m : ArrayMap v) (i : Nat) (value : v) : Int ! {Bpf}
+    = match m with
+      | ArrayRef h => if i ≥ arrayIndexLimit then 0 - 7 else perform Bpf.mapUpdate(h, i, toWord value, updateAny)
+
+  /// Adds delta atomically to element i; 0, or −7 (E2BIG) when i is not
+  /// below maxEntries.
+  total fn increment (m : ArrayMap Int) (i : Nat) (delta : Int) : Int ! {Bpf}
+    = match m with
+      | ArrayRef h => if i ≥ arrayIndexLimit then 0 - 7 else perform Bpf.mapAdd(h, i, delta)
+
+  /// The monotonic clock in nanoseconds.
+  total fn ktimeGetNs : Int ! {Bpf} = perform Bpf.ktimeGetNs(())
+
+  /// The CPU the program runs on.
+  total fn smpProcessorId : Int ! {Bpf} = perform Bpf.smpProcessorId(())
+
+  /// The current thread group id (the process id) and thread id.
+  total fn currentPid : Int ! {Bpf} = perform Bpf.currentPidTgid(()) >> 32
+  total fn currentTid : Int ! {Bpf} = perform Bpf.currentPidTgid(()) & 4294967295
+
+  /// A pseudo-random number in [0, 2^32).
+  total fn prandomU32 : Int ! {Bpf} = perform Bpf.prandomU32(())
+
+  /// The XDP action redirecting the packet to interface ifindex.
+  total fn redirect (ifindex : Int) : Int ! {Bpf} = perform Bpf.redirect(ifindex, 0)
+
+  /// The interface and receive queue an XDP packet arrived on.
+  total fn ingressIfindex (c : XdpMd) : Int ! {Bpf}
+    = match c with
+      | Xdp p => perform Bpf.ctxLoad(p, 12, 4)
+  total fn rxQueueIndex (c : XdpMd) : Int ! {Bpf}
+    = match c with
+      | Xdp p => perform Bpf.ctxLoad(p, 16, 4)
+
+  /// The byte, big-endian 16-bit and 32-bit number at off of an XDP
+  /// packet, or −1 past its end.
+  total fn xdpU8 (c : XdpMd) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Xdp p => perform Bpf.packetLoad(p, off, 1)
+  total fn xdpU16 (c : XdpMd) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Xdp p => perform Bpf.packetLoad(p, off, 2)
+  total fn xdpU32 (c : XdpMd) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Xdp p => perform Bpf.packetLoad(p, off, 4)
+
+  /// The packet's length, protocol (network byte order), mark and
+  /// interface of a socket filter's buffer.
+  total fn skbLen (c : SkBuff) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.ctxLoad(p, 0, 4)
+  total fn skbProtocol (c : SkBuff) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.ctxLoad(p, 16, 4)
+  total fn skbMark (c : SkBuff) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.ctxLoad(p, 8, 4)
+  total fn skbIfindex (c : SkBuff) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.ctxLoad(p, 40, 4)
+
+  /// The byte, big-endian 16-bit and 32-bit number at off of a socket
+  /// filter's packet (bpf_skb_load_bytes), or −1 past its end.
+  total fn skbU8 (c : SkBuff) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.packetLoad(p, off, 1)
+  total fn skbU16 (c : SkBuff) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.packetLoad(p, off, 2)
+  total fn skbU32 (c : SkBuff) (off : Nat) : Int ! {Bpf}
+    = match c with
+      | Skb p => perform Bpf.packetLoad(p, off, 4)
+
+  /// A kprobe's view of the probed function's arguments (System V:
+  /// rdi, rsi, rdx, rcx, r8, r9), its result (rax, at a kretprobe), its
+  /// instruction and stack pointers.
+  total fn arg1 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 112, 8)
+  total fn arg2 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 104, 8)
+  total fn arg3 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 96, 8)
+  total fn arg4 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 88, 8)
+  total fn arg5 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 72, 8)
+  total fn arg6 (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 64, 8)
+  total fn returnValue (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 80, 8)
+  total fn instructionPointer (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 128, 8)
+  total fn stackPointer (c : PtRegs) : Int ! {Bpf}
+    = match c with
+      | Regs p => perform Bpf.ctxLoad(p, 152, 8)
+
+  /// The common header of every tracepoint record: its event type and
+  /// the pid of the task that raised it. A tracepoint's own fields are
+  /// read with `perform Bpf.ctxLoad(p, offset, size)` at the offsets of
+  /// its format file.
+  total fn traceType (c : TraceCtx) : Int ! {Bpf}
+    = match c with
+      | Trace p => perform Bpf.ctxLoad(p, 0, 2)
+  total fn tracePid (c : TraceCtx) : Int ! {Bpf}
+    = match c with
+      | Trace p => perform Bpf.ctxLoad(p, 4, 4)

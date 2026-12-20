@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-sl line=23 message="update: a crash after this store can leave [0 1 5], whose recovery breaks the invariant"
 module example::pmem_fence where
   @[open] import std::list
   @[open] import std::pmem

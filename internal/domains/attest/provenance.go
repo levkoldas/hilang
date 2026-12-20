@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"hilang/internal/core"
@@ -179,19 +178,7 @@ type Pin struct {
 func Pins(v *domains.View) ([]Pin, error) {
 	var out []Pin
 	for _, d := range v.Attributed("material") {
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) != "material" {
-				continue
-			}
-			args := domains.AttributeArgs(a)
-			if len(args) != 2 {
-				return nil, domains.Diagnostic(DiagCode, d.Span, "@[material] takes a library module and its digest")
-			}
-			for i := range args {
-				if u, err := strconv.Unquote(args[i]); err == nil {
-					args[i] = u
-				}
-			}
+		for _, args := range d.AttrEach("material") {
 			out = append(out, Pin{Decl: d, Module: args[0], Digest: args[1]})
 		}
 	}

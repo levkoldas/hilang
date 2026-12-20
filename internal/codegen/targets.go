@@ -32,11 +32,12 @@ var targets = []target{
 	{triple: "aarch64-unknown-none-elf", backend: backend.AArch64, machine: link.EMAArch64, freestanding: true, base: 0x40080000},
 	{triple: "riscv64-unknown-none-elf", backend: backend.RISCV64, machine: link.EMRISCV, freestanding: true, base: 0x80200000},
 	{triple: "wasm32-wasi", backend: backend.WASM32},
+	{triple: "wasm32-wasi-threads", backend: backend.WASM32},
 	{triple: "wasm64-wasi", backend: backend.WASM64},
 	{triple: "bpfel-unknown-none", backend: backend.BPF, machine: 247},
 }
 
-// Supported returns the nine targets implemented by this package, in the
+// Supported returns the targets implemented by this package, in the
 // canonical order used by the target matrix. The returned slice is a copy.
 func Supported() []string {
 	out := make([]string, len(targets))

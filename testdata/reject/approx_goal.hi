@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-resilience line=9 message="pipeline: composed error 6009 ppm exceeds the goal's 5000"
 module example::approx_goal where
   @[open] import std::resilience
 

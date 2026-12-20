@@ -390,15 +390,7 @@ type Upgrade struct {
 func CheckUpgrades(v *domains.View) ([]Upgrade, error) {
 	var ups []Upgrade
 	for _, d := range v.Attributed("upgrade") {
-		var args []string
-		for _, a := range d.Attributes {
-			if domains.AttributeName(a) == "upgrade" {
-				args = domains.AttributeArgs(a)
-			}
-		}
-		if len(args) != 1 {
-			return nil, domains.Diagnostic(DiagCode, d.Span, "%s: @[upgrade(old)] names the one function it replaces", d.Name)
-		}
+		args, _ := d.Attr("upgrade")
 		old := v.Decl(args[0])
 		if old == nil || old.Kind != "fn" {
 			return nil, domains.Diagnostic(DiagCode, d.Span, "%s replaces %s, which is not a function of the module", d.Name, args[0])

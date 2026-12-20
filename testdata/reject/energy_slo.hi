@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-sched line=15 message="pipeline: no assignment of phases to cores meets the 2000µs SLO"
 module example::energy_slo where
   @[open] import std::energy
 

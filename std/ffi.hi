@@ -1,0 +1,68 @@
+/// Foreign code (choices.md C21): C pointers HILANG holds, and the memory
+/// HILANG lends C to read and write. A foreign function's C integer types
+/// are refinements of Int (`{v : Int | -2147483648 ≤ v ∧ v < 2147483648}`
+/// is an int32_t): a value passes when the kernel proves it in range, as
+/// under `if -2147483648 ≤ x ∧ x < 2147483648 then f x else …`.
+///
+/// HILANG never dereferences a C pointer: the memory a program reads is
+/// memory it owns. A byte buffer is an `Array Int` the program allocates
+/// and hands C as the address of its first word (eight bytes per word,
+/// least significant first on every target); C writes into it, and the
+/// program reads it back through `byteAt`, whose bound is the access's
+/// capability: the kernel proves every byte read lies inside the memory
+/// lent, so no access reaches beyond it.
+module std::ffi where
+  /// A C pointer: an address a C function returned, passed back to C
+  /// unchanged. A one-word structure crosses the C boundary exactly as the
+  /// pointer does (in one integer register), and HILANG has no operation
+  /// that reads or writes through it.
+  structure Ptr where
+    address : Int
+
+  /// The null pointer.
+  total fn null : Ptr = Ptr.mk 0
+
+  /// Whether p is null.
+  total fn isNull (p : Ptr) : Bool = p.address = 0
+
+  /// A zeroed buffer of at least n bytes for C to write: ⌈n / 8⌉ words.
+  total fn byteBuffer (n : Nat) : Array Int ! {alloc} = array_new ((n + 7) / 8) 0
+
+  /// The number of bytes buffer b holds.
+  total fn byteCapacity (b : Array Int) : Nat = 8 * array_len b
+
+  /// Byte i (0–255) of buffer b, inside the memory b lends C.
+  total fn byteAt (b : Array Int) (i : Nat) : Int
+    requires i < 8 * array_len b
+    = (array_get b (i / 8) >> (8 * (i % 8))) & 255
+
+  /// The index of the first zero byte of word x at or after byte k, or
+  /// 8 when there is none.
+  total fn nulInWord (x : Int) (k : Nat) : Nat
+    decreases 8 - k
+    = if k ≥ 8 then 8
+      else if (x >> (8 * k)) & 255 = 0 then k
+      else nulInWord x (k + 1)
+
+  /// The index of the first NUL byte of b in word w or after, or b's
+  /// capacity when there is none.
+  total fn nulFrom (b : Array Int) (w : Nat) : Nat
+    decreases array_len b - w
+    = if w ≥ array_len b then 8 * w
+      else
+        let k = nulInWord (array_get b w) 0 in
+        if k < 8 then 8 * w + k else nulFrom b (w + 1)
+
+  /// The bytes of b from i up to n (and b's end) copied into out from i
+  /// on.
+  total fn copyBytes (b : Array Int) (1 out : Array Int) (i : Nat) (n : Nat) : Array Int
+    requires n ≤ array_len out
+    decreases n - i
+    = if i ≥ n then out
+      else if i ≥ 8 * array_len b then out
+      else copyBytes b (array_set out i (byteAt b i)) (i + 1) n
+
+  /// The NUL-terminated string C wrote at the start of b (all of b when
+  /// no NUL follows).
+  total fn cString (b : Array Int) : String ! {alloc}
+    = let n = nulFrom b 0 in string_of_bytes (copyBytes b (array_new n 0) 0 n) 0 n

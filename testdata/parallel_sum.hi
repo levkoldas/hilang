@@ -1,0 +1,52 @@
+// interpret-fuel: 134217728 (the reference interpreter runs it in about 85 million steps)
+module example::parallel_sum where
+  @[open] import std::io
+
+  // Element i of worker k's block: (k·n + i)² mod 1009.
+  total fn fill (1 a : Array Int) (n : Int) (lo : Int) (i : Int) : Array Int
+    decreases n - i
+    = if i ≥ n then a else fill (array_set a i ((lo + i) * (lo + i) % 1009)) n lo (i + 1)
+
+  total fn sum (a : Array Int) (n : Int) (i : Int) (acc : Int) : Int
+    decreases n - i
+    = if i ≥ n then acc else sum a n (i + 1) (acc + array_get a i)
+
+  // Worker k's block, built in a region whose result is the array: its
+  // memory leaves the region.
+  total fn block (n : Int) (lo : Int) : Array Int
+    = region r where let a = fill (array_new n 0) n lo 0 in let u = drop r in a
+
+  // A region whose scratch array (4.8 MB) outgrows an arena chunk.
+  total fn scratch (n : Int) (k : Int) : Int
+    = region r where let a = array_new n 0 in let v = array_get (array_set a 0 k) 0 in let u = drop r in v
+
+  total fn scratches (i : Int) (n : Int) (acc : Int) : Int
+    decreases i
+    = if i ≤ 0 then acc else scratches (i - 1) n (acc + scratch n i)
+
+  // Spins until all w workers have arrived: it returns only when the
+  // workers run at the same time.
+  partial fn arrive (s : Shared) (w : Int) : Int = if atomic_get s 0 ≥ w then 0 else arrive s w
+
+  // Each worker fills an array of its own (8 MB, more than one arena
+  // chunk) and sums it, with the regions' scratch.
+  partial fn worker (s : Shared) (w : Int) (n : Int) (k : Int) : Int
+    = let u = atomic_add s 0 1 in
+      let v = arrive s w in
+      let a = block n (k * n) in
+      let r = sum a n 0 0 + scratches 3 600000 0 in
+      let d = atomic_add s 1 r in r
+
+  partial fn main : ()
+    = let s = shared_new 2 in
+      let n = 1000000 in
+      let t0 = spawn (fn (k : Int) => worker s 4 n k) 0 in
+      let t1 = spawn (fn (k : Int) => worker s 4 n k) 1 in
+      let t2 = spawn (fn (k : Int) => worker s 4 n k) 2 in
+      let t3 = spawn (fn (k : Int) => worker s 4 n k) 3 in
+      let r0 = join t0 in
+      let r1 = join t1 in
+      let r2 = join t2 in
+      let r3 = join t3 in
+      let u = println (r0 + r1 + r2 + r3) in
+      println (atomic_get s 1)

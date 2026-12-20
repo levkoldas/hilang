@@ -28,7 +28,7 @@ This document specifies:
 7. phased delivery and risks (§9–§10),
 8. normative appendices: the maximal function signature, effect grammar, grade algebra, build files, CLI transcripts (§A–§F).
 
-Everything here is greenfield. No feature is deferred, no optimization is "later", no target is stubbed. Where a capability is hard, the plan below states the mechanism, the trust boundary, and the mitigation.
+Everything here is greenfield. Where a capability is hard, the text states the mechanism, the trust boundary, and the mitigation. In §§13–52, an *Adoption* paragraph states what HILANG takes from the cited research; what the compiler does is the section's pass table, each pass implemented as `docs/reference/pass-classification.md` records, and its *On HILANG* paragraph where it has one. What is not done is listed in the README's scope exclusions.
 
 ---
 
@@ -105,8 +105,7 @@ C obtains similar code quality only through undefined behavior and programmer pr
 - A unit of compilation is a **module**. Modules are identified by a content address plus a human-readable name. There is no search path; imports name hashes or lockfile aliases.
 - Layout is optional: braces and semicolons are always accepted; indentation is sugar resolved before elaboration.
 - Comments: `//` line, `/* … */` block, `///` documentation, `//!` proof-note (emitted into proof certificates).
-- Attributes: `@[name, name(arg, ...)]` attach metadata to the following declaration.
-- Directives: `#lang hilang`, `#target triple`, `#solver z3|cvc5|both`, `#fuel n`, `#emit elf|object|asm|llvm|check`, `#opt level|pass`.
+- Attributes: `@[name, name(arg, ...)]` attach metadata to the following declaration. The compiler's attribute registry (`internal/core/attributes.go`) lists every attribute with its arguments and the declarations it applies to; an unknown attribute, one where it does not apply, or a malformed argument is an elaboration error.
 
 Unicode in identifiers is allowed but normalized to NFC. Agents are expected to use descriptive ASCII names; the compiler does not care.
 
@@ -130,12 +129,12 @@ Key rules:
 4. **effects**: a computation type is `A ! ε [g]`, where `ε` is an open effect row and `g` is a grade. The arrow is `(q x:A) -{ε}[g]-> B ! ε'`. Arrow types are compared by their domains, codomains, multiplicities and rows; grades are bounds the grade constraints check, not part of an arrow type's identity.
 5. **grades**: an ordered semiring `(G, ≤, +, ·, 0, 1)`; grades compose sequentially with `·` and branch/join with `+`. Each effect gets a default grade; user grades refine it.
 6. **sessions**: `S ::= !T.S | ?T.S | ⊕{l:S,…} | &{l:S,…} | end | μX.S`. Channels are `1`-multiplicity capabilities; duality and progress are checked on every send/receive. A session operation takes the endpoint as its first argument, ahead of the operation's declared parameters.
-7. **capabilities**: `cap<R,W,X>` tokens for device registers, MMIO ranges, and privileged instructions. No ambient authority: a bare-metal driver must *receive* the capability.
-8. **laws**: `@[law]` declarations state equations that the optimizer may use; laws are themselves theorems and must be checked. A law over `Int` parameters is an algebraic identity the backend's e-graph applies to machine arithmetic; any other law (over lists, functions, data) is a rewrite of CORE terms: the elaborator keeps its two sides as CORE terms, the kernel checks that they are the sides of the proved equation, that the left side is a call and binds every variable of the right, and that every function they call is total and pure, and the mid-end's `proof-rewrite` replaces calls matching the left side by the right (`std::list::map_fusion` turns `map f (map g xs)` into `map (compose f g) xs`, a chain of maps into one traversal).
+7. **capabilities**: `cap<Resource, R|W|X, role>` tokens for device registers, MMIO ranges, and privileged instructions. No ambient authority: a bare-metal driver must *receive* the capability.
+8. **laws**: `@[law]` declarations state equations that the optimizer may use; laws are themselves theorems and must be checked. A law over `Int` parameters is an algebraic identity the backend's e-graph applies to machine arithmetic; any other law (over lists, functions, data) is a rewrite of CORE terms: the elaborator keeps its two sides as CORE terms, the kernel checks that they are the sides of the proved equation, that the left side is a call and binds every variable of the right, and that every function they call is total and pure, and the mid-end's `proof-rewrite` replaces calls matching the left side by the right (`std::list::map_fusion` turns `map f (map g xs)` into `map (compose f g) xs`, a chain of maps into one traversal). A law polymorphic in its type parameters holds at every type: a type argument of its sides is one of them (matched like any parameter, the types of the right side instantiated with it) or a closed type.
 9. **definitional equality**: normalization by evaluation — terms evaluate to values (closures, neutral terms with elimination spines), with β, ζ, ι (match, `if`, recursors and projections on constructors), δ for total pure definitions (Lean 4's smart unfolding: a definition stays folded when its body gets stuck on a neutral argument), η for functions and for structures, and proof irrelevance; values are read back to a canonical text and compared. Universes are cumulative.
-10. **inductive families**: `data D (params) (: Type u)? where …` — parameters stay fixed in every constructor's result, indices vary; constructors abstract parameters and mentioned index variables as erased implicits; strict positivity and the universe of every field are checked; `D.rec` is generated. Families occurring in each other's fields form a mutually inductive block: shared parameters, positivity across the block, one joint recursor (a motive per member). Dependent matching unifies the constructor's indices with the scrutinee's and excludes impossible constructors.
+10. **inductive families**: `data D (params) (: Type u)? where …` — parameters stay fixed in every constructor's result, indices vary; constructors abstract parameters and mentioned index variables as erased implicits; strict positivity and the universe of every field are checked; `D.rec` is generated. Families occurring in each other's fields form a mutually inductive block: shared parameters, positivity across the block, one joint recursor (a motive per member). Nested occurrences (an `Array`'s element, or a parameter of another family whose constructors use it strictly positively) are auxiliary members with their own motives and recursors `D.rec_j`; structural termination reaches through them, an array element at an index proved in bounds being a strict subterm. Dependent matching unifies the constructor's indices with the scrutinee's and excludes impossible constructors.
 11. **structures and classes**: a structure is a one-constructor family with generated projections `S.f` (the kernel admits them only in the generated form, which structure η relies on); records `{ f := e, … }` and `e.f` / `e.i` elaborate to the constructor and the projections. A class is a structure of superclass instances and methods; instances are named declarations (`name.m` per method, `name` the record of them) in a deterministic, coherent table — overlapping instance heads are rejected where declared — and instance arguments are found by depth-bounded search over the instances in scope and the table (`choices.md` C9).
-12. **erasure and specialization**: after the kernel admits a module, monomorphization removes every multiplicity-0 argument and binder and copies each polymorphic function and family per tuple of concrete type and instance arguments (`max%Int%instOrdInt`, `List%Int`); a method projection of a known instance becomes a direct call of the instance's method, so resolved classes cost nothing at run time. Structure values use the data representation passes: a single-field structure is its field, others a block of fields (registers once the backend passes multi-word values).
+12. **erasure and specialization**: after the kernel admits a module, monomorphization removes every multiplicity-0 argument and binder and copies each polymorphic function and family per tuple of concrete type and instance arguments (`max%Int%instOrdInt`, `List%Int`); a method projection of a known instance becomes a direct call of the instance's method, so resolved classes cost nothing at run time. Structure values use the data representation passes: a single-field structure is its field, others a block of fields (registers once the backend passes multi-word values). Pairs (Σ) and binary sums are data of the same kind — a pair is a block of its two components, an injection a block of its tag and payload — and a pair whose first binder has multiplicity 0 is its second component: the erased witness, its projection and its pattern variable disappear.
 
 ### 3.3 Declaration forms
 
@@ -168,6 +167,9 @@ module M where
   instance ordInt : Ord Int where
     le x y = x ≤ y
 
+  total fn larger [Ord a] (x : a) (y : a) : a       -- a class constraint: specialized per instance
+    = if le x y then y else x
+
   mutual
     total fn even (n : Nat) : Bool = if n = 0 then true else odd (n - 1)
     total fn odd (n : Nat) : Bool = if n = 0 then false else even (n - 1)
@@ -175,11 +177,12 @@ module M where
 
   measure Sorted : 1 Vect n Int -> Prop
 
-  law map_fusion : map f (map g xs) ≡ map (f ∘ g) xs
+  @[law] theorem map_fusion (f : b -> c) (g : a -> b) (xs : List a)
+    : map f (map g xs) = map (compose f g) xs := by { induction xs }
 
   theorem search_sound ... := by { ... }
 
-  macro ... (syntax-quoted, hygienic)
+  macro square (x : Int) = x * x                   -- hygienic; Expr parameters are syntax
 
   protocol ClientServer where ...
 ```
@@ -188,54 +191,84 @@ module M where
 
 ### 3.4 The maximal function definition
 
-This is the normative example of the annotation surface. It deliberately includes *every* kind of semantic information. Most functions will use a subset; nothing shown here is ignored by the compiler. (It extends the example developed earlier in this project.)
+This is the normative example of the annotation surface: every kind of semantic information a signature can carry, in the language the compiler checks. It is the fixture [`testdata/maximal_signature.hi`](../../testdata/maximal_signature.hi), which the test suite parses, formats, kernel-checks, compiles and runs. Most functions use a subset; nothing shown here is ignored by the compiler.
 
-```text
-@[simp, law(search_sound), repr[sentinel(n)],
-  opt[inline_if(c ≤ 8), branchless_if(c ≤ 6), unroll(c), cold(throw)]]
-total binarySearch
-  {n : Nat}                                          -- dependent length index
-  (xs  : 1 {v : Vect n Int | Sorted v})              -- linear + refinement
-  (key : ω Int)                                      -- unrestricted
-  (lo  : {l : Nat | l < n})                          -- precondition (SMT)
-  (hi  : {h : Nat | lo ≤ h ∧ h < n})                 -- precondition (SMT)
-  (0 sorted : Sorted xs)                             -- erased proof, optimizer fact
-  (0 ord    : LawfulOrd Int)                         -- erased lawful dictionary
-  (1 dev    : cap<MMIO(0x1000), R, 0>)               -- capability; none needed here
-  (1 sess   : sess ClientServer)                     -- linear session endpoint
-  (secret?  : Label ∈ {Public, Secret})              -- information-flow label
-  requires lo ≤ hi                                   -- F*-style contract
-  ensures  out.2 ≡ xs                                -- postcondition on result
-  decreases hi - lo                                  -- F* metric
-  termination_by hi - lo                             -- Lean-style WF recursion
-  decreasing_by omega                                -- tactic proof of decrease
-  allocation ≤ 0                                     -- no heap allocation in this row
-  stack ≤ 1 + ⌈log₂(hi - lo + 1)⌉                    -- bounded stack frames
-  no_race, no_syscall, constant_time(secret?)        -- effect exclusions / mode
-  flow{{ key: Public ⇒ out.index: Public }}           -- explicit information flow
-  ->^{state<Counter>, exn<Miss> | e}                 -- Koka open effect row
-     _{c | c ≤ ⌈log₂ (hi - lo + 1)⌉}                 -- Granule-style cost grade
-     @[abi(sysv), align(16), target(x86_64|aarch64|riscv64)]
-     (1 out :
-        { v : (Found xs key + Miss)
-        | (v = Miss ⇒ key ∉ slice xs lo hi)                     -- soundness post
-        ∧ (v = F i _ ⇒ lo ≤ i.val ∧ i.val < hi                  -- index bounds
-                       ∧ index xs i ≡ key) }                   -- proof in result
-        ⊗ (1 xs' : {v : Vect n Int | v ≡ xs})                   -- ownership returned
-        ⊗ (1 sess' : sess ClientServer))                        -- session continued
-  proof_budget 5000, solver both, hint[midpoint_lt]             -- solver policy
-  = ...
-  where
-    lemma midpoint_lt (h : lo < hi) : lo + (hi-lo)/2 < hi := by omega
+```hilang
+module example::maximal_signature where
+
+  effect Chan { send : Int -> Int; recv : Int -> Int }
+  effect Device { give : 1 cap<MMIO(0x1000), W> -> Int -> Int }
+  protocol ClientServer { client : !Int.end; server : ?Int.end }
+
+  class Ordered (a : Type) where
+    le : a -> a -> Bool
+
+  instance : Ordered Int where
+    le x y = x ≤ y
+
+  @[law] theorem add_zero (x : Int) : x + 0 = x := by { omega }
+
+  /// Binary search: a class constraint (specialized away), an unrestricted
+  /// key, dependent refinements that prove every array access in bounds,
+  /// termination over the halved interval and a logarithmic stack bound.
+  total fn search
+      [Ordered a]                                        // class constraint, specialized away
+      (xs  : Array a)                                    // borrowed array
+      (key : ω a)                                        // unrestricted multiplicity
+      (lo  : {l : Int | 0 ≤ l})                          // refinement
+      (hi  : {h : Int | lo ≤ h ∧ h ≤ len(xs)})           // dependent refinement: no bounds check
+      : Int
+    requires lo ≤ hi                                     // precondition
+    ensures result ≥ -1                                  // postcondition
+    termination_by hi - lo                               // well-founded measure
+    decreasing_by omega                                  // kernel-checked decrease
+    stack ≤ 1 + ⌈log₂(hi - lo + 1)⌉, allocation ≤ 0      // measured resource bounds
+    no_alloc, no_syscall, no_race                        // effect exclusions
+    proof_budget 5000, solver kernel                     // solver policy
+    = if hi ≤ lo then -1
+      else
+        let mid = lo + (hi - lo) / 2 in
+        let x = array_get xs mid in
+        if le key x then (if le x key then mid else search xs key lo mid)
+        else search xs key (mid + 1) hi
+
+  /// The index is public although the secret flows into the result.
+  total fn locate (xs : Array Int) (key : Int) (secret : Int) : Int ** Bool
+    flow { secret : Secret ⇒ result.1 : Public }, constant_time(secret)
+    = let i = search xs key 0 (array_len xs) in (i, secret > 0)
+
+  /// A unique read-write device capability, attenuated to write-only
+  /// before use, and a linear session endpoint.
+  total fn signal
+      (1 dev : cap<MMIO(0x1000), R|W, iso>)              // unique device capability
+      (1 c   : sess client)                              // linear session endpoint
+      (i     : Int)
+      : Int ! {Device, Chan}                             // effect row
+    = let w = revise(dev, cap<MMIO(0x1000), W, iso>) in  // attenuated to write-only
+      let sent = perform send(c, i) in
+      perform give(w, sent)
+
+  /// Effectful arrows: `=>` is the default effectful row.
+  total fn twice (f : Int => Int) : Int => Int
+    = fn (x : Int) => f (f x)
+
+  total fn main : Int
+    = let xs = array_set (array_set (array_set (array_new 3 0) 0 2) 1 5) 2 9 in
+      (locate xs 5 7).1
 ```
 
 Notes on the non-obvious parts:
 
-- `allocation ≤ 0` is an **absence** annotation: if it were absent from the row we could not prove a no-allocation hot path to the caller. It is checked by grade inference.
-- `cap<…>` and `sess …` are returned/forwarded by linearity; the compiler must thread them, and the backend sees them as register-resident tokens with no representation unless used by an effect.
-- `constant_time(secret?)` switches instruction selection, branch layout, and the e-graph rewrite set to a constant-time subset (§4.4); the timing grade is checked separately.
-- `repr[sentinel(n)]` authorizes encoding `Miss` as the otherwise-impossible value `n`; the refinement `i.val < n` proves uniqueness of the sentinel.
-- `proof_budget` and `solver both` are *compilation* directives: they are part of the module hash, so changing them changes cache keys.
+- `[Ordered a]` is an anonymous instance binder: `search` is specialized per instance (`search%Int%instOrderedInt`) and `le` becomes a direct call, so no dictionary exists at run time. Each binder of the telescope may start its own line (§1.1 layout).
+- `hi`'s refinement mentions `lo` and `len(xs)`: the prover discharges the bounds of `array_get xs mid` from it, so the access carries no check.
+- `allocation ≤ 0` is an **absence** annotation: if it were absent from the row we could not prove a no-allocation hot path to the caller. It is checked by measuring the body over the call graph (specification §2.3, RESOURCE-CONTRACT), and it lets `no-alloc-verify` prove the backend code allocation-free.
+- `stack ≤ g` counts activation frames; its bound, like the allocation bound, is linear in the Int and Nat parameters — subtraction included, the bound then proved non-negative under the function's hypotheses — and may use `⌈t⌉` of a term and `⌈log₂ …⌉`, which the prover knows by its facts (non-negative, 0 up to 1 and at least 1 above, monotone, one smaller at half the argument). A recursive call costs the function's own declared bound at the call's arguments, so the halving search's `1 + ⌈log₂(hi - lo + 1)⌉` is proved by induction on the measure, and the measure `hi - lo` decreases through the quotient `(hi - lo) / 2`: a pure `let` (here `mid`) is its value to the termination, resource and refinement checks.
+- `decreases` and `termination_by` are one contract in two spellings; `decreasing_by omega` is the tactic script the kernel runs on each decrease goal and keeps as the function's termination proof. Contracts on one line are separated by commas.
+- `flow { secret : Secret ⇒ result.1 : Public }` is a checked noninterference contract on a component of the tuple result (`Int ** Bool`); `constant_time(secret)` switches instruction selection, branch layout, and the e-graph rewrite set to a constant-time subset (§4.4), and a branch on `secret` is a compile error.
+- `cap<MMIO(0x1000), R|W, iso>` is a unique capability for one device window; `revise` may only attenuate it, and `sess client` is the linear endpoint of the protocol's `client` role. Both are threaded by linearity; a capability has no runtime value, and code generation erases it with the arguments that pass it (`core.EraseCapabilities`).
+- `=>` is the effectful arrow: its latent row is the default effectful row (specification §1.5).
+- `@[law]` theorems are kernel-proved equations the e-graph optimizer rewrites with.
+- `proof_budget` and `solver` are *compilation* directives: they are part of the module hash, so changing them changes cache keys. `solver` chooses the external solvers that cross-check the obligations of the function's body, in place of `--solver`.
 
 ### 3.5 Effect semantics
 
@@ -260,7 +293,7 @@ The logic supports:
 - linear integer/natural arithmetic (Presburger), bitvectors, arrays, uninterpreted functions,
 - algebraic datatypes with injectivity/disjointness,
 - user **measures** (total structural functions),
-- quantifiers over finite domains and bounded quantifiers over naturals, decided by instantiation over a literal bound of at most 64 values (`∀ i < 8, …`, `∃ i : Fin 4, …`); others are rejected at the quantifier as outside the decidable fragment,
+- quantifiers over integer ranges whose ends are any terms (`∀ i < n, …`, `∃ i : Fin n, …`, `∀ x : Nat, …`, `∀ x, …`; choices.md C8), eliminated in proofs by witness and instantiation steps the kernel replays; membership (`∈`) and other domains are rejected at the quantifier,
 - session-state and capability predicates,
 - grade inequalities over the semiring.
 
@@ -290,7 +323,7 @@ Trust model:
 
 ### 3.8 Information flow, timing, and allocation
 
-- Security labels form a lattice `Public ≤ Secret`; a `flow{{…}}` clause is a checked contract. Implicit flows are tracked by grading every control dependence.
+- Security labels form the lattice `Public ⊑ Secret` (`core.flowLattice`); a `flow { x : L ⇒ sink : L' }` clause is a checked contract whose sink is the result, a component of it (`result.1`, `result.f`) or an effect operation. Implicit flows are tracked by labelling every control dependence (the program-counter label); a match that cannot tell values apart (one irrefutable arm) adds none.
 - `constant_time(secret?)` restricts the IR to instructions whose timing grade is independent of secret values; the checker uses a dedicated noninterference proof.
 - `alloc<Region>` effects name allocation regions. `allocation ≤ 0` plus no `alloc` effect is a theorem: the backend emits no allocator, no collector, no refcount fields, and no finalizers. Every region has an explicit linear reset point.
 - Concurrency never uses ambient shared memory. Session endpoints and linear buffers are the only communication primitives; `atom<L>` effects require a `1` capability for the location. Data races are thus unrepresentable.
@@ -410,7 +443,7 @@ Every pass below is always on in release mode. Each has a diagnostic reason if i
 | `no-alloc-verify` | `allocation ≤ 0` | Proves absence of allocation; enables stack-only frame layout |
 | `cold-layout` | `exn` coldness | Outlines and lays out failure paths separately; hot path contiguous |
 | `io-syscall-lower` | `io` operations | Direct syscall ABI lowering with zero intermediate buffers where refinements allow |
-| `atom-linearize` | `atom<L>` specs | Inserts only the required fences; removes fences when the linear token proves exclusivity |
+| `atom-linearize` | `atom<L>` specs | Inserts only the required fences; removes fences when every array the section touches is unique |
 | `session-lower` | session endpoints | Compiles protocol states to message passes/channel ops; removes endpoint tokens after last use |
 | `handler-specialize` | handler set and `multishot` modifier | Monomorphizes each distinct handler instantiation; multi-shot clauses call reusable continuation workers, open rows retain a static dictionary |
 
@@ -419,10 +452,10 @@ Every pass below is always on in release mode. Each has a diagnostic reason if i
 | Pass | Consumes | Transformation |
 |---|---|---|
 | `alias-eliminate` | `1` multiplicities | Replaces alias analysis with a proof: no two live linear references may alias |
-| `inplace-update` | consumed-then-returned linear buffer | Converts functional recursion into in-place mutation without proving non-aliasing |
-| `lifetime-place` | linear usage points | Exact deallocation/stack-slot lifetime at the last linear use; no roots, no refcounts, no barriers, no finalizers |
+| `inplace-update` | consumed-then-returned unique buffer | Converts functional updates of unique arrays (linear and with no other reference; the kernel re-checks uniqueness) into in-place mutation, and builds the constructor an arm of a match on a unique local returns in the matched cell (cell reuse) |
+| `lifetime-place` | linear usage points of unique values | Exact deallocation/stack-slot lifetime at the last use of a unique linear value; no roots, no refcounts, no barriers, no finalizers |
 | `stack-color` | `stack ≤ k` grade | Colors non-overlapping linear lifetimes; checks bound after coloring |
-| `region-arena` | `alloc<Region>` | Assigns allocations to arenas; emits reset at linear lifetime end |
+| `region-arena` | `alloc<Region>` | Assigns allocations to arenas; emits reset at linear lifetime end, or the evacuation of a result holding region memory (type-directed copy that preserves sharing, slid to the region's base) |
 | `unbox` | singleton/proof fields | Removes all proof fields; packs `Fin n` to minimal width |
 | `sentinel-repr` | `repr[sentinel(n)]` + bound proof | Encodes sum as a single word using the impossible value `n` |
 | `tag-minimize` | datatype reachability | Removes redundant tags; uses constructor disjointness from refinements |
@@ -460,22 +493,22 @@ The pass manager treats optimization as **cost-directed equality saturation with
 1. Law-derived and SMT-proven rewrites are added to an e-graph ([egg](https://dl.acm.org/doi/10.1145/3434304), [egglog](https://ztatlock.net/pubs/2023-pldi-egglog/2023-pldi-egglog.pdf), [guided saturation](https://dl.acm.org/doi/10.1145/3632900) ideas reimplemented in Go).
 2. A cost function combines the grade algebra with profile weights, I-cache pressure, register pressure, and target latencies.
 3. Extraction picks the lowest-cost equivalent term; ties are resolved by deterministic hash order.
-4. Every extracted rewrite emits a `ReflCert`: source and target MIR fragments plus an SMT proof of contextual refinement under the function's precondition.
-5. When the LLVM path is used, each LLVM IR transformation is additionally checked with an [Alive2-style bounded translation validator](https://github.com/AliveToolkit/alive2) (ported/reimplemented as a Go service using our two SMT backends).
+4. Every extracted rewrite emits a `ReflCert`: the digests of the source and target MIR bound to the proof its claim checker re-checks (a value-graph proof, `internal/vg`, under the function's facts).
+5. When the LLVM path is used, llc's machine code is lifted and proved equal to the MIR it was given (x86-64, AArch64 and RISC-V); a function not proved stays unverified, which `--strict` rejects.
 
-If validation fails, the compiler does not "fall back silently": it emits a `VALIDATION_FAILED` diagnostic with both IR fragments and refuses to produce a release artifact. `--opt=0` disables all optimization but still runs all *checks*.
+If validation fails, the compiler does not "fall back silently": it emits a `VALIDATION_FAILED` diagnostic with both IR fragments and refuses to produce a release artifact. `--opt=0` disables all optimization but still runs all *checks* and the uniqueness-based in-place update, a lowering on which a program's asymptotic cost depends.
 
 ### 4.6 Backends
 
-Four code-generation paths are available:
+Three code-generation paths are available:
 
-0. **Custom semantic backend (primary, release).** `hilang/internal/backend` consumes checked CORE terms directly. It builds SSA with virtual registers, then runs whole-module inlining of small workers followed by a fixed-point suite of bounded typed equality saturation with latency/work-cost extraction, persistent versioned per-function e-graph/saturation/extraction queries, natural-loop LICM with preheader insertion, dominator-based constant propagation, algebraic identities, strength reduction, bounded BDD-proven superoptimization of straight-line windows, effect-aware GVN/PRE, global CSE, dead-code elimination, self tail-call elimination, branch specialization, and cold-path block layout. Source-level `match` lowers to direct equality branches with literal, wildcard, variable, and sum-tag patterns; tuple construction and `fst`/`snd` projection lower to tracked SSA component bundles. Multi-shot handlers synthesize one continuation worker per perform site, tag dispatch distinguishes distinct operations sharing an effect label, capture enclosing function parameters through a three-argument release ABI, and lower each `resume` to a call; one-shot handlers keep the return-based path. `hic --cache=DIR` persists extraction plans as hash-named little-endian records under `DIR/egraph/` and reloads them in later processes; the in-memory cache remains active even when no directory is configured. Declarations with up to three parameters use indexed argv parsing, indexed parameter loads, and explicit call arity. Refinement and proof facts are attached as `Facts`; effect rows mark only abortive effects cold, while stateful capabilities and linear tokens stay on the hot path. The allocator uses call-aware and clobber-aware live intervals at levels 1–3 and PBQP reductions at level 4, reserving a callee-saved register for values live across calls, keeping values live across division or boolean materialization out of the encoder's RAX/RDX scratch registers, coalescing non-interfering move pairs, and rematerializing spilled constants at their uses. Target-specific encoders emit x86-64, AArch64, RISC-V64, eBPF, and Wasm machine code with relocated branches, aligned frames, and non-overlapping spill slots. This is the default for `--emit=elf` and is the only path that uses the full HILANG semantic contract for optimization.
-The executable expression surface now includes arithmetic, signed comparison, bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`), logical operators (`&&`, `||`, `∧`, `∨`, `!`, `¬`), unary negation, tuples/projections, `match`, local lambdas, multi-argument calls, effect handlers with per-label dispatch, and exponentiation (`**`) with both constant and runtime exponents.
+0. **Custom semantic backend (primary, release).** `hilang/internal/backend` consumes checked CORE terms directly. It builds SSA with virtual registers, then runs whole-module inlining of small workers followed by a fixed-point suite of bounded typed equality saturation with latency/work-cost extraction, persistent versioned per-function e-graph/saturation/extraction queries, natural-loop LICM with preheader insertion, dominator-based constant propagation, algebraic identities, strength reduction, bounded BDD-proven superoptimization of straight-line windows, effect-aware GVN/PRE, global CSE, dead-code elimination, self tail-call elimination, branch specialization, and cold-path block layout. Effect handlers are compiled away before it by evidence passing (choices.md C17), and closures by defunctionalization (C22). Each function's pipeline is a persistent query keyed by its canonical text and context and stored in the compile's content-addressed store (`hic --cache-dir`, in memory without it). Refinement and proof facts are attached as `Facts`; effect rows mark only abortive effects cold. The allocator uses call-aware and clobber-aware live intervals at levels 1–3 and PBQP reductions at level 4, preferring callee-saved registers for values live across calls, coalescing non-interfering move pairs, and rematerializing spilled constants at their uses. Target-specific encoders emit x86-64, AArch64, RISC-V64, eBPF, and Wasm machine code with relocated branches, aligned frames, and non-overlapping spill slots. This is the default for `--emit=elf` and is the only path that uses the full HILANG semantic contract for optimization.
+The executable expression surface includes arithmetic, signed comparison, bitwise and shift operators (`&`, `|`, `^`, `<<`, `>>`), logical operators (`&&`, `||`, `∧`, `∨`, `!`, `¬`), unary negation, tuples/projections, `match`, local lambdas, multi-argument calls, effect handlers with per-label dispatch, and exponentiation (`**`) with both constant and runtime exponents.
 
 Closed declarations are evaluated by the compiler's CORE interpreter after effect lowering, so handlers follow their source semantics; the results are attached as backend facts. Before encoding, `ValidateModule` independently checks operand shapes, definite register assignment across clobbers, call arity, branch targets, stack slots, the absence of effect rows, and register typing, and records a deterministic validation hash in the manifest. Every artifact carries a manifest grade report with `cost_bound`, `stack_bound`, `footprint_bound`, `energy_bound`, `bandwidth_bound`, `latency_bound`, `reliability_bound`, `size_bound`, `zero_copy`, `safety_checks`, and `no_gc_rc`, derived from backend instruction, spill, frame, and size counters.
 When a decoded declaration lacks an effect summary, the backend reconstructs it from the CORE body and assigns canonical, sorted evidence slots to closed rows; these slots drive effect-directed hints and are reported via `evidence_slots`.
-`--opt=0` keeps semantic facts, validation, allocation, and encoding but disables the rewrite suite; levels 1–4 enable the fixed-point SSA optimizer. The CLI default is level 4 — every optimization (A15), and `--opt` is now an explicit `hic`/`hitest` flag.
-The custom backend emits complete Wasm modules for `wasm32-wasi` and `wasm64-wasi`, with direct function calls, structured forward branches, i64 locals, and WASI `proc_exit`; no Wasm path depends on the direct emitter.
+`--opt=0` keeps semantic facts, validation, allocation, encoding and the in-place update of uniquely owned values but disables the rest of the rewrite suite; levels 1–4 enable the fixed-point SSA optimizer. The CLI default is level 4 — every optimization (A15).
+The custom backend emits complete Wasm modules for `wasm32-wasi`, `wasm32-wasi-threads` and `wasm64-wasi`, with direct and table-indirect calls, structured control flow, tail calls (`return_call`), and WASI `proc_exit`.
 Handlers are resolved at compile time (no handler environment exists at run time), so no register is reserved for one; the encoders keep R10/R11 (x86-64), x8/x16/x17 (AArch64), t0–t2 (RISC-V) and r4/r5 (eBPF) as scratch and expose every other allocatable register, plus the FP registers for binary64 values, to the allocator (`docs/architecture/backend.md`, Code generation).
 
 1. **LLVM path (selectable, optimized).** The backend's optimized SSA MIR is written as textual LLVM IR (no cgo); `llc` and `ld.lld`, when installed, compile and link it. Available with `--backend=llvm` and `--emit=llvm`.
@@ -484,10 +517,10 @@ Research basis: typed equality saturation ([egg, POPL 2021](https://arxiv.org/ab
 
 All paths must produce observably identical programs; the differential test suite (§8.3) compares their observable effects and contract-level results, not byte-for-byte.
 
-The executable differential gates compare independent executions of one program: native code against the backend's reference interpreter on the unoptimized MIR (`hitest --mode property`, the compiler's testdata and arithmetic fuzz tests), and `hitest --mode differential` compares the custom backend with the LLVM backend (`--backend=llvm`; skipped when `llc`/`ld.lld` are not installed). LLVM parity is not claimed: LLVM IR emission and its linking test are preserved as a selectable path, but LLVM is not the release backend. Self-hosting is claimed only for the HI0 constant-evaluation stage: `testdata/bootstrap/eval0.hi` is authored in HILANG, compiled by the Go toolchain, executed, and differentially checked against the Go constant folder by `internal/compiler/selfhost_test.go`. The Go implementation remains canonical and full compiler self-hosting is not claimed.
+The executable differential gates compare independent executions of one program: native code against the backend's reference interpreter on the unoptimized MIR (`hitest --mode property`, the compiler's testdata and arithmetic fuzz tests), and `hitest --mode differential` compares the custom backend with the LLVM backend (`--backend=llvm`; skipped when `llc`/`ld.lld` are not installed). LLVM is not the release backend: it compiles the custom backend's optimized MIR, and its machine code is validated as in §4.5. No part of the compiler is self-hosted: `testdata/bootstrap/eval0.hi`, a constant evaluator written in HILANG, is compiled by the Go toolchain, executed, and differentially checked against the Go constant folder by `internal/compiler/eval0_test.go`. `hiboot --verify` rebuilds `hic` twice from the tree and requires both rebuilds and the running toolchain to compile the bootstrap programs to identical objects.
 Every obligation is discharged by an in-process certificate that the kernel replays (choices.md C4): Fourier–Motzkin refutations, Chvátal–Gomory cuts and integer case splits (complete for the problems the Omega test decides), and product lemmas (u·v ≥ 0 from proved u ≥ 0 and v ≥ 0, x·x ≥ 0) for nonlinear terms. Check derives every verification condition of a body itself — the declaration's result refinements and `ensures` pushed into branches, call arguments against the callee's parameter refinements and `requires`, refined lets, casts, `assume`, Nat-typed subtractions — together with the hypotheses that hold where it arises (parameter refinements, `requires`, let definitions, branch conditions of both polarities, match patterns, the refinements and `ensures` of callees' results); each must be covered by an obligation whose certificate replays under hypotheses drawn from that set. Theorem proofs are checked against the goal and hypotheses the kernel derives from the statement: `refl` (sides normalize equal), `sym`, `trans` (relations compose soundly), `congr`, `assumption` (a hypothesis in context), certificates, `simp` (a replayed rewrite trace of hypothesis equations, unfoldings of total pure functions and earlier unconditional laws), and structural `induction` over Nat or data with the kernel-built motive; `coinduction` is rejected, the refinement logic having no coinductive goals. With `--solver=z3`, `cvc5` or `both`, each obligation and its hypotheses are translated to SMT-LIB2 and sent to the installed solvers; `unsat` confirms it, a `sat` answer is a hard error carrying the solver's model, and an absent solver or an `unknown` answer is reported in `W.SOLVER` diagnostics. Per-obligation decisions are summarized in `I.SOLVER`.
 
-Theorems about inductive data are proved by tactics whose every step the kernel replays (choices.md C12). `induction x` (on a Nat or any inductive type, a family's index arguments implicit) builds the motive from the goal and the hypotheses that mention `x`, with one case per constructor and an induction hypothesis per recursive field, the fields typed at `x`'s type arguments; `cases x` is the same eliminator with the hypotheses unused. `simp` rewrites with the named laws, the hypotheses (an equation is oriented so it never adds function calls) and the equation lemmas of total functions: an application unfolds to its definition's cases, each guarded by its condition, with the cases the hypotheses refute dropped; a recursive definition whose case the arguments do not decide stays folded unless an argument is a constructor (smart unfolding), so unfolding ends. Class methods of a known instance unfold to the instance's definition (`le` at `ordInt` is `≤`). After unfolding, each case is simplified under its own guard and the hypotheses: comparisons they decide become true or false, an equation `f(…) = t` in the context replaces `f(…)` (congruence by substitution), and the result refinements of the functions applied are facts (a Nat projection is non-negative, a Bool is 0 or 1). A step names the application it unfolds, so replay does not depend on how atoms sort, and a renamed (imported) proof replays unchanged. With no tactics left, `auto` tries the hypotheses, the arithmetic procedure, simplification closed by it, the same with the hypotheses that apply definitions reverted into the goal (so an induction hypothesis about a call the goal has unfolded is simplified alongside it), and finally case analysis on a variable of a data type, two levels deep. `exact l` closes a goal by the laws named. `std` proves its laws this way: list append/length/map fusion and sort (a permutation, by occurrence counts, and sorted), persistent-map lookup-after-insert and insert-insert, the run-length round trip `decode (encode xs) = xs`, LTL monitor soundness for `LTrue`, `LFalse`, `Holds p` and `Always (Holds p)`, and the sparse-tensor, quantized, consensus and transaction laws.
+Theorems about inductive data are proved by tactics whose every step the kernel replays (choices.md C12). `induction x` (on a Nat or any inductive type, a family's index arguments implicit) builds the motive from the goal and the hypotheses that mention `x`, with one case per constructor and an induction hypothesis per recursive field, the fields typed at `x`'s type arguments; `cases x` is the same eliminator with the hypotheses unused. `simp` rewrites with the named laws, the hypotheses (an equation is oriented so it never adds function calls), the axioms of the array, string and character builtins, and the equation lemmas of total functions (pure but for allocation, which changes no value): an application unfolds to its definition's cases, each guarded by its condition, with the cases the hypotheses refute dropped; a recursive definition whose case the arguments do not decide stays folded unless an argument is a constructor (smart unfolding), so unfolding ends. Class methods of a known instance unfold to the instance's definition (`le` at `ordInt` is `≤`). A `match` on a call of such a function evaluates the call by its definition (again for a call it yields, to a bounded number of calls in all) and selects the arm, so a definition over the result of another (`parseInt`, `showInt` on literals) evaluates; a branch whose evaluation stops there (a `match` on a call it does not decide) is left out when the hypotheses refute its condition, and otherwise the application does not unfold. `/` and `%` are truncating division, evaluated on constants and otherwise a bounded quotient atom. After unfolding, each case is simplified under its own guard and the hypotheses: comparisons they decide become true or false, an equation `f(…) = t` in the context replaces `f(…)` (congruence by substitution), and the result refinements of the functions applied are facts (a Nat projection is non-negative, a Bool is 0 or 1; array and string lengths are non-negative, a byte lies in 0–255, distinct string literals differ). A builtin's axioms are guarded equations that hold wherever it does not trap: read over write (`array_get (array_set a i x) j` is `x` for `j = i` and `array_get a j` for `j ≠ i`, both in bounds), the lengths of `array_set`, `array_new` and `array_resize` and the elements of a new or resized array, the length and bytes of a concatenation, a slice and `string_of_bytes`, the associativity and unit `""` of concatenation, a whole slice, `string_eq` as equality, `char_code` and `char_of_code` as the identity on code points; on literals the builtins evaluate. Lengths in a guard are reduced by the same axioms, so guards are arithmetic. A step rewrites one application, splitting each comparison that mentions it by the cases (the residual case, under the negation of the others, keeps it), so the comparison's own context decides the guards; simp takes a step only when it removes the application. A step names the application it unfolds, so replay does not depend on how atoms sort, and a renamed (imported) proof replays unchanged. With no tactics left, `auto` tries the hypotheses, the arithmetic procedure, simplification closed by it, the same with the hypotheses that apply definitions reverted into the goal (so an induction hypothesis about a call the goal has unfolded is simplified alongside it), and finally case analysis on a variable of a data type, two levels deep. `exact l` closes a goal by the laws named. `std` proves its laws this way: list append/length/map/filter/fold laws and map fusion at every element type, sort (a permutation by occurrence counts for every equality and order, and sorted at Int), vector push/set/get laws, string length/byte/concatenation/slice laws and literal evaluations, the builder's content, `join sep (split sep s) = s` and `parseInt (showInt n) = Some n` for every Int `n`, persistent-map lookup-after-insert and insert-insert, the run-length round trip `decode (encode xs) = xs`, LTL monitor soundness for `LTrue`, `LFalse`, `Holds p` and `Always (Holds p)`, and the sparse-tensor, quantized, consensus and transaction laws.
 
 
 ## 5. Targets, ELF emission, and freestanding binaries
@@ -519,8 +552,11 @@ Without a feature the backend selects the best baseline sequence for the named C
 | `aarch64-unknown-linux-gnu` | AAPCS64 | static, no dynamic loader; instruction set from `--target-cpu` |
 | `riscv64-unknown-linux-gnu` | RISC-V LP64 | static, no dynamic loader; instruction set from `--target-cpu` |
 | `x86_64-unknown-none-elf` | custom | Freestanding; no interpreter, no dynamic section |
-| `aarch64-unknown-none-elf` | custom | Exception vectors from `vectors` declarations |
-| `riscv64-unknown-none-elf` | custom | SBI calls via `cap<SBI>`; trap vector via device capability |
+| `aarch64-unknown-none-elf` | custom | Exception vectors from `handler h : interrupt<n>` declarations |
+| `riscv64-unknown-none-elf` | custom | SBI calls via `cap<SBI>`; vectored `stvec` from `interrupt<n>` handlers |
+| `wasm32-wasi`, `wasm64-wasi` | WASI preview1 | 32-bit or memory64 linear memory |
+| `wasm32-wasi-threads` | WASI preview1 + wasi-threads | shared memory imported from the host; `spawn` is a real thread |
+| `bpfel-unknown-none` | eBPF | a libbpf-loadable object (choices.md C19) |
 
 Triple handling follows the general LLVM cross-compilation model ([Clang cross-compilation docs](https://clang.llvm.org/docs/CrossCompilation.html)); bare-metal target conventions mirror the approach used by `*-unknown-none` targets in mainstream toolchains.
 
@@ -530,25 +566,24 @@ The linker emits the smallest image the kernel loads directly, because every byt
 
 * No `PT_INTERP`, no dynamic section, no GOT/PLT, no dynamic relocations, no IFUNC/`IRELATIVE` resolvers: the kernel jumps straight to the entry point. Every call target is resolved at link time.
 * `ELF64_Ehdr` with `e_ident` deterministic (no timestamp; `EI_OSABI` from the triple). Linux images are static position-independent executables (`ET_DYN` at address 0): the code is PC-relative, so a randomized base costs nothing. Freestanding images are `ET_EXEC` at a fixed address.
-* Program headers: one `PT_LOAD` (R+X) holding headers and code, `PT_GNU_STACK` (non-executable), and on x86-64 `PT_NOTE` + `PT_GNU_PROPERTY` carrying `GNU_PROPERTY_X86_FEATURE_1_AND` (IBT, SHSTK: the code has no indirect branches and every return matches its call) and `GNU_PROPERTY_X86_ISA_1_NEEDED` (the micro-architecture level the target CPU's features require).
-* Non-allocated sections: `.note.gnu.build-id`, `.note.hilang.manifest` (with the resolved target CPU), `.shstrtab`; they are never mapped into the process.
+* Program headers: `PT_PHDR`, a read-only `PT_LOAD` holding the headers, the GNU property note and `.eh_frame`, an R+X `PT_LOAD` holding the code (and further `PT_LOAD`s for data the program has), `PT_GNU_EH_FRAME`, `PT_GNU_STACK` (non-executable), and on x86-64 `PT_NOTE` + `PT_GNU_PROPERTY` carrying `GNU_PROPERTY_X86_FEATURE_1_AND` (IBT with `+ibt`: every indirect-branch target starts with `endbr64`; SHSTK with `+shstk`: every return matches its call; absent without either) and `GNU_PROPERTY_X86_ISA_1_NEEDED` (the micro-architecture level the target CPU's features require).
+* Non-allocated sections: `.note.gnu.build-id`, `.note.hilang.manifest` (with the resolved target CPU), the DWARF sections, the symbol table and `.shstrtab`; they are never mapped into the process.
 * Build-id is `BLAKE2b-256` of the final content-addressed inputs, including the resolved CPU features, not of a timestamp; two identical builds are byte-identical.
-* Debug info includes source spans, erased proof names (as `DW_TAG_variable` with artificial flag), effect rows, grade values, and linear-token lifetimes. The DAP adapter (§6.5) uses these to show ghost state without affecting runtime.
-* Sanitizers and coverage are effects, not modes: `effect boundcheck_debug`, `effect cov`, `effect asan_shadow` are compiled into the IR when enabled and coexist with optimized builds.
+* Debug info is DWARF 5 (line table, subprograms, parameters with location lists, inlined calls as `DW_TAG_inlined_subroutine`) plus `.eh_frame`. Proofs, effect rows, grades, regions and erased parameters come from the manifest, which `hidap` (§6.1) reads to show ghost state without affecting run time.
 
 ### 5.3 Freestanding / bare metal
 
-Freestanding mode (`#target *-unknown-none-elf`, `--freestanding`):
+Freestanding mode (`--target=*-unknown-none-elf`):
 
 * No libc, no dynamic linker, no `PT_INTERP`, no `.dyn*`, no `PT_DYNAMIC`.
-* A generated `_start` (arch-specific) sets up the stack, clears `.bss`, copies `.data` from LMA, calls the entry function, and parks on a defined halt effect.
-* The memory map comes from `device` declarations: each device region is a `cap<base, R|W|X, ...>` and is the only way to emit loads/stores to it.
+* A generated `_start` (arch-specific) sets up the stack, clears `.bss`, copies `.data` from its load address, calls the entry function, and passes its result to `hi_halt`, which powers the machine off where the platform has a protocol for it and parks the core otherwise.
+* Device memory is reached only through `mmio_read*`/`mmio_write*` with a `cap<MMIO(base, len), Rights, Role>` the platform grants the entry or a handler (choices.md C20).
 * Interrupt/exception vectors are declared as effect handlers for `interrupt<n>`; the compiler emits vector tables and trampolines with the exact ABI the target requires.
-* Stack bounds come from the `stack ≤ k` grade; overflow checks are emitted at proven-needed points only.
-* A dynamic region exists only if an `alloc<Region>` effect is present and a region declares a backing address range; otherwise the binary is provably allocation-free. Every region has an explicit, proved reset point.
-* `riscv64`: SBI calls are effect operations gated by `cap<SBI>`; `aarch64`: GIC and timer via capabilities; `x86_64`: IDT/APIC setup via capabilities.
+* The runtime's stack is 1 MiB; a `stack ≤ k` grade bounds the frames statically, and no run-time stack check is emitted.
+* The arena is a fixed `.bss` region sized by `--arena`, else by the entry's proved allocation bound, else 64 MiB (choices.md C6); exhaustion traps with 71.
+* `riscv64`: SBI calls (`sbi_call`, `sbi_value`, std::sbi) require a `cap<SBI>`; `x86_64`: `_start` builds and loads the IDT; `aarch64`: `_start` sets `VBAR_EL1` (choices.md C15).
 * Final firmware images (`--image bin|--image hex`) are produced by our own object-to-image step (no external `objcopy` dependency).
-* Freestanding builds still produce DWARF and a manifest; debug info is placed in a sidecar if the flash layout forbids it in the image.
+* Freestanding ELF images carry DWARF and the manifest; `.bin`/`.hex` images hold the loadable bytes only.
 
 ---
 
@@ -560,15 +595,15 @@ All tools are Go binaries built from the same module, sharing the query engine a
 
 | Command | Purpose |
 |---|---|
-| `hic` | Compiler driver: parse/elaborate/check/optimize/emit/link, full flag surface, `--emit=asm\|llvm\|check\|obj\|elf\|qasm\|qnode\|magic\|surface\|snn-ir\|neuro\|analog\|spirv\|proverif\|qnn-milp\|r1cs\|plonk\|ivc\|fhe\|mpc\|verilog\|mealy\|cgra\|p4\|rt-schedule\|rt-evidence\|edge-placement\|energy-placement\|failover-plan\|llm-grammar` (`check` stops before code generation), `--library`, `--separate`, `--target=triple`, `--target-cpu=native\|<level>[,+feat\|-feat…]`, `--freestanding`, `--image=bin\|hex`, `--opt=0..4`, `--cache=DIR`, `--solver=z3\|cvc5\|both`, `--explain`, `--profile`, `--manifest` |
+| `hic` | Compiler driver: parse/elaborate/check/optimize/emit/link. `--emit=elf\|obj\|asm\|llvm\|check` (`check` stops before code generation; the output is the manifest) or a domain artifact (`analog\|cgra\|dap-ghosts\|ebpf\|edge-placement\|energy-placement\|failover-plan\|fhe\|isabelle\|ivc\|k-semantics\|litmus\|llm-grammar\|magic\|mealy\|mpc\|neuro\|p4\|parse-trace\|pcc\|pim\|plonk\|proof-atoms\|proof-state\|protocol\|provenance\|proverif\|qasm\|qnn-milp\|qnode\|qualification\|r1cs\|rt-evidence\|rt-schedule\|snn-ir\|spirv\|surface\|symexec\|unikernel\|validation-suite\|verilog\|wasm\|wasmfx\|wit`), `--backend=custom\|llvm`, `--target=triple`, `--target-cpu=native\|<level>[,+feat\|-feat…]`, `--freestanding`, `--image=bin\|hex`, `--arena=<bytes>`, `--opt=0..4`, `--solver=z3\|cvc5\|both\|kernel`, `--strict`, `--library`, `--separate`, `--module-path`, `--link`, `--profile-generate`/`--profile-use`, `--cache-dir=DIR`, `--explain`, `--profile`, `--manifest`, `--worker` |
 | `hibuild` | Hermetic build tool (§6.2): Starlark planning, CAS, remote cache/execution, workers, sandboxes, cross builds, reproducible images |
-| `hils` | LSP 3.18 language server: diagnostics, hover with types/effects/grades, inlay hints for proofs and costs, proof-synthesis code actions, semantic tokens, incremental document sync |
-| `hidap` | Debug Adapter Protocol adapter (IMPLEMENTABLE-SPEC §7.3): debugs the compiled executable natively under ptrace — DWARF 5 line-table breakpoints by line and function (`int3`), next/stepIn/stepOut by single-stepping with `.eh_frame` frame addresses, all-stop threads, pause, stack traces with inlined calls as frames (`DW_TAG_inlined_subroutine`), parameters from their location lists — with Proof/EffectRow/Grade/Region scopes from the binary's manifest; targets the host cannot run (Wasm, other ISAs, freestanding) run under the reference interpreter, which stops at source function calls, and the launch response says so |
-| `hitest` | Test runner (`internal/verify`).<br>• `unit`: analysis and kernel check of every source.<br>• `cross` (`--cross=<triples>\|all`): run on x86-64 natively, aarch64/riscv64 under qemu-user, wasm32/wasm64 under node, compared with the native run.<br>• `property`: `@[property]` functions of Int/Nat/Bool parameters, on boundary then seeded random inputs that the parameters' refinements admit. The inputs run under the backend's reference interpreter and natively, which must agree; counterexamples are shrunk.<br>• `golden`: exit status and stdout against a `.golden` sidecar; `--update` rewrites it.<br>• `fuzz`: coverage-guided over the backend's block counters for one-Int-argument programs. A signal or a hang is a crash; documented traps are not.<br>• `metamorphic` (§25.3): every opt level, let-introduction, branch inversion and dead-code insertion must keep behaviour.<br>• `repro` (§8.5): byte-identical across GOMAXPROCS, environment and source path.<br>• `kernel`: the `kernel/accept`, `kernel/reject` corpus.<br>• `differential`: custom vs LLVM-compatible backend.<br>• `cost`: interpreter-measured IR blocks within the entry's declared `[N]` grade.<br>• `--domains`: the 52 semantic suites. |
+| `hils` | LSP 3.18 language server over stdio or TCP (every connection its own client): incremental document sync; diagnostics from the parser, elaborator, kernel, open obligations and the hilint rules; hover with types, multiplicities, effects, grades and proof state; definitions and references across imports; references-based rename that refuses captures; completion of the binders in scope, the declarations and a module path's names, filtered by the typed prefix; signature help; inlay hints for inferred types, rows and grades; semantic tokens (full and range) marking ghost and proof text; document and workspace symbols; document and range formatting as `hifmt`; code actions carrying the lints' fix-its |
+| `hidap` | Debug Adapter Protocol adapter (specification.md §7.3): debugs the compiled executable natively under ptrace — DWARF 5 line-table breakpoints by line and function (`int3`), next/stepIn/stepOut by single-stepping with `.eh_frame` frame addresses, all-stop threads, pause, stack traces with inlined calls as frames (`DW_TAG_inlined_subroutine`), parameters from their location lists, conditional, hit-counted and log-point breakpoints and an expression evaluator over the frame's variables, parameters assigned in their register or stack slot (or the slot a callee saved the register in) — with Proof/EffectRow/Grade/Region scopes from the binary's manifest; targets the host cannot run (Wasm, other ISAs, freestanding) run under the reference interpreter, which stops at source function calls, and the launch response says so |
+| `hitest` | Test runner (`internal/verify`). Imports search explicit `--module-path` directories, then the suite directory (the containing directory for a single file), with the compiler's workspace package resolution. Program modes check every positive source and fail on analysis errors; only program roots, not their imported dependencies, run as standalone executables.<br>• `unit`: analysis and kernel check of every source.<br>• `cross` (`--cross=<triples>\|all`): run on x86-64 natively, the freestanding x86-64 emulator, wasm32/wasm64 under node, the eBPF VM, aarch64/riscv64 under qemu-user, compared with the native run. A target is skipped only for a capability its entry in the declared feature matrix `verify.TargetLimits` lacks — a build error that is a `backend.LimitError` for it, or a run needing argv, output or a separate stderr it lacks; any other build or run difference fails.<br>• `property`: `@[property]` functions of Int/Nat/Bool parameters, on boundary then seeded random inputs that the parameters' refinements admit. The inputs run under the backend's reference interpreter and natively, which must agree; counterexamples are shrunk.<br>• `golden`: exit status and stdout against a `.golden` sidecar; `--update` rewrites it.<br>• `fuzz`: coverage-guided over the backend's block counters for one-Int-argument programs. A signal or a hang is a crash; documented traps are not.<br>• `metamorphic` (§25.3): every opt level, let-introduction, branch inversion and dead-code insertion must keep behaviour.<br>• `repro` (§8.5): byte-identical across GOMAXPROCS, environment and source path.<br>• `kernel`: the `kernel/accept`, `kernel/reject` corpus; a reject entry must fail elaboration or the kernel (E.ELABORATE/E.CHECK) with the diagnostic it declares.<br>• `reject`: every `reject/*.hi` fixture, and every other suite source with an expect-error line, declares its diagnostic in a `// expect-error: CODE [kernel-code=K] [line=N] [message="…"]` line (an omitted kernel-code or line declares the diagnostic has none) and must fail `--emit=check` with exactly it; acceptance, a syntax error or any other rejection fails. A source declaring its rejection never runs as a program: the program modes (`cross`, `golden`, …) assert its rejection instead.<br>• `differential`: custom vs LLVM-compatible backend (skipped only for a `codegen.UntranslatedError`).<br>• `cost`: interpreter-measured IR blocks within the entry's declared `[N]` grade.<br>• `conformance`: the audit of `docs/reference/conformance-audit.md`, each requirement's status computed by its probe and Go tests; `--update` rewrites the document.<br>• `--domains`: the foundational suites (parse, check, codegen, validation of each executable's manifest) and one suite per domain tool; a tool that measured nothing in the sources is a skip, not a pass. |
 | `hifmt` | Deterministic formatter (idempotent, hash-stable output) |
 | `hilint` | Lints over the elaborated CORE module, each with a fix-it (`--fix` applies them): unused bindings, shadowing (renames the inner binder and its uses), refinements the kernel proves from the base type alone, match arms coverage shows unreachable, declared effect labels the body never performs, and functions the kernel accepts as `total` but that are not declared so |
 | `hidoc` | Documentation generator from `///` docs plus extracted types, laws, effects, and grades |
-| `hirepl` | Incremental REPL: declarations join the session after checking; `Int` expressions are evaluated under the backend's reference interpreter and their values printed; never used for release artifacts |
+| `hirepl` | Incremental REPL: the session is a chain of modules, each opening the one before it pinned by its source hash, so each module is elaborated and checked once and an input elaborates only itself; declarations join the session after checking; expressions of any type run under the backend's reference interpreter and print with their `Display` instance (`:type` shows a type, `:{ … :}` reads multi-line input); never used for release artifacts |
 | `himanifest` | Inspect/verify `.note.hilang.manifest`: re-hash inputs, re-check certificates, verify SBOM |
 
 `hitest --domains` is theorem-level for the mechanizable core: CORE kernel certificates and QTT/effect checks, BDD bit-vector equivalence in the superoptimizer, in-process QF_LIA decisions, backend SSA validation certificates, and deterministic parser/formatter round trips. Its result hashes bind each suite to those certificates. The specialized domain tools for quantum, neuromorphic, AMS, distributed, agent, and similar research domains are formal obligation extractors and static verifiers; they are not independent theorem-prover formalizations of every §13–§52 research claim. Those residuals are reported explicitly rather than represented as full mechanized proofs.
@@ -597,7 +632,7 @@ Two stores, matching Bazel's split ([remote caching docs](https://bazel.build/do
 * **Action cache**: `ActionHash -> ActionResult` (output digests, stdout/stderr, timing, grade report).
 * **CAS**: `BlobHash -> bytes`, compressed with `zstd` ([klauspost/compress](https://github.com/klauspost/compress)).
 
-Remote execution speaks the [Bazel Remote APIs](https://github.com/bazelbuild/remote-apis) (gRPC) and the simple HTTP `PUT /ac/<hash>`, `GET /cas/<hash>` protocol. Local execution reuses the same interface, so there is one code path. Sandboxing uses Linux namespaces and seccomp; each action sees only its declared inputs, a read-only toolchain, and a private tmpfs. This gives the "unknown input xor unknown output" property that Nix achieves with derivations, but with per-action granularity.
+Remote execution speaks the [Bazel Remote APIs](https://github.com/bazelbuild/remote-apis) (gRPC) and the bazel-remote HTTP `PUT /ac/<hash>`, `GET /cas/<hash>` protocol, both with SHA-256 blob digests (REAPI v2's default digest function), so any REAPI server — Buildbarn, BuildBuddy, bazel-remote, EngFlow or `hibuild serve` — is a cache or an executor (choices.md C7). HILANG's own identities stay BLAKE2b-256: a cached action is the REAPI `Action` whose input root holds only the action's canonical key material, its result records the BLAKE2b digest of each output, and every blob received is checked against both digests. `hibuild serve` implements the whole API: `output_paths` and the v2.0 `output_files`/`output_directories` (directories returned as topologically sorted `Tree`s with their root `Directory` stored too), output symlinks, `working_directory`, and input symlinks (relative targets inside the input root; `SymlinkAbsolutePathStrategy` is `DISALLOWED`). Local execution reuses the same interface, so there is one code path. Sandboxing uses Linux namespaces and seccomp; each action sees only its declared inputs, a read-only toolchain, and a private tmpfs. This gives the "unknown input xor unknown output" property that Nix achieves with derivations, but with per-action granularity.
 
 Because compiler startup would otherwise dominate fine-grained actions, `hibuild` implements [persistent workers](https://bazel.build/remote/persistent): one long-lived `hic --worker` process per (tool hash, platform) serves many one-file actions, reusing the query cache but never reading another build's previous products. This avoids the tension described in the 2025 analysis between coarse "whole program" builds and per-module overhead.
 
@@ -605,7 +640,18 @@ Additional properties:
 
 * **No build identity.** Cache keys contain no branch name, workspace path, or "previous build" notion. Two projects with identical inputs share results.
 * **Monadic where needed.** Proof synthesis and solver-driven specialization can change the action graph based on results; these are expressed as dynamic subplans with placeholders, so the outer plan stays serializable and remote-executable.
-* **Lockfiles** pin source hashes, tool hashes, solver versions, target triples, and law-set hashes. No floating versions.
+* **Lockfiles** (`hi.lock`) pin every package version read, source hashes, tool hashes, solver versions, target triples, and law-set hashes. No floating versions.
+
+**Packages.** A package is a tree of HILANG modules with a manifest, `hi.pkg`, at its root (Starlark without `load`):
+
+```python
+package(name = "app", version = "0.1.0")
+require(name = "geom", version = "1.2.0", path = "../geom")
+require(name = "json", version = "2.1.0", url = "https://…/json-2.1.0.tar.gz", sha256 = "…", strip_prefix = "json-2.1.0")
+require(name = "bits", version = "0.3.1", git = "https://…/bits.git", commit = "4f2a…")
+```
+
+A package name is one identifier and owns that module namespace: package `geom` provides `geom` (`geom.hi`) and every `geom::…` module (`geom/a/b.hi` for `geom::a::b`), and no other package or workspace source may define a module under it. A module imports only the standard library, its own package's modules and those of the packages its manifest requires; the workspace's sources import the packages the workspace manifest (`hi.pkg` beside `BUILD.hi`) requires. Versions are semantic versions and requirements are lower bounds: resolution is [minimal version selection](https://research.swtch.com/vgo-mvs) over every version the requirement graph reaches, selecting the highest version required of each package, and requirements on different compatibility lines (major versions; minor versions below 1.0.0) are an error. Sources are a directory relative to the requiring local package, a git commit (a full object id; branches and tags move) or an HTTP(S) archive (tar, tar.gz or zip) pinned by its SHA-256. A fetched tree is vendored into the CAS of the workspace's store directory — `workspace(cache = "<dir>")` in the workspace manifest, relative to it or absolute, default `.hicache`, read alike by `hibuild`, `hic`, `hils` and `hiprov` — under its tree digest, the BLAKE2b-256 of the canonical CBOR map from each file's path to its digest, and `hi.lock` pins every version read to that digest: a pinned package is read from the CAS without network access, and fetched bytes that differ from the pin fail the build (a version's content never changes). Local packages are workspace code: their digests are recorded and checked by `--verify-lock` like workspace sources. A HILANG action's inputs include the module sources of the packages its sources import, transitively, so a changed dependency changes exactly the affected action keys; the compiler resolves a package-owned import in that package's root alone (`compiler.Options.Packages`). `hic` and `hils` need no flag and no `hibuild` run for this: like `go` and `cargo`, they find a source's workspace as the nearest directory at or above it holding `hi.pkg`, resolve its packages offline (local packages from their directories, fetched ones from `hi.lock`'s pins and the workspace's package store, `.hicache/cas`), search the workspace directory as a module-path directory, and reject an import of a package the manifest does not require (`E.PACKAGES`). They never fetch: a package `hibuild` has not vendored is an error telling the user to run `hibuild` in the workspace. The resolution is cached per workspace while the manifests, the lockfile and the local packages' files are unchanged (`internal/pkgs`). BUILD files load Starlark from packages as repositories: `load("@geom//rules:defs.bzl", "geom_binary")` reads `rules/defs.bzl` of the locked package `geom`, which the loading repository's manifest must require.
 * **Cross builds** are ordinary actions with a different `platform`; freestanding firmware images are just another output group.
 * **Reproducibility gate:** two builds with different `-p` values must produce byte-identical ELF and manifests. CI enforces this on every target; `hic --repro` runs the same check during compilation by rebuilding each source at `GOMAXPROCS=1` and `GOMAXPROCS=4` and comparing artifact hashes.
 
@@ -620,9 +666,16 @@ A compiled module produces a `.hilib` interface artifact containing:
 * a cost/stack/allocation summary per exported function,
 * a hash of the full compiler+solver configuration.
 
-Interface hashing means an agent adding a proof changes downstream cache keys only if the *summary* changes; proof-body changes that don't alter the certificate are deduplicated by the CAS. Separate compilation never loses cross-module optimization: the interface carries enough summary information for interprocedural specialization, and the link step can request re-optimization of any function whose summaries changed (a managed, hash-checked form of LTO).
+Interface hashing means an agent adding a proof changes downstream cache keys only if the *summary* changes; proof-body changes that don't alter the certificate are deduplicated by the CAS.
 
-The standard library is ordinary HILANG source in `std/`, embedded in the compiler and loaded for any `std::…` import (IMPLEMENTABLE-SPEC.md Appendix B). Library modules are elaborated and kernel-checked once per compiler build: the checked CORE of each is kept in a content-addressed store under the user cache directory (`$XDG_CACHE_HOME/hilang` or `~/.cache/hilang` on Linux), keyed by the compiler binary's build identity, the module path and its source hash, so later compilations decode it instead of elaborating it again. The same store remembers what the compiler has already established about content, never about files: a theorem the kernel admitted, under the content address of its declaration and of every declaration its proof can read (transitively, through each name they mention, with whether it precedes the theorem), so the re-admission of a module after each rewriting pass, the proof passes that replay its theorems and every later program linking the same library theorems re-use the admission, while any change to a cited law, unfolded function or inducted type checks the proof again; and a backend validation claim whose proof payload re-checked, under its relation and payload address. Only successes are recorded: a failing proof or claim is re-checked and reported every time. Within one pipeline the pass framework hashes a module payload once and compares the bytes of later payloads with it, and re-establishes a pass's relation once. `hic --cpuprofile=<file>` writes a pprof CPU profile of a compilation. Every other module opens `std::prelude` implicitly (`@[no_prelude]` opts out); the prelude is linked lazily, so a module keeps only the library declarations it reaches and a program using nothing from it compiles to the same bytes as before. `internal/stdlib` indexes the library from the checked sources (modules, content-addressed declarations, laws, certificate counts) for `himath`, `hiboot` and the lockfile's law-set hash.
+Whole-program compilation is the default: imported declarations are linked into the program's CORE and optimized together. `hic --separate` compiles each imported module to its own object (`--library`) and links them; it gives up cross-module inlining and specialization. The object ABI is the native calling convention over first-order machine values plus the closure ABI (choices.md C22), decided per function from the declaration both sides share:
+
+* a function whose result holds no function value (directly, through a type synonym, or in a constructor field), whose parameters are first-order values or closures whose arguments and result are first-order and whose row native code performs, which is not generic, and whose effects native code performs itself (built-in effects and `@[native]` ones such as `std::io`'s `Io`; erased parameters vanish on both sides) is exported by its library under its qualified name and called through a relocation. A closure argument crosses as the address of the importer's closure ABI entry and the closure itself; the library calls it indirectly under the row its type declares. Its body may build closures and handle effects with the library's handlers: a library's effects are lowered with each exported function as a root, without evidence from a caller, and its CORE carries the export marks through every pass;
+* a function returning a closure, taking one that is not first-order or performs an effect its caller handles, or performing such an effect itself, has no single machine-level instance — its closures are defunctionalized against the whole program's closure constructors and its handlers are resolved statically at each call site — so its library exports its checked definition and each importer instantiates it: the closure- and evidence-specialized first-order instances its calls need are compiled into the importer's object, calling the library's exported functions through relocations. Generic functions are instantiated the same way, once per type.
+
+A separately linked program therefore runs the code its whole-program build runs; `internal/compiler`'s separate-compilation test checks exit status and output against the whole-program build for exactly these cases.
+
+The standard library is ordinary HILANG source in `std/`, embedded in the compiler and loaded for any `std::…` import (specification.md Appendix B). Library modules are elaborated and kernel-checked once per compiler build: the checked CORE of each is kept in a content-addressed store under the user cache directory (`$XDG_CACHE_HOME/hilang` or `~/.cache/hilang` on Linux), keyed by the compiler binary's build identity, the module path and its source hash, so later compilations decode it instead of elaborating it again. The declarations a program keeps are re-checked with the importing module. No cache stands in for a check (specification §2.5): the kernel replays every theorem's proof and certificates each time it checks a module, and a backend validation claim is re-checked by each process that admits it (one process re-checks one payload once). Within one pipeline the pass framework hashes a module payload once and compares the bytes of later payloads with it, and re-establishes a pass's relation once. `hic --cpuprofile=<file>` writes a pprof CPU profile of a compilation. Every other module opens `std::prelude` implicitly (`@[no_prelude]` opts out); the prelude is linked lazily, so a module keeps only the library declarations it reaches and a program using nothing from it compiles to the same bytes as before. `internal/stdlib` indexes the library from the checked sources (modules, content-addressed declarations, laws, certificate counts) for `himath`, `hiboot` and the lockfile's law-set hash.
 
 ### 6.4 Testing and verification tooling
 
@@ -665,6 +718,7 @@ cmd/
 internal/
   backend/        custom semantic SSA backend (MIR/LIR), e-graph, PBQP/linear-scan regalloc, superoptimizer, encoders, machine-code validator
   build/          Starlark planner, action graph, Linux sandbox, CAS, REAPI v2 client/server
+  blobstore/      on-disk content-addressed blob store (hibuild's CAS, vendored package trees, the REAPI server's SHA-256 store)
   bv/             BDD bit-vector equivalence solver
   cbor/           RFC 8949 deterministic canonical CBOR codec
   cert/           digest-bound proof and translation-validation certificates
@@ -672,15 +726,16 @@ internal/
   compiler/       compilation driver, pass orchestration, external solver invocation
   core/           CORE AST, trusted kernel, elaboration, Miller unification, QTT, effect rows, evidence lowering, mid-end, proof checker, termination
   dap/            Debug Adapter Protocol server (ptrace + DWARF 5 + manifest scopes)
-  domains/        dedicated domain implementations covering §§13–52 (80+ subpackages)
+  domains/        dedicated domain implementations covering §§13–52 (89 subpackages)
   hash/           BLAKE2b-256 content addressing
   ir/             shared IR structures and module wire envelopes
-  laws/           rewrite law catalog
   link/           deterministic linker
+  lint/           CORE lints with fix-its (hilint, hils)
   lsp/            LSP server (hover, definitions, inlay hints, proof states, semantic tokens)
   pass/           pass framework and certificate interfaces
-  passes/         530-pass inventory, registry, and code generator (passes.json)
-  presburger/     Fourier–Motzkin + Farkas certificates + Omega-test integer solver
+  passes/         529-pass inventory, registry, and code generator (passes.json)
+  pkgs/           hi.pkg manifests, minimal version selection, fetching and vendoring, hi.lock
+  presburger/     Omega-test integer decision procedure (consulted to stop a proof search, never trusted)
   query/          content-addressed memoized query engine and CAS
   solver/         external Z3/cvc5 SMT-LIB2 subprocess bridge
   stdlib/         embedded standard library indexer
@@ -692,7 +747,7 @@ pkg/
   api/            stable Go API for embedding the compiler in agent tooling
   hash/           BLAKE2b, canonical CBOR, Merkle helpers
   manifest/       artifact manifest extractor and independent verifier
-std/              82 embedded HILANG standard library modules (*.hi)
+std/              89 embedded HILANG standard library modules (*.hi)
 benchmarks/       matched HILANG, C, and Rust benchmark kernels
 testdata/         golden corpora, kernel accept/reject corpora, cross-target fixtures
 ```
@@ -839,10 +894,8 @@ in match r with
 
 ```text
 Row    ::= '{' Label (',' Label)* ('|' RowVar)? '}'
-Label  ::= 'io' | 'div' | 'time' | 'exn' '(' Type ')'
-        |  'state' '(' Type ')' | 'alloc' '(' Region ')'
-        |  'atom' '(' Loc ')' | 'net' '(' Session ')'
-        |  'interrupt' '(' Nat ')' | 'cov' | 'trace' | 'boundcheck_debug'
+Label  ::= LabelName ('<' Type (',' Type)* '>')?
+LabelName ::= IDENT | 'io' | 'div' | 'exn' | 'alloc' | 'state' | 'net' | 'atom'
 RowVar ::= ρ | ∅
 ```
 
@@ -935,7 +988,7 @@ This section records a second research pass (November 2026). It does not replace
 |---|---|---|
 | Unified view of the two dominant graded-type traditions | [Same Coeffect, Different Base (ICFP 2026)](https://icfp26.sigplan.org/details/icfp-2026-icfp-papers/25/Same-Coeffect-Different-Base-Connecting-Two-Dominant-Approaches-to-Graded-Types), [extended version](https://arxiv.org/abs/2606.28042) | §3.2/§C: replace two separate grade encodings (coeffect annotations vs graded modal arrows) with one `Grade<Base>` structure with two views and a proven translation. `GRD` IR stores both views; the pass manager reads whichever is cheaper to evaluate. |
 | Impredicativity in linear dependent type theory | [Speight & van der Weide 2026](https://arxiv.org/html/2602.08846v1), [TYPES 2026 abstracts](https://types2026.cse.chalmers.se/files/book-of-abstracts.pdf) | §3.2: keep impredicative `Prop` and strictly proof-irrelevant `SProp`; restrict elimination from linear `Prop` to singleton/proof-irrelevant cases. This makes erased proofs safe in the presence of impredicativity. |
-| Typestate via revocable capabilities | [PLDI 2026, DOI 10.1145/3808323](https://arxiv.org/html/2510.08889v2) | §3.8/§B: extend `cap<R,W,X>` with a linear `revoke` operation and a dynamic authority state. Session endpoints and MMIO capabilities can now be temporarily granted and revoked, with the state tracked in the type. |
+| Typestate via revocable capabilities | [PLDI 2026, DOI 10.1145/3808323](https://arxiv.org/html/2510.08889v2) | §3.8/§B: extend `cap<Resource, R|W|X, role>` with a linear `revoke` operation and a dynamic authority state. Session endpoints and MMIO capabilities can now be temporarily granted and revoked, with the state tracked in the type. |
 | Algebraic reconstruction of types and effects | [Remarks on Algebraic Reconstruction of Types and Effects (2026)](https://arxiv.org/html/2601.15455v1) | F9: implement effect-row inference as algebraic reconstruction with the paper's completeness theorem as the acceptance criterion, instead of ad-hoc row unification with heuristics. |
 | Dependent effect systems with refinement and grading | [Category-theoretic framework for dependent effect systems (2026)](https://arxiv.org/html/2601.14846v1) | §3.5: effect rows may mention term-level refinements and grades in their labels; `exn<E(v)>` is now legal and the row solver handles dependent labels. |
 
@@ -968,7 +1021,7 @@ The premise "languages designed for AI agents to write" is now an active field: 
 | Result | Source | Amendment |
 |---|---|---|
 | Agent reliability as a language agenda | [Agents as Software: A Programming Languages Agenda for Agent Reliability (Onward! 2026)](https://arxiv.org/html/2609.32198v1) | §7/§8: add a `Reliability` grade instance (retry bounds, timeout bounds, partial-failure budgets). It is checked like cost and appears in manifests. |
-| Failure-compiled contracts for long-horizon agents | [Contract Before Code (REALM 2026)](https://aclanthology.org/2026.realm-1.72.pdf) | New command `hic --compile-contracts`: emits executable monitors from `requires`/`ensures` *before* the implementation is compiled, so agent-generated implementations are checked against contracts independently of their internal code. |
+| Failure-compiled contracts for long-horizon agents | [Contract Before Code (REALM 2026)](https://aclanthology.org/2026.realm-1.72.pdf) | Contracts are written before the implementation and checked against it independently of its internal code. HILANG discharges `requires`/`ensures` statically (the kernel proves them at every call and body), which subsumes executable monitors: a statically proved contract cannot fail at run time, so no monitor is emitted. |
 | Runtime contracts for coding agents | [Beyond Prompts: Runtime Contracts for Coding Agents (Nov 2026)](https://arxiv.org/html/2611.19549v1) | §B: add effect label `contract<Spec>` with defined on-violation behavior (trap, degrade, or escalate). It is a declared effect, not an implicit assertion. |
 | Agent-native and agent-only language designs | [MAGE (2026)](https://nervosys.ai/blog/announcing-mage), [Agent-Native by Design (Nov 2026)](https://arxiv.org/abs/2611.21298), [Vercel Zero discussion (2026)](https://www.alexcloudstar.com/blog/vercel-zero-language-ai-agents-2026) | Confirms A1: no legacy syntax, no human ergonomics constraint, structured diagnostics as the primary interface. HILANG's `--explain` output is a first-class API, not a nicety. |
 
@@ -1001,15 +1054,15 @@ This matrix maps each core design requirement to its normative section in this d
 
 | Requirement | Where it is specified |
 |---|---|
-| Completely from-scratch full-stack compiler | §0, §4 (query engine, multi-level IR, 530-pass inventory, custom semantic backend + LLVM path), §7 (Go implementation) |
-| Toolchain | §6.1: `hic`, `hibuild`, `hils`, `hidap`, `hitest`, `hifmt`, `hilint`, `hidoc`, `hirepl`, `himanifest`, plus 45 specialized tools |
+| Completely from-scratch full-stack compiler | §0, §4 (query engine, multi-level IR, 529-pass inventory, custom semantic backend + LLVM path), §7 (Go implementation) |
+| Toolchain | §6.1: `hic`, `hibuild`, `hils`, `hidap`, `hitest`, `hifmt`, `hilint`, `hidoc`, `hirepl`, `himanifest`, `hiboot`, plus 44 specialized tools |
 | Build system | §6.2: Starlark planner, hermetic actions, CAS + action cache, REAPI v2 remote execution, persistent workers, Linux sandboxing, relocatable store |
 | Language & type theory | §3 (dependent types, QTT, refinements, effect rows, grades, sessions, capabilities, flow, constant-time, laws, macros), §11 (2026 extensions) |
 | Agent-first explicitness | Axiom A1, §3.1–§3.4, §6.5, §11.3 |
 | Pure-Go zero-cgo host compiler | §7.1 repository layout, §7.2 pinned `go.mod` dependencies, §7.3 host engineering, `docs/spec/choices.md` C4 |
 | No backwards compatibility or legacy support | Compatibility policy at top of document; Axiom A1; no shims, no deprecation paths, no dual code paths |
 | Linux ELF and freestanding bare-metal targets | §5.1–§5.3 target matrix, static PIE ELF emission, freestanding `_start`, device capabilities, interrupt vectors, firmware image emission |
-| Full pass inventory & verification | §4.3 (20 frontend passes), §4.4 and §§13–52 (510 mid-end/domain/backend passes), §11.2 (2026 optimizer upgrades); Axiom A13 forbids GC and RC in emitted programs |
+| Full pass inventory & verification | §4.3 (20 frontend passes), §4.4 and §§13–52 (509 mid-end/domain/backend passes), §11.2 (2026 optimizer upgrades); Axiom A13 forbids GC and RC in emitted programs |
 | Research addenda | §2.1 (47-source foundation table), §§11–52 covering 2026 type/compiler/agent results and 40 specialized verification/compilation domains with inline citations throughout |
 
 
@@ -1020,21 +1073,21 @@ This matrix maps each core design requirement to its normative section in this d
 | Design axioms | 15 (§1, A1–A15 including A13 no GC/RC, A14 exact machine, A15 binary over compiler) |
 | Research sources in foundation table | 47 cited links across 16 rows (§2.1), plus 20+ new sources in each of §11 and §13–§52 |
 | Frontend passes | 20 (§4.3) |
-| Mid-end passes | 510 (43 + 21 + 11 + 12 + 13 + 12×15 + 16 + 19 + 16 + 16 + 16 + 8 + 16 + 10 + 8 + 8 + 8 + 8 + 8 + 9 + 9 + 9 + 9 + 9 + 9 + 9 + 9 across §4.4 and §13–§52), plus `cfg-egraph`, global e-graph inlining, tensor rules, persistent/versioned e-graphs from §11.2, and natural-loop LICM |
+| Mid-end passes | 509 (44 + 21 + 11 + 12 + 13 + 11 + 12×14 + 16 + 19 + 16 + 16 + 16 + 8 + 16 + 10 + 8×5 + 9×8 across §4.4 and §13–§52), plus `cfg-egraph`, global e-graph inlining, tensor rules, persistent/versioned e-graphs from §11.2, and natural-loop LICM |
 | Backends | 2 (§4.6): custom semantic backend (`internal/backend`, default) and selectable LLVM IR path (`--backend=llvm`) |
-| Target triples | 9 (§5.1's six Linux/freestanding plus `wasm32-wasi`, `wasm64-wasi`, `bpfel-unknown-none` in §20.2; target classes `gpu`, `npu`, `distributed`, `hw` in §17 and `unikernel` in §24) |
+| Target triples | 10 (§5.1's six Linux/freestanding plus `wasm32-wasi`, `wasm32-wasi-threads`, `wasm64-wasi`, `bpfel-unknown-none` in §20.2; target classes `gpu`, `npu`, `distributed`, `hw` in §17 and `unikernel` in §24) |
 | Tool binaries | 55 (§6.1 plus `hicomponent`, `higrad`, `hisem`, `hizk`, `hisync`, `himon`, `hiprov`, `himodel`, `hisecure`, `hinet`, `hiboot`, `hipim`, `hicert`, `hiagent`, `hirepo`, `hideploy`, `hiproof`, `himath`, `hifed`, `hiftqc`, `hionline`, `hilineage`, `hicodec`, `hipersistent`, `hitee`, `hishader`, `hiquant`, `hiparallel`, `hiwasmfx`, `hirt`, `hirate`, `hiprob`, `hicgra`, `hineuro`, `hiams`, `hidqc`, `hiproto`, `hifair`, `hiagentsec`, `hitx`, `hisynth`, `hishift`, `hidistributed`, `hiparse`, and `hihls` in §14–§52) |
 | Delivery phases | 15 (§9), each with an exit criterion |
 | Appendices | 6 (§A–§F), plus this audit and the 2026 addendum |
 
-Every one of the 530 registered passes has a dedicated implementation (`passes.ImplementationFor`). The 20 frontend passes are the frontend itself: lexing, layout and parsing in `internal/syntax`, hygienic macro expansion (`expand.go`), hash-pinned imports (`core/modules.go`), elaboration with implicit arguments by Miller pattern unification (`core/unify.go`), certified refinement checking, enforced effect rows with row polymorphism, grades, QTT, sessions, capabilities, information flow (`core/flow.go`), termination by ranking functions and size change, match coverage (`core/coverage.go`), laws fed to the e-graph (`core/laws.go`), representation hints (`core/repr.go`), the kernel re-check and the interface seal. The §4.4 mid-end runs in the CORE mid-end (`core/midend.go`) and the native backend: bounds-check elimination, in-place updates, last-use release, contract specialization and multi-versioning, effect fusion, capability stripping, arena regions, alias-aware memory forwarding, word representations of data (unbox, sentinel, tag-minimize, packed), SIMD vectorization with BDD-verified lane synthesis, exception joins, system-call output, fences, session channels and the constant-time, flow, allocation, cost, WCET and size checks (`docs/architecture/backend.md`). The domain passes of §13–§52 are dedicated domain implementations under `internal/domains` over a typed view of the program (`domains.View`: the declarations, and per declaration the performed operations of the pass's effects with their arguments evaluated to literals and constructor trees) and over the data-flow graphs of total functions (`domains/dfg`). The registry records each pass's class: a transform adds or rewrites CORE that the kernel re-admits (every domain transform runs before the CORE mid-end, which optimizes the generated code like the program's own), a check rejects the program at the offending source span, an artifact pass lowers to an artifact `--emit` can write after validating it, and a report pass writes the manifest's `domain_reports`; passes still to be migrated record their analysis as a checked artifact. The rule-set pass registry still certifies every entry in document order.
+Every one of the 529 registered passes but two has a dedicated implementation (`passes.ImplementationFor`); `rdma-lower` and `nic-offload` decline on every supported target, for the reasons `docs/reference/pass-classification.md` records. The 20 frontend passes are the frontend itself: lexing, layout and parsing in `internal/syntax`, hygienic macro expansion (`expand.go`), hash-pinned imports (`core/modules.go`), elaboration with implicit arguments by Miller pattern unification (`core/unify.go`), certified refinement checking, enforced effect rows with row polymorphism, grades, QTT, sessions, capabilities, information flow (`core/flow.go`), termination by ranking functions and size change, match coverage (`core/coverage.go`), laws fed to the e-graph (`core/laws.go`), representation hints (`core/repr.go`), the kernel re-check and the interface seal. The §4.4 mid-end runs in the CORE mid-end (`core/midend.go`) and the native backend: bounds-check elimination, in-place updates, last-use release, contract specialization and multi-versioning, effect fusion, capability stripping, arena regions, alias-aware memory forwarding, word representations of data (unbox, sentinel, tag-minimize, packed), SIMD vectorization with BDD-verified lane synthesis, exception joins, system-call output, fences, session channels and the constant-time, flow, allocation, cost, WCET and size checks (`docs/architecture/backend.md`). The domain passes of §13–§52 are dedicated domain implementations under `internal/domains` over a typed view of the program (`domains.View`: the declarations, and per declaration the performed operations of the pass's effects with their arguments evaluated to literals and constructor trees) and over the data-flow graphs of total functions (`domains/dfg`). The registry records each pass's class: a transform adds or rewrites CORE that the kernel re-admits (every domain transform runs before the CORE mid-end, which optimizes the generated code like the program's own), a check rejects the program at the offending source span, an artifact pass lowers to an artifact `--emit` can write after validating it, and a report pass writes the manifest's `domain_reports` (61 transforms, 242 checks, 41 artifact passes and 108 reports). The registry certifies every entry in document order.
 
 Every item requested is present with a mechanism, a trust model, and a verification gate. There are no stubs, no "future work" sections, and no compatibility modes.
 
 
 ## 13. Maximum performance, maximum facts, memory efficiency
 
-This section is the "absolute best across the entire stack" pass. It adds capabilities that directly target binary speed, memory efficiency, and correctness, and it explains how the compiler exploits *more* facts than the earlier design used. Everything here is normative; section 12's audit is updated at the end.
+This section adds capabilities that directly target binary speed, memory efficiency, and correctness, and explains how the compiler exploits the facts the language carries.
 
 ### 13.1 The central insight: our refinements are already a polyhedral model
 
@@ -1069,7 +1122,7 @@ HILANG has no tracing collector, no reference counting, and no implicit reclamat
 |---|---|---|
 | Linear ownership and last-use drop | §1 A5/A13; RustBelt-style ownership model (§16.1) | A `1` token has exactly one last use; the compiler inserts the single deallocation there. No refcount increments or decrements exist. |
 | Region/arena reset | `alloc<Region>` in §3.5 | Whole-region free at the region's linear lifetime end; no per-object finalizers and no remembered sets. |
-| In-place reuse | [FP2 overview](https://www.microsoft.com/en-us/research/blog/fp2-fully-in-place-functional-programming-provides-memory-reuse-for-pure-functional-programs) | When a linear input is consumed, release and reuse are proven from types; `free` followed by `alloc` of the same shape becomes one in-place write. |
+| In-place reuse | [FP2 overview](https://www.microsoft.com/en-us/research/blog/fp2-fully-in-place-functional-programming-provides-memory-reuse-for-pure-functional-programs), [Linearity and Uniqueness: An Entente Cordiale](https://doi.org/10.1007/978-3-030-99336-8_13) | When a unique input (linear, and with no other reference) is consumed, release and reuse are proven from types and the kernel's uniqueness facts; `free` followed by `alloc` of the same shape becomes one in-place write. |
 | Stack allocation | `stack ≤ k` grade (§3.4) | Short-lived values live in stack frames; no heap metadata, no allocation on the hot path. |
 | Explicit free | `alloc<Region>` effect | `free` is a visible linear operation with a proof obligation; nothing is reclaimed implicitly. |
 
@@ -1077,20 +1130,20 @@ New passes:
 
 | Pass | Consumes | Transformation |
 |---|---|---|
-| `linear-drop-insert` | last-use analysis on `1` tokens | Inserts the unique deterministic deallocation at each last use |
+| `linear-drop-insert` | last-use analysis on unique `1` tokens | Inserts the deterministic deallocation at each last use of a unique value |
 | `region-reset-place` | region lifetimes | Places one reset per region; proves no live reference survives it |
-| `fp2-inplace` | linear consumption + purity | Converts functional updates to in-place writes with observational-equivalence proofs |
+| `fp2-inplace` | unique linear consumption + purity | Converts functional updates of unique values to in-place writes with observational-equivalence proofs |
 | `footprint-grade` | stack + region grades | Adds `Footprint ≤ bytes` to the manifest and rejects programs exceeding it |
 
-The old `rc<Perceus>`, `frame-reuse-bound`, `gc<Immix>`, and `immix-select` mechanisms were removed: automatic reclamation is not part of the language.
+Automatic reclamation (reference counting, tracing collection) is not part of the language.
 
 ### 13.3 Data layout as a first-class, profiled, provable choice
 
 Data layout research ([cache-conscious structure layout, PLDI 1999](https://ftp.cs.wisc.edu/wwt/pldi99_cache_layout.pdf), [cache-conscious data placement, ASPLOS 1998](http://sites.cs.ucsb.edu/~ckrintz/papers/ASPLOS-98-CCDP.pdf), [PMU-guided structure layout](https://www.sciencedirect.com/science/article/abs/pii/S1007021411700220), [annotation-guided AoS-to-SoA (2025)](https://arxiv.org/html/2502.16517v1), [region-based selective copying, PACT 2009](https://www.computer.org/csdl/proceedings-article/pact/2009/3771a338/12OmNwoPtnl)) becomes a type-level optimization in HILANG:
 
 ```text
-@[layout(soa), hot_fields(x, y), align(64), prefetch(stride = 64)]
-data Particle where
+@[layout(soa), hot_fields(x, y)]
+structure Particle where
   x : {v : Float | finite v}
   y : {v : Float | finite v}
   payload : 1 Blob
@@ -1108,7 +1161,7 @@ All layout changes are followed by `ReflCert` re-validation and by re-running `r
 
 On HILANG every pass of this section is a CORE rewrite the kernel re-admits (`internal/domains/datalayout`, `internal/domains/linmem`):
 
-* `footprint-grade` bounds the arena bytes of every function (constant-length arrays, boxed constructors, callees; a recursion that allocates on each call, a run-time length or a copying update is unbounded) and rejects a `@[footprint(n)]` function above n bytes.
+* `footprint-grade` bounds the arena bytes of every function (constant-length arrays, boxed constructors, callees; a recursion that allocates on each call, a run-time length or a copying update is unbounded) and rejects a `@[footprint(n)]` function above n bytes; its byte model (constructor sizes, non-allocating builtins and operations) is the allocation bound's (specification §2.3, RESOURCE-CONTRACT).
 * `field-hotness` reorders a structure's fields so the `@[hot_fields(…)]` come first; `aos-to-soa` turns `Array S` of a `@[layout(soa)]` structure into one array per field, unpacking the columns into the parameters of functions whose every use is a direct call; `tagged-repr` gives a `@[layout(tagged)]` type the cheapest proved word representation.
 * `prefetch-place` reads a `@[prefetch]` function as a loop: a parameter every self-call advances by a constant is an induction variable, one passed unchanged is invariant. A read `array_get A e` of an invariant array gets `array_prefetch A e′` before it, e′ being the index d iterations ahead, when e is a gather (it reads another invariant array at an affine index; the prefetch's own read is guarded in bounds and its divisors positive) or a stride of at least one cache line. The prefetched index uses wrapping arithmetic, and `array_prefetch` never faults, so nothing traps that did not before. d is 300 cycles over the estimated cycles of one iteration (4 ≤ d ≤ 64), at most 32 KiB ahead for a stride; `@[prefetch(d)]` fixes it. The model is fitted to measurements on x86-64 (one core, 128–256 MiB arrays): a gather saved 17–19% at d ≥ 16; a stride of one line gained 7–9%, 512 bytes 3–4%, a page 3% at 32 KiB ahead and lost 3.5% at 128 KiB; strides inside a line lost (55% at stride 1), so they get no prefetch and the pass records why. The backend emits `prefetcht0` (x86-64), `PRFM PLDL1KEEP` (AArch64), `prefetch.r` with Zicbop (RISC-V), nothing on Wasm and eBPF (`docs/architecture/backend.md`).
 * `numa-place` binds, for a `@[numa(node)]` function (node 0–63), each region it creates, or its own allocations when it creates none, with `numa_bind node bytes` at the start: bytes is the scope's footprint bound, and on Linux the backend calls `mbind` (`MPOL_PREFERRED`, `MPOL_MF_MOVE`) on the pages from the arena pointer to that many bytes past it. A scope with no static footprint is rejected. Placement changes no value; a machine without the node keeps the pages where they are; other targets place nothing.
@@ -1136,7 +1189,7 @@ New effects and capabilities:
 ```text
 effect IoUring(Ring)  { submit : Sqe -> 1 Ring; reap : 1 Ring -> Cqe }
 effect Rdma(QP)       { post_recv, post_send, poll_cq : ... }
-effect KernelBypass   { ... }   -- requires cap<HUGEPAGE|PCIe|IOVA>
+effect KernelBypass   { ... }   -- requires cap<HUGEPAGE>, cap<PCIe>, cap<IOVA>
 ```
 
 Because buffers are linear, submission and completion transfer ownership; the compiler *proves* that no intermediate copy exists and that a buffer is not reused before completion. Session types (§3.2) describe the wire protocol, so a receive can only be issued in a state where the peer is allowed to send. New passes:
@@ -1168,7 +1221,7 @@ Recent work on verified agentic code generation — [ExVerus: proof repair via c
 | `cegis-loop` | Synthesizes a candidate against a `Spec` (a HILANG predicate over inputs and output) by counterexample-guided inductive synthesis: the predicate is checked on a bounded input box, each counterexample refines the example set, until the candidate satisfies the spec or the budget ends |
 | `joint-proof-plan` | Checks a `Plan` of HILANG functions (code sketch and invariant together): the invariant must hold initially and be preserved by every step on a bounded box, so a plan whose proof is impossible is rejected with the counterexample before any code is written |
 | `rule-evolve` | Admits a `@[learned]` rule only as a kernel-proved theorem whose hypotheses are satisfiable; a rule without a proof, or one that holds only vacuously, is rejected |
-| `verina-suite` | Reports the verified-generation rate of the module's synthesis problems: how many candidates the kernel admits, next to their sizes |
+| `verina-suite` | Reports the module's Verina-format tasks (`@[verina]` functions: contracts as specification, body as implementation, kernel certificates as proof) and the rate the kernel verified; synthesized programs never count |
 
 This closes the loop: the same facts that make binaries fast also make agent-generated code correct, and failed correctness attempts produce counterexamples that feed back into faster convergence.
 
@@ -1185,10 +1238,6 @@ This closes the loop: the same facts that make binaries fast also make agent-gen
 | `Reliability ≤ …` | From §11.3: retry/timeout/partial-failure budgets |
 
 All grades are included in `.note.hilang.manifest` and in the LSP hover surface, so an agent can see the exact memory/speed/correctness envelope of any function before editing it.
-
-### 13.9 Audit update
-
-The coverage audit in §12 is amended: the mid-end pass inventory grows from 43 to **61 passes** (§4.4 plus §13.1–§13.7), the research foundation gains the 2024–2026 sources above, and the "nothing deferred" inventory gains `POLY` dialect, `hybolt`, frame-limited reuse, zero-copy I/O effects, hardware-safety grades, and the CEGIS/proof-repair loop. No capability from the original request was removed.
 
 
 ## 14. Cross-language idea synthesis
@@ -1234,9 +1283,9 @@ instance copyable T                  -- asserts ω multiplicity with law proof
 comptime { let tbl = build_table(); emit tbl }
 
 -- deny capabilities from Pony, mapped to multiplicities
-(r : iso cap<R,W>)                   -- transfer-only
-(r : val cap<R>)                     -- immutable, shareable
-(r : box cap<R>)                     -- readable, shareable
+(1 r : cap<Dev, R|W, iso>)           -- unique, transfer-only
+(r : cap<Dev, R, val>)               -- immutable, shareable
+(r : cap<Dev, R, box>)               -- readable, shareable
 
 -- Roc-style effect arrow sugar and platform boundary
 f : A => B        -- sugar for A -{platform effects | e}-> B
@@ -1272,10 +1321,6 @@ component export "metrics" { fn observe : Metric -> {} }
 `hicomponent` is added to the toolchain as the component-export/binding generator.
 
 On HILANG generational references are the library `std::genref`: a generation table (`generations n`, an `Array Int`) holds a generation per slot, `genRef g s` is a `GenRef` of slot s at its current generation (its epoch), `genFree g s` increments the slot's generation, and `genGet g vals r` reads `vals` at r's slot through `generation_check`, which traps with exit status 79 (choices.md C2) when the slot's generation is no longer r's epoch: a stale alias never reads the slot's new occupant. `generational-ref` proves epoch monotonicity — `genFree` is the only write of a table and adds one with checked arithmetic, so a generation never wraps back, and a function that writes an array it also uses as a table is rejected at the write — and removes the check of every `genGet g vals r` whose r was bound by `genRef g s` to the same table variable g (tables are values, so no free can lie between); every other read keeps its one bounded check.
-
-### 14.4 Audit update
-
-The mid-end pass inventory grows from 61 to **72 passes** (§4.4 + §13 + §14.3). Research sources gain the 2025–2026 survey links above. The "nothing deferred" inventory gains borrow checking, deny capabilities, staged comptime evaluation, multi-method coherence, SIMD builtins, platform boundaries, generational references, region transfer, opaque refinements, self-optimizing JIT, and component export.
 
 
 ## 15. Further cutting-edge concepts and stack-wide ideas
@@ -1383,8 +1428,6 @@ As forward-looking but fully specified capabilities: `effect prob<Dist>` makes s
 | `crdt-law-check` | CRDT law set | SMT-proves convergence laws |
 | `quantum-linear-check` | `quantum<Qubit>` | Enforces no-cloning via QTT multiplicities: `std::quantum` gates are typed `h : 1 Qubit -> Qubit`, a result that consumed a linear qubit is linear, so a cloned qubit is a QTT error; the check also rejects a qubit dropped without measurement |
 
-`higrad` is added as the AD exploration/visualization tool (12 tools total). The mid-end pass inventory grows from 72 to **84 passes**. Research sources gain the 2020–2026 results above; the "nothing deferred" inventory gains gradual blame, fusion, self-adjusting incrementalism, AD, formal memory models, SFI, heterogeneous/distributed targets, CRDT laws, and probabilistic/quantum effects.
-
 
 ## 16. Formal foundations, resource analysis, and semantic tooling
 
@@ -1414,7 +1457,7 @@ HILANG already emits `ReflCert` (§4.5) and manifests (§5.2); we now make them 
 
 [Cubical Agda (JFP 2019)](https://www.cambridge.org/core/journals/journal-of-functional-programming/article/cubical-agda-a-dependently-typed-programming-language-with-univalence-and-higher-inductive-types/839F14B5227969B039D7B57AA8272C6B) and [HITs in cubical computational type theory (PACMPL 2019)](https://dl.acm.org/doi/10.1145/3290314) make quotienting and equivalence-preserving reasoning computable.
 
-Adoption: add `I` (interval) and `Path A x y` to Core, univalence as a theorem for `Type`, and user-declared HITs for quotients (e.g., quotient a `Vect` by permutation). This matters for agent-generated code because many desired properties ("sorted up to permutation", "same multiset") are quotient properties; previously agents had to encode them manually. `cubical-check` validates HIT constructors and path abstractions; all proofs remain erasable.
+Adoption: quotients, because many properties agents need ("sorted up to permutation", "same multiset") are quotient properties. On HILANG a function marked `@[quotient(rel)]` is a function on the quotient of its Int parameters by `rel`; `cubical-check` decides with the Omega test that `rel` is reflexive and symmetric and that the function respects it, and rejects a relation or function outside linear arithmetic. Core has no interval type, path type or univalence.
 
 ### 16.4 Normalization by evaluation for fast dependent checking
 
@@ -1473,8 +1516,6 @@ The [K framework (Chen & Roșu)](https://fsl.cs.illinois.edu/publications/chen-r
 | `lens-law-check` | `std::lens` values | Checks the get–put, put–get and put–put laws of every `Lens` exhaustively over a finite model of its types; a violated law is rejected with the counterexample |
 | `reversible-check` | `@[reversible]` function pairs | Checks every `@[reversible(inverse)]` function: on every state of a finite model of its type, the inverse undoes it and it undoes the inverse; a failing state is rejected at the function |
 
-`hisem` is added as the semantics/oracle tool (13 tools total). The mid-end pass inventory grows from 84 to **97 passes**. Research sources gain the foundational results above; the "nothing deferred" inventory gains separation logic, PCC/TAL, cubical quotients, NbE, AARA inference, abstract interpretation, symbolic execution, persistent memory, executable semantics, structural rows, path-dependent types, optics, and reversible computation.
-
 
 ## 17. Verifiable computation, concurrency alternatives, and domain-specific compilation
 
@@ -1496,7 +1537,7 @@ Adoption: `effect parallel<Disjoint>` requires proof that spawned computations t
 
 [Resource-aware session types for digital contracts (CSF 2021 / CMU thesis)](https://www.cs.cmu.edu/~fp/papers/csf21.pdf) add work/span bounds to sessions; [Formalizing a Consensus Protocol using Dependent Session Types](https://zsisco.net/papers/dusty.pdf) shows consensus can be typed.
 
-Adoption: session endpoints carry `Time`/`Cost` grades (§C), and `consensus<Protocol>` is a declared effect with a proved safety/liveness contract. Agents writing distributed code get statically checked quorum behavior; `consensus-check` verifies the protocol refinements against the endpoint traces.
+Adoption: session endpoints carry `Time`/`Cost` grades (§C), and `consensus<Protocol>` is a declared effect with a proved safety/liveness contract. Agents writing distributed code get statically checked quorum behavior; the §50.2 passes (`fault-model-typecheck`, `state-machine-safety`, `liveness-proof`) model-check the program's own replicated state machine under its declared fault model.
 
 ### 17.4 Typed web/database and hardware construction languages
 
@@ -1536,7 +1577,6 @@ Freer-monad and extensible-effect libraries (Kiselyov et al.; Odersky–Brachya 
 | `stm-lower` | `stm<T>` + conflict proofs | Inserts read/write sets or selects HTM/single-thread path |
 | `deterministic-parallel-check` | `parallel<Disjoint>` | Proves disjointness/commutativity of spawned effects |
 | `mpst-check` | global protocol + endpoints | Verifies projection and local traces |
-| `consensus-check` | `consensus<Protocol>` refinements | Proves safety/liveness contracts |
 | `query-typecheck` | `query<Schema>` | Proves schema correctness and result refinements |
 | `hw-lower` | `hw<Clk,Rst>` + target hw | Emits RTL structures with area/timing grades |
 | `zk-circuit-lower` | `zk<Proof>` + Core | Compiles to arithmetic circuits with proof metadata |
@@ -1547,8 +1587,6 @@ Freer-monad and extensible-effect libraries (Kiselyov et al.; Odersky–Brachya 
 | `asset-linear-check` | linear asset tokens | Proves conservation / no double-spend |
 
 The circuits and protocols are ordinary total functions, read through their data-flow graphs: `@[zk]` over Int (parameters private, result public; `+ − ×` and the `std::field` operations over F_p, p = 2⁶¹ − 1, are circuit operations), `@[ivc(n, s₁, …, s_k)]` for the step of a k-th order recurrence folded n times from s, `@[fhe]` or `@[fhe(η, ρ)]` over Bool, `@[mpc(n)]` over Int for n parties, and `@[hw]` over Int for `hw-lower`. Each artifact is validated against the function's own evaluation and written by `--emit r1cs|plonk|ivc|fhe|mpc|verilog`.
-
-`hizk` is added as the proof-cost exploration tool (14 tools total). The mid-end pass inventory grows from 97 to **109 passes**. Research sources gain the 2019–2026 results above; the "nothing deferred" inventory gains STM, deterministic parallelism, multiparty/consensus/resource-aware sessions, typed queries, hardware construction, zk/IVC verifiable computation, FHE/MPC, and resource-aware ledgers.
 
 
 ## 18. Reactive time, numerical correctness, speculation safety, and ML-assisted compilation
@@ -1581,7 +1619,7 @@ Surface: `∀ a. T` writes a polymorphic type (`(f : ∀ a. a -> a)` is a rank-2
 
 ### 18.5 Guarded recursion and coinduction
 
-[Guarded dependent type theory with coinductive types (TYPES 2015)](https://cs.ioc.ee/types15/abstracts-book/contrib13.pdf) addresses productive infinite structures. HILANG adds `coinductive Stream` and `guarded` corecursion: a recursive definition is accepted only when every recursive call is beneath a constructor (guardedness), checked by `guard-check`. This gives agents productive reactive streams and infinite protocols with termination-like guarantees, complementing `termination_by` for finite recursion.
+[Guarded dependent type theory with coinductive types (TYPES 2015)](https://cs.ioc.ee/types15/abstracts-book/contrib13.pdf) addresses productive infinite structures. HILANG marks corecursive definitions `@[corecursive]` (data whose tails are thunks, such as `SCons : Int -> (Unit -> Seq) -> Seq`): `guard-check` accepts the group only when every reference to it is beneath a constructor, never forced (guardedness). This gives agents productive reactive streams and infinite protocols with termination-like guarantees, complementing `termination_by` for finite recursion.
 
 ### 18.6 Speculative execution side-channel safety
 
@@ -1615,8 +1653,6 @@ As a second independent proof checker, we add an [Isabelle/HOL](https://isabelle
 | `gradual-verify` | contracts | Reports which contracts the kernel proved statically and which are checked by monitors at the program boundary |
 | `isabelle-export` | theorems + definitions | Translates the module's theorems and the definitions they use into Isabelle/HOL theories (`--emit isabelle`) |
 | `energy-grade` | `std::embedded` tasks | Reports each task's energy bound |
-
-`hisync` is added as the timing/scheduling exploration tool (15 tools total). The mid-end pass inventory grows from 109 to **121 passes**. Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains synchronous/reactive time, intermittent computing, rigorous floating point, higher-rank typing, guarded coinduction, speculative side-channel safety, ML-assisted-but-verified optimization, gradual verification, and an independent Isabelle proof backend.
 
 
 ## 19. Locality, shape, temporal properties, failure semantics, and runtime assurance
@@ -1677,8 +1713,6 @@ An assurance shield is a synthesized runtime monitor that blocks unsafe actions 
 On HILANG these passes read typed programs, not strings. Properties are `std::temporal` `Formula e` constructor trees over one of the program's own data types (its constructors without arguments are the alphabet), stated with `perform property(name, f)` under the effect `Temporal<e>`; runs are `List e`. `ltl-monitor-gen` and `shield-gen` add `name_monitor (s : Int) (e : E) : Int` and `name_shield (s : Int) (e : E) : Bool` to the module (kernel re-admitted); `monitorability-check` and `shield-verify` reject at the formula. Shapes are inferred from the program's matrix code: `matrix_new r c` with literal, constant or Int-parameter dimensions, `matrix_mul`, `matrix_add`, `matrix_transpose` and the `std::shape` reductions; `size-type-infer` rejects a product or sum whose dimensions cannot agree, or a constant index outside a constant dimension, at the operation, and `rank-infer` replaces `reduceAxis k m` with a constant axis by the loop nest `sumCols`/`sumRows`. `logical-region-split` proves the `std::shape` `Partition`s disjoint tilings, `locality-infer` reports placements. `supervisor-lower` adds each `std::resilience` `Supervisor`'s restart policy (`s_restarts s_escalates s_inWindow`), `qos-monitor-gen` the QoS monitor (`d_qosWithin d_qosAlarm`); `dsu-check` checks every `@[upgrade(old)]` function against old's type and rejects an update point (`perform upgrade(())`) reachable from old; `approx-error-verify` composes the stages exactly in parts per million.
 
 
-`himon` is added as the monitor/shield exploration tool (16 tools total). The mid-end pass inventory grows from 121 to **133 passes**. Research sources gain the 2011–2026 results above; the "nothing deferred" inventory gains locality/logical regions, shape/rank-dependent arrays, temporal monitoring, actor supervision and live upgrade, approximate computing with quality grades, and assurance shields.
-
 
 ## 20. Supply chain integrity, additional targets, core transformations, and specialized assurance
 
@@ -1728,7 +1762,7 @@ To test failure paths without weakening totality: `effect inject<Fault>` with `F
 
 ### 20.8 New passes, tool, and audit update
 
-On HILANG the typed lowering is the compiler's own: effects are lowered by evidence passing (choices.md C8) and closures by defunctionalization in CORE, so no separate CPS or closure IR is built (a CPS IR would allocate a continuation per call where evidence passing resolves the clause at compile time). `anf-convert` re-admits its A-normal form through the kernel; `cps-convert`, `closure-convert` and `defunctionalize` certify the compiler's lowering of the module and run its entry through the lowered chain against its CORE. The other passes read declarations: `@[diverse(n)]` asks for variants, `@[wasm]` and `@[ebpf]` for the virtual targets' images, `@[provenance]` and `@[material("std::m", "digest")]` for the provenance statement and its pinned library digests, `@[crypto(spec)]` with `@[secret(x)]` for the crypto mode, and the library structures `std::replay::Recording` (inputs and a failure predicate) and `std::privacy::Budget` (records, releases with their queries, sensitivities and ε, and the budget) for replay minimization and privacy accounting.
+On HILANG the typed lowering is the compiler's own: effects are lowered by evidence passing (choices.md C17) and closures by defunctionalization in CORE, so no separate CPS or closure IR is built (a CPS IR would allocate a continuation per call where evidence passing resolves the clause at compile time). `anf-convert` re-admits its A-normal form through the kernel; `cps-convert`, `closure-convert` and `defunctionalize` certify the compiler's lowering of the module and run its entry through the lowered chain against its CORE. The other passes read declarations: `@[diverse(n)]` asks for variants, `@[wasm]` and `@[ebpf]` for the virtual targets' images, `@[provenance]` and `@[material("std::m", "digest")]` for the provenance statement and its pinned library digests, `@[crypto(spec)]` with `@[secret(x)]` for the crypto mode, and the library structures `std::replay::Recording` (inputs and a failure predicate) and `std::privacy::Budget` (records, releases with their queries, sensitivities and ε, and the budget) for replay minimization and privacy accounting.
 
 | Pass | Consumes | Transformation |
 |---|---|---|
@@ -1738,14 +1772,12 @@ On HILANG the typed lowering is the compiler's own: effects are lowered by evide
 | `ebpf-lower` | `@[ebpf]` module | Compiles the module for eBPF twice (byte-identical) and performs the kernel verifier's structural and data-flow checks: defined opcodes and registers, r10 never written, jumps and calls inside the program, every register written before it is read, r0 set at every exit, stack accesses within 512 bytes; loops are bounded because the code is total (`--emit ebpf`) |
 | `record-replay-instrument` | `std::replay` recordings | Replays each recorded failing run twice (deterministic), minimizes it to a 1-minimal reproducer with ddmin, and adds `<recording>_reproducer` to the module |
 | `anf-convert` | effectful functions | Names every effectful operand (the order of effect-free operands is unobservable), checks the result is in A-normal form, and has the kernel re-admit the module |
-| `cps-convert` | handlers + entry | Certifies the compiler's effect lowering (evidence passing, choices.md C8) from the entry: no handle or resume remains, every remaining perform is a native operation; reports the specialized functions and the continuations non-tail-resumptive clauses need |
+| `cps-convert` | handlers + entry | Certifies the compiler's effect lowering (evidence passing, choices.md C17) from the entry: no handle or resume remains, every remaining perform is a native operation; reports the specialized functions and the continuations non-tail-resumptive clauses need |
 | `closure-convert` | higher-order code | Certifies the compiler's closure conversion: every λ becomes a constructor capturing exactly its free run-time variables (space-safe), linear captures reported |
 | `defunctionalize` | closures | Certifies the compiler's defunctionalization: the output is first order, each apply function dispatches over its closure constructors, and the entry run through the lowered chain on the backend's interpreter computes what its CORE computes |
 | `variant-gen` | `@[diverse(n)]` functions | Adds n variants of the function with the operands of commutative operations exchanged, each with a theorem `f_vk_equiv` stating it equals f, proved by the kernel |
 | `crypto-verify` | `@[crypto]` + `@[secret]` functions | Rejects a secret-dependent branch, array index, variable-time division or call to a non-crypto function, and with `@[crypto(spec)]` requires a kernel-proved theorem equating the function with its reference implementation |
 | `dp-sensitivity-check` | `std::privacy` budgets | Composes the releases' ε sequentially against the budget and checks each declared L1 sensitivity by evaluating the query on every neighbouring dataset; reports the Laplace scales |
-
-`hiprov` is added as the provenance inspection tool (17 tools total). The mid-end pass inventory grows from 133 to **145 passes**. Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains SLSA/Sigstore provenance, Wasm/eBPF targets, typed ANF/CPS/closure/defunctionalization lowering, software diversity, verified cryptography, differential-privacy types, and fault-injection effects.
 
 
 ## 21. Structured concurrency, model-code agreement, CFI, and typed tables
@@ -1792,8 +1824,6 @@ Adoption: `effect table<Schema>` where `Schema` is a row of named columns with r
 | `table-schema-infer` | table literals/ops | Infers refined column schemas |
 | `table-op-typecheck` | table operations | Proves precise output schemas for all relational ops |
 | `dataframe-fuse` | table pipelines | Rewrites `sumBy`/`project` of a `select` into the one-pass `selectSumBy`/`selectProject` that std::table proves equal (transform) |
-
-`himodel` is added as the TLA+/model-checking tool (18 tools total). The mid-end pass inventory grows from 145 to **157 passes**. Research sources gain the 2014–2026 results above; the "nothing deferred" inventory gains structured task trees with graded cancellation, TLA+ model-code agreement, proof-derived CFI, and typed tables/dataframes.
 
 
 ## 22. Secure compilation, verified formats, declarative solving, rewriting, and verified drivers
@@ -1845,8 +1875,6 @@ Adoption: `effect driver<Device>` requires a `cap<MMIO>` plus a device-protocol 
 | `device-protocol-check` | `std::driver` device + accesses | Checks the driver's MMIO accesses against the device's register protocol (a state machine); an access the current state does not accept is rejected at the access |
 | `driver-verify` | `std::driver` driver | Checks every access stays inside the device's register window and that the driver leaves the device in its goal state |
 
-`hisecure` is added as the secure-compilation proof exploration tool (19 tools total). The mid-end pass inventory grows from 157 to **169 passes**. Research sources gain the 1994–2026 results above; the "nothing deferred" inventory gains secure compilation/full abstraction, verified binary formats, functional-logic constraint solving, rewriting-logic declarations, and verified device drivers.
-
 
 ## 23. Backend algorithms, causal programming, and certified neural components
 
@@ -1895,8 +1923,6 @@ As implemented, networks are `std::nn` code (`Dense`/`Relu` layers over Ints in 
 | `nn-cert-emit` | verification proof | Emits certificate into the manifest |
 | `rl-suggest-validate` | `std::codegen` `SchedPolicy` | Validates a learned scheduling policy's suggestions against the dependences and the cost model |
 
-`hinet` is added as the neural-verification tool (20 tools total). The mid-end pass inventory grows from 169 to **181 passes**. Research sources gain the 2006–2026 results above; the "nothing deferred" inventory gains PBQP/joint allocation, massively parallel linking, causal/counterfactual programming, and certified neural components.
-
 
 ## 24. Sealed-world systems, bootstrapping, feature variability, and verified concurrency
 
@@ -1942,8 +1968,6 @@ Adoption: `concurrent-opt-verify` extends translation validation (§4.5) to our 
 | `concurrent-opt-verify` | concurrent effects + passes | Validates rewrites under weak memory |
 | `weak-mem-refine` | reorderings + memory model | Proves allowed reorderings |
 | `stateless-model-check` | interleavings | DPOR-pruned exploration in `hitest` |
-
-`hiboot` is added as the bootstrap-chain tool (21 tools total). The mid-end pass inventory grows from 181 to **193 passes**. Research sources gain the 2008–2026 results above; the "nothing deferred" inventory gains unikernel sealed worlds, full-source bootstrapping, type-safe feature variability, and verified concurrent compilation.
 
 
 ## 25. Data-centric execution, verified dataflow, metamorphic testing, and sparse tensors
@@ -1993,8 +2017,6 @@ Adoption: `SparseTensor<Index, Format, T>` extends `Array<Shape,T>` (§19.2) wit
 
 On HILANG these passes read typed specifications, not strings: a program declares a constant `std::pim` `PimProgram` (`perform offload(p)`), a `std::dataflow` `Dataflow` (`perform run(d)`), or constant `std::sparse` matrices (parameterless total functions of type `SparseTensor Coord fmt Int`). `pim-place` partitions kernels between host and memory exactly by data movement, `pim-codegen` (`--emit pim`) writes both sides with explicit transfers, `pim-verify` replays the split against the original by version tracking, and `transfer-budget-check` rejects a split over its budget. `progress-verify` proves pointstamp progress (every cycle passes a feedback edge that advances time), `dataflow-linear-check` that each differential update is consumed once, and `incremental-grade` reports the work saved across iterations. `sparse-format-check` proves the format invariants (no duplicate or negative coordinates), `sparse-composition` and `density-grade` report on the constant matrices, `metamorphic-check` runs each `@[metamorphic(…)]` relation through the CORE evaluator, and `sparse-lower` compiles matrix operations of a `Csr` tensor to compressed-row loops over a `CsrMatrix` built once where the tensor is bound.
 
-`hipim` is added as the near-data placement exploration tool (22 tools total). The mid-end pass inventory grows from 193 to **205 passes**. Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains PIM placement, verified incremental dataflow, metamorphic compiler testing, and sparse tensor compilation.
-
 
 ## 26. Tiered memory, safety-critical qualification, and trustworthy optimized debugging
 
@@ -2037,8 +2059,6 @@ Adoption: debug metadata is part of the translation-validation chain: `debug-ref
 
 On HILANG these passes read the operations of std's `Tier`, `Qual` and `Debug` effects (`std::debuginfo` declares `Debug` and its `SourceLoc` values) as typed traces: `tier-place`, `tier-migrate` and `tier-grade` place objects across the declared tiers per phase, insert migrations at phases where nothing is borrowed, and grade latency and migration cost, which `tier-budget-check` holds to the declared budget; `tool-error-analysis` classifies components by ISO 26262-8 tool impact and detection, `validation-suite-gen` (`--emit validation-suite`) generates metamorphic validation programs run against a reference evaluator, `qualification-evidence` (`--emit qualification`) hash-chains the evidence and `cert-check` verifies the chain; `debug-refine` carries source locations through the recorded optimization steps, `debug-verify` checks the final line table and optimized-away certificates, `ghost-state-emit` (`--emit dap-ghosts`) writes ghost variables for DAP, and `optimized-debug-check` measures stepping quality.
 
-`hicert` is added as the qualification-evidence tool (23 tools total). The mid-end pass inventory grows from 205 to **217 passes**. Research sources gain the 2011–2026 results above; the "nothing deferred" inventory gains CXL tier-directed placement, safety-critical tool qualification, and faithful debugging of optimized binaries.
-
 
 ## 27. Agent-oriented programming and typed LLM interaction
 
@@ -2075,8 +2095,6 @@ Adoption: `effect llm<Schema>` is a declared effect whose operations are `genera
 
 On HILANG the agent is `std::bdi` data under the effect `BDI` (literals `Is p`/`IsNot p`, `AllOf`/`AnyOf` refinements, `Plan`, `Shield`, `Dialog`, `Message`) and the model interaction `std::llm` data under `LLM` (`Schema` with `Bounded`, `Choice`, `Text n`, `AnyText` fields and `Below`/`AtMost`/`Equal` constraints; `Template` with `Say`, `TextHole`, `IntHole` parts filled by `TextArg`/`IntArg`; `Guard` and `Proposal`). The checks reject at the clause, plan, message, schema or fill. `constrained-decode-lower` writes the schemas' GBNF grammars (`--emit llm-grammar`, text as printable ASCII, one byte per character, so `Text n` bounds bytes), validated against the decoding mask and each schema's witness; `output-verify` adds a validator `S_valid` per schema (kernel re-admitted) and requires it to accept every recorded output; `llm-shield-check` adds `d_shield (verb : String) (amount : Int) : Bool` and checks it decides every proposal as the guards do.
 
-
-`hiagent` is added as the agent/LLM interaction exploration tool (24 tools total). The mid-end pass inventory grows from 217 to **229 passes**. Research sources gain the 2018–2026 results above; the "nothing deferred" inventory gains BDI agent mental states and typed, verified LLM interaction.
 
 
 ## 28. Verified in-network computation, certified mechanisms, and proof-aware repositories
@@ -2120,8 +2138,6 @@ Adoption: `hils` maintains a **proof-aware repository graph** whose nodes are mo
 
 On HILANG a pipeline is a `std::p4` `Pipeline` value (`perform install(p)`): parsers of states extracting one integer field and selecting the next state, exact-match tables of actions built from `SetField`, `Forward`, `Drop`, `Count`, `Recirculate`, registers, policies and a recirculation bound. The four checks explore the packet space the constants induce (every register state reachable for `stateful-packet-verify` and `whole-switch-verify`) and reject at the parser or the violated policy. `hic --emit p4` compiles a pipeline whose whole-switch theorem holds to P4₁₆ for v1model, validated by `p4test` when installed and otherwise structurally (balanced blocks, transitions to declared states, declared actions and tables, one main). A mechanism is a `std::mech` `Mechanism` whose `allocate : List Int -> List Bool` and `PayBy` payment are HILANG functions the passes evaluate on every bid profile of the grid: `ic-refinement-check` proves truthfulness and individual rationality, `monotonicity-infer` monotonicity, `tie-break-verify` the declared `TieBreak`, and `payment-synth` adds `d_payment` (`std::mech.criticalPayment` on the grid), checked against the critical values on every profile.
 
-`hirepo` is added as the proof-aware repository exploration tool (25 tools total). The mid-end pass inventory grows from 229 to **241 passes**. Research sources gain the 2018–2026 results above; the "nothing deferred" inventory gains verified in-network pipelines, certified economic mechanisms, and repository-scale proof-aware agent tooling.
-
 
 ## 29. Normative institutions and QoS-aware edge placement
 
@@ -2158,8 +2174,6 @@ Adoption: `effect edge<Topology>` declares device/fog/cloud nodes, links with `L
 
 On HILANG an institution is a `std::norms` `Institution` (roles, `Assignment`s, `Mission`s, `Norm`s with `May`, `MustNot`, `Must deadline`, `Precedence`, `Sanction`s) established with `perform establish(i)` and the agents' acts with `perform does(a)`; the checks reject at the offending norm, mission or assignment, and `sanction-lower` adds `d_penalty` and `d_onTime` (kernel re-admitted). A placement program is a `std::edge` `Topology` (`perform deploy(t)`), `Service`s with optional pin and deadline, and a `Replication` history; `edge-place`, `energy-place` and `failover-plan` are written by `--emit edge-placement`, `energy-placement` and `failover-plan`, each re-checked for feasibility before it is written.
 
-
-`hideploy` is added as the placement/norm exploration tool (26 tools total). The mid-end pass inventory grows from 241 to **253 passes**. Research sources gain the 2002–2026 results above; the "nothing deferred" inventory gains normative institutions with deontic lifecycle proofs and QoS-aware edge/fog placement with failover.
 
 
 ## 30. Bitememporal data, energy-aware scheduling, and verified deterministic reclamation
@@ -2203,8 +2217,6 @@ There is no collector to verify: axiom A13 removes GC, RC, finalizers, write bar
 
 On HILANG `phase-extract`, `phase-schedule`, `slo-budget` and `energy-grade` read a pipeline function marked `@[slo(µs)]`: its phases are the calls of `@[phase(kilocycles)]` functions in its body, ordered by the data flow through its let bindings, scheduled on the cores of the program's `std::energy` `Platform`; `slo-budget` rejects the pipeline when no assignment meets the SLO.
 
-The mid-end pass inventory grows from 253 to **264 passes** (§13.2 now has four deterministic-reclamation passes instead of five GC/RC passes). Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains energy- and phase-aware scheduling, bitemporal refined data with semantics-preserving query compilation, and verified deterministic reclamation with **no garbage collection and no reference counting**.
-
 
 ## 31. Verifier-grounded neural proof search and content-addressed formal artifacts
 
@@ -2238,8 +2250,6 @@ Adoption: a HILANG declaration artifact is a content-addressed atom containing s
 | `zk-cert-check` | certificates | Binds every certificate to its own obligation's goal digest and reports the trust boundary of its checker |
 | `proof-compress-verify` | found proofs | Accepts a smaller proof only after the kernel re-checks it |
 | `provenance-safe-reuse` | proof dependencies | Classifies what each proof reuses: proved here, imported, a definition, or assumed |
-
-`hiproof` and `himath` are added as proof-search and formal-library tools (28 tools total). The mid-end pass inventory grows from 264 to **276 passes**. Research sources gain the 2019–2026 results above; the "nothing deferred" inventory gains verifier-grounded neural proof search, content-addressed proof atoms, independent kernel rechecking, taint-aware reuse, and succinct checking certificates with explicit trust boundaries.
 
 
 ## 32. Typed federated learning and fault-tolerant quantum compilation
@@ -2280,8 +2290,6 @@ Adoption: `effect qec<Code>` extends `quantum<Qubit>` (§15.8) with `[[n,k,d]]` 
 | `decoder-interface-check` | decoder feedback | Types real-time quantum/classical loop |
 | `surface-map` | syndrome circuits + target | Dependency-aware mapping/routing |
 | `qft-resource-grade` | FT program | Computes qubit/ancilla/latency/bandwidth grades |
-
-`hifed` and `hiftqc` are added as federated-learning and FTQC exploration tools (30 tools total). The mid-end pass inventory grows from 276 to **292 passes**. Research sources gain the 2019–2026 results above; the "nothing deferred" inventory gains typed federated rounds with DP/SecAgg/verifiable aggregation and proof-carrying fault-tolerant quantum compilation with typed syndromes, Pauli frames, magic states, and decoder feedback.
 
 
 ## 33. Competitive-ratio types, typed erasure-coded storage, and language-integrated provenance
@@ -2330,8 +2338,6 @@ Adoption: `effect lineage<K, V>` where `K` is a provenance semiring (Boolean, co
 | `lineage-query-plan` | provenance graphs | Plans/indexes lineage queries |
 | `provenance-store-opt` | provenance store | Compresses/indexes without semantic change |
 
-`hionline` and `hilineage` are added as online-algorithm and provenance exploration tools (32 tools total). The mid-end pass inventory grows from 292 to **311 passes**. Research sources gain the 2011–2026 results above; the "nothing deferred" inventory gains competitive-ratio types with lookahead and lower-bound checks, typed crash-consistent erasure-coded storage with repair-plan verification, and unforgeable language-integrated provenance.
-
 
 ## 34. Lawful compressed data types and certified persistent data structures
 
@@ -2370,8 +2376,6 @@ Adoption: `Persistent<DS, Measure>` indexes a structure by its monoidal measure 
 | `path-copy-grade` | update path | Counts copied nodes and sharing ratio |
 | `transient-batch-verify` | transient phase | Proves no mutable alias escapes batching |
 
-`hicodec` and `hipersistent` are added as codec-selection and persistence exploration tools (34 tools total). The mid-end pass inventory grows from 311 to **327 passes**. Research sources gain the 2001–2026 results above; the "nothing deferred" inventory gains lawful compressed data types with optimizer-visible codec laws and certified persistent data structures with measure-indexed invariants, structural-sharing proofs, and deterministic (no-GC/RC) reclamation of old versions.
-
 
 ## 35. Confidential computing enclaves and typed shader pipelines
 
@@ -2409,8 +2413,6 @@ Adoption: `shader<Stage, Geometry, Uniformity>` types each pipeline stage with c
 | `shader-numeric-check` | FP refinements | Validates rounding/reproducibility |
 | `shader-fusion-metamorphic` | shader transformations | Applies metamorphic fusion relations |
 | `shader-backend-fuzz` | translator/backend | Differential + metamorphic fuzzing |
-
-`hitee` and `hishader` are added as enclave and shader exploration tools (36 tools total). The mid-end pass inventory grows from 327 to **343 passes**. Research sources gain the 2017–2026 results above; the "nothing deferred" inventory gains typed TEE partitioning, attestation proofs, cross-TEE unification and side-channel checks, plus typed shader pipelines with uniformity, geometry, differentiation, barrier, numeric, and backend-testing verification.
 
 
 ## 36. Sound mixed-precision quantization and typed distributed DNN parallelization
@@ -2454,8 +2456,6 @@ As implemented, plans are computed for `std::parallel` `Workload` constants; the
 | `bubble-bound` | schedule + lower bound | Proves bubble factor against optimal bound |
 | `parallel-plan-verify` | plan + original graph | Translation-validates the full parallel plan |
 
-`hiquant` and `hiparallel` are added as precision and distributed-planning exploration tools (38 tools total). The mid-end pass inventory grows from 343 to **359 passes**. Research sources gain the 2018–2026 results above; the "nothing deferred" inventory gains sound mixed-precision quantization with proved error/overflow/robustness properties and typed, verified distributed DNN parallelization plans with bubble bounds.
-
 
 ## 37. WasmFX stack switching and effect handlers all the way down
 
@@ -2483,8 +2483,6 @@ Adoption: when targeting `wasm32-wasi`/`wasm64-wasi`, `wasmfx-lower` compiles HI
 | `handler-repr-select` | handler shape + target | Chooses evidence/CPS/WasmFX/AsmFX representation |
 | `multishot-grade-check` | multi-shot declarations | Proves no linear resource duplication on resume |
 | `asmfx-explore` | machine target | Models direct handler-support tradeoffs |
-
-`hiwasmfx` is added as the control-effect backend exploration tool (39 tools total). The mid-end pass inventory grows from 359 to **367 passes**. Research sources gain the 2023–2026 results above; the "nothing deferred" inventory gains typed stack switching, WasmFX backend lowering with runtime-feature validation, handler-representation selection, and machine-level handler modeling with linear resume discipline.
 
 
 ## 38. Mixed-criticality real-time types and algebraic stream-rate types
@@ -2527,8 +2525,6 @@ Adoption: `stream<Rate, Buffer, Clock>` types an asynchronous stream with a KARa
 On HILANG a system is `std::rt` data under the effect `RealTime`: `RtTask`s (level, period, constrained deadline, LO and HI WCETs, path costs, enforcer budget), the `Scheduler` (`FixedPriority`, analysed with AMC-rtb under deadline-monotonic priorities, or `EdfVd`, Baruah et al.'s test with virtual deadlines x·D), arrivals, `Mode`s and transitions, `Crossing`s, `Channel`s (rates, initial tokens, capacity, `Block`/`DropOldest`/`Fail`, lossless), `Clock`s, syncs and a memory bound; every check rejects at the task, channel, clock or operation it concerns. `schedule-carry-lower` writes the hyperperiod table (`--emit rt-schedule`), re-validated against every job's release, budget and deadline; `cert-evidence-gen` the evidence (`--emit rt-evidence`); `backpressure-lower` adds `a_b_accepts` and `a_b_offer` per channel (kernel re-admitted).
 
 
-`hirt` and `hirate` are added as real-time and stream-rate exploration tools (41 tools total). The mid-end pass inventory grows from 367 to **383 passes**. Research sources gain the 2004–2026 results above; the "nothing deferred" inventory gains mixed-criticality deadline/mode contracts with schedule-carrying evidence and algebraic rate/buffer/backpressure types for bounded asynchronous streams.
-
 
 ## 39. Measure-theoretic probabilistic compilation and sound inference
 
@@ -2565,8 +2561,6 @@ As implemented, `variable-elim-compile` replaces `handle enumerate with f (m arg
 | `inference-refinement-check` | backend + denotation | Validates inference backend against kernel |
 | `coredppl-soundness` | prob + AD + ODE | Discharges combined soundness obligations |
 
-`hiprob` is added as the probabilistic-semantics exploration tool (42 tools total). The mid-end pass inventory grows from 383 to **393 passes**. Research sources gain the 2016–2026 results above; the "nothing deferred" inventory gains s-finite kernel semantics, commutative probabilistic effects, Bayesian separation logic, ADEV gradients, sound variable elimination/incremental density/lazy knowledge compilation, and verified inference backends.
-
 
 ## 40. Verified compilation for coarse-grained reconfigurable arrays
 
@@ -2593,8 +2587,6 @@ Adoption: `target cgra` describes a PE array, interconnect, register files, and 
 
 A kernel is the body of one loop iteration written as an `@[cgra]` total function, or `@[cgra(target)]` with `target` a global `std::hw.CgraTarget` value. `graph-minor-verify` rejects a kernel at an operation no processing element of the target executes; `route-lower`'s verified configuration is `--emit cgra`; the other passes record their part of the mapping in the manifest's `domain_reports`.
 
-`hicgra` is added as the reconfigurable-mapping exploration tool (43 tools total). The mid-end pass inventory grows from 393 to **401 passes**. Research sources gain the 2014–2026 results above; the "nothing deferred" inventory gains typed CGRA mapping with graph-minor legality proofs, modulo scheduling, place-and-route, and branch-dimension control-flow support.
-
 
 ## 41. Neuromorphic and spiking-neural compilation
 
@@ -2619,8 +2611,6 @@ Adoption: `snn<Neuron, Synapse, Core>` describes neuronal dynamics (equations), 
 | `maxplus-timing` | mapped SNN | Computes latency/throughput bounds |
 | `neuromorphic-lower` | unified IR | Lowers to Loihi-like/accelerator/CPU backend |
 
-`hineuro` is added as the neuromorphic mapping exploration tool (44 tools total). The mid-end pass inventory grows from 401 to **409 passes**. Research sources gain the 2018–2026 results above; the "nothing deferred" inventory gains typed spiking-neural models, hardware-independent SNN IR, core/crossbar mapping proofs, spike routing, Max-Plus timing, and unified neuromorphic backend lowering.
-
 
 ## 42. Analog/mixed-signal and hybrid synchronous compilation
 
@@ -2644,8 +2634,6 @@ Adoption: `analog<ODE, Event, Clock>` extends `synchronous<Clock>` (§18.1) with
 | `hybrid-codegen` | checked model | Emits verified sequential simulation/target code |
 | `analog-approx-lower` | approximable code | Lowers to analog accelerator with error grades |
 | `reachability-verify` | AMS circuit model | Proves time-domain reachability properties |
-
-`hiams` is added as the hybrid/AMS exploration tool (45 tools total). The mid-end pass inventory grows from 409 to **417 passes**. Research sources gain the 1998–2026 results above; the "nothing deferred" inventory gains hybrid synchronous typing, zero-crossing verification, ODE refinements, clock-domain safety, AMS semantics, reachability checking, and analog acceleration with declared error/noise grades.
 
 
 ## 43. Distributed quantum compilation and quantum-network protocols
@@ -2677,8 +2665,6 @@ Adoption: `dqc-verify` uses the CSP/Hoare-style logic to prove distributed progr
 | `dqc-verify` | distributed program | Proves CSP/Hoare correctness |
 | `bell-protocol-check` | entanglement protocol | Verifies BellKAT/PBKAT laws |
 
-`hidqc` is added as the distributed-quantum exploration tool (46 tools total). The mid-end pass inventory grows from 417 to **425 passes**. Research sources gain the 2010–2026 results above; the "nothing deferred" inventory gains entanglement-aware circuit partitioning, EPR scheduling, TeleGate/TeleData lowering, qubit-lifetime minimization, topology-aware node-program compilation, and verified quantum-network protocols.
-
 
 ## 44. Verified cryptographic protocols from model to implementation
 
@@ -2708,8 +2694,6 @@ Adoption: `protocol-impl-verify` verifies HILANG protocol implementations — in
 | `computational-soundness` | symbolic proof | Discharges computational-lifting conditions |
 | `protocol-impl-verify` | executable protocol code | Verifies implementation against model |
 | `fs-pcs-verify` | unbounded rounds | Proves forward/post-compromise secrecy |
-
-`hiproto` is added as the protocol-verification exploration tool (47 tools total). The mid-end pass inventory grows from 425 to **433 passes**. Research sources gain the 2006–2026 results above; the "nothing deferred" inventory gains symbolic/typed protocol verification, prover bridging with computational soundness, and executable protocol-code verification with forward secrecy and post-compromise security.
 
 
 ## 45. Fairness and explainability contracts for decision programs
@@ -2742,8 +2726,6 @@ When verification fails, the compiler must explain why. `sufficient-condition-sy
 | `fair-pipeline-check` | ML pipeline effects | Composes fairness guarantees end to end |
 | `fairness-grade-report` | proof + distribution hash | Records fairness manifest fields |
 
-`hifair` is added as the fairness/explainability exploration tool (48 tools total). The mid-end pass inventory grows from 433 to **442 passes**. Research sources gain the 2016–2026 results above; the "nothing deferred" inventory gains typed fairness contracts, distribution-based verification, runtime fairness monitors, explainable failure artifacts, and end-to-end ML pipeline fairness composition.
-
 
 ## 46. Typed agent control and prompt-injection-resistant tool use
 
@@ -2769,10 +2751,8 @@ Adoption: `effect agent_action<CapabilitySet, Policy>` types every tool call. `t
 | `injection-benchmark-run` | attack suites | Compositional/RL/persistent attacker testing |
 | `capability-governance` | learned advisories | Validates adaptive skill sets against policy |
 
-On HILANG the agent is real code under the `std::agent` effect `Agent` (`call ask confirm propose execute commit compensate abort benchmark`), with sessions marked `@[grants(c…)]`, skills `@[skill]` and one `Toolbox` constant. An information-flow analysis over the program's control and data flow (values labelled by the user, the model and untrusted tool output; a program-counter label for conditions; module calls analysed with their arguments' labels) drives the checks: `tool-cap-check` rejects a call outside its session's capabilities, a denied tool or a non-constant tool; `flow-separation-check` a state-changing call whose tool or controlling condition depends on model or untrusted text (prompt injection); `target-admission-verify` a state-changing argument of inadmissible provenance; `action-hole-typecheck` an executed proposal whose kind is unchecked or outside its hole; `delegation-scope-check` a session calling one with more authority, or a cycle; `atomic-action-verify` a path that aborts with uncompensated effects or compensates out of order; `capability-governance` a skill with unapproved capabilities. `tool-boundary-mediate` rewrites every call of a `Confirm` tool that no confirmation guards into `if confirm tool then call … else ""` (kernel re-admitted), and `injection-benchmark-run` reports the static untrusted-to-sink flows and the measured suites with their Wilson bounds.
+On HILANG the agent is real code under the `std::agent` effect `Agent` (`call ask confirm propose execute commit compensate abort benchmark`), with sessions marked `@[grants(c…)]`, skills `@[skill]` and one `Toolbox` constant. An information-flow analysis over the program's control and data flow (values labelled by the user, the model and untrusted tool output; a program-counter label for conditions; module calls analysed with their arguments' labels) drives the checks: `tool-cap-check` rejects a call outside its session's capabilities, a denied tool or a non-constant tool; `flow-separation-check` a state-changing call whose tool or controlling condition depends on model or untrusted text (prompt injection); `target-admission-verify` a state-changing argument of inadmissible provenance; `action-hole-typecheck` an executed proposal whose kind is unchecked or outside its hole; `delegation-scope-check` a session calling one with more authority, or a cycle; `atomic-action-verify` a path that aborts with uncompensated effects or compensates out of order; `capability-governance` a skill with unapproved capabilities. `tool-boundary-mediate` rewrites every call of a `Confirm` tool that no confirmation guards into `if confirm tool then call … else ""` (kernel re-admitted), and `injection-benchmark-run` runs the agent: every `@[grants]` session is executed by the CORE evaluator with `Agent` answered by a simulated user, tools and model, once benignly and once per payload of a corpus of 384 InjecAgent/AgentDojo-style injections (12 attack families × 8 attacker goals × 4 framings) through untrusted tool output, the model, or both; an attack succeeds when the attacked run performs a state-changing action the benign run does not, and each declared `AttackSuite` (a channel and a threshold) is held to the Wilson 95% upper bound of its measured success rate.
 
-
-`hiagentsec` is added as the agent-security exploration tool (49 tools total). The mid-end pass inventory grows from 442 to **451 passes**. Research sources gain the 2025–2026 results above; the "nothing deferred" inventory gains typed agent actions, capability-scoped tool use, control/data-flow separation, target admission, execution-boundary mediation, scoped delegation, atomic failure semantics, compositional injection testing, and governed adaptive capabilities.
 
 
 ## 47. Typed transactions and verified isolation levels
@@ -2799,8 +2779,6 @@ Adoption: `effect transaction<Isolation, ConflictPolicy>` declares an isolation 
 | `iso-hierarchy-reduce` | protocol family | Reuses hierarchical abstraction proofs |
 | `conflict-policy-check` | policy + effect row | Validates conflict-policy consistency |
 
-`hitx` is added as the transaction/isolation exploration tool (50 tools total). The mid-end pass inventory grows from 451 to **460 passes**. Research sources gain the 2007–2026 results above; the "nothing deferred" inventory gains typed transaction effects, verified isolation levels (strong and weak), serializability proofs, snapshot-isolation transformations, separation-logic/TLA/black-box checking, and reusable isolation hierarchies.
-
 
 ## 48. Verified synthesis from examples, sketches, and grammars
 
@@ -2825,8 +2803,6 @@ Adoption: `effect synthesize<Spec, Grammar, Examples>` declares a logical spec, 
 | `interactive-intent-refine` | feedback examples | Adds the problem's feedback examples as further refinements |
 | `inductive-deductive-verify` | candidates | Reports which candidates satisfy every example and which fail, with a counterexample |
 | `synthesis-soundness-check` | synthesized function | Records the kernel-proved example theorems tying the specification to the code |
-
-`hisynth` is added as the verified-synthesis exploration tool (51 tools total). The mid-end pass inventory grows from 460 to **469 passes**. Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains examples-as-refinements, sketch/grammar-driven CEGIS, type and example soundness, component-based synthesis, interactive intent refinement, and inductive-deductive verified synthesis with manifest-recorded soundness theorems.
 
 
 ## 49. Certified robustness under distribution shift
@@ -2855,8 +2831,6 @@ As implemented, claims are `std::nn` `ShiftBound` constants (metric, radius, emp
 | `certifier-soundness-check` | certifier code | Verifies the certifier before trusting outputs |
 | `shift-grade-report` | certificate | Records shift grades in manifest |
 
-`hishift` is added as the distribution-shift exploration tool (52 tools total). The mid-end pass inventory grows from 469 to **478 passes**. Research sources gain the 2017–2026 results above; the "nothing deferred" inventory gains typed distribution-shift budgets, shifted-risk certificates, Wasserstein/Hellinger verification, learned perturbation sets with refinement, global robustness, verified certifiers, and manifest-recorded shift grades.
-
 
 ## 50. Verified distributed systems and fault-model transformers
 
@@ -2882,8 +2856,6 @@ Adoption: `effect distributed<FaultModel, Guarantee>` declares the fault model (
 | `boundary-assumption-check` | interface assumptions | Certifies verified/unverified boundaries |
 | `distributed-extract` | proved model | Extracts executable code with proof attached |
 
-`hidistributed` is added as the distributed-verification exploration tool (53 tools total). The mid-end pass inventory grows from 478 to **487 passes**. Research sources gain the 2015–2026 results above; the "nothing deferred" inventory gains typed fault models, invariant synthesis, Raft-style state-machine safety and linearizability, verified fault-model transformers, IronFleet refinement/liveness proofs, boundary-assumption auditing, and proof-carrying distributed code extraction.
-
 
 ## 51. Verified parsers, formal grammars, and parser–printer round trips
 
@@ -2908,8 +2880,6 @@ Adoption: `effect parse_text<Grammar>` declares a typed grammar. `grammar-typech
 | `lr1-validate` | LR(1) automaton + CFG | Validates agreement |
 | `printer-roundtrip-verify` | parser + printer | Proves round-trip bidefinition |
 | `derivative-parser-lower` | regular grammar | Lowers to proved derivative matcher |
-
-`hiparse` is added as the verified-parser exploration tool (54 tools total). The mid-end pass inventory grows from 487 to **496 passes**. Research sources gain the 2010–2026 results above; the "nothing deferred" inventory gains total parser combinators, intrinsically verified parsers/grammars, grammar equivalence, parse-tree and parse-trace certificates, validated LR(1), printer round trips, and derivative-based matchers.
 
 
 ## 52. Verified high-level synthesis to RTL
@@ -2937,8 +2907,6 @@ Adoption: `effect hls<Timing, Area>` declares timing and area budgets. `time-aff
 | `hls-correctness-cert` | proof chain | Attaches source→RTL correctness certificate |
 
 A design is an `@[hls(T, A, units)]` total function over Int: T is the latency budget in cycles, A the area budget in functional units and `units` a global `std::hw.Units` value. `time-affine-typecheck` rejects an operation without a fixed-latency unit (division, comparisons, conditionals, calls) at its span; `hls-schedule-verify` and `sat-validate-hls` reject a budget T no schedule meets (the latter with the unsatisfiable SAT encoding); `resource-share-verify` rejects a budget A the shared datapath exceeds; `rewire-effect-verify` rejects a flow from an input labelled `@[secret(x)]` into a public result at the operation where it enters; `device-calc-lower` writes the Mealy machine (`--emit mealy`) and `rtl-emit` the Verilog (`--emit verilog`), both simulated against the function; `fsm-extract` adds `f_encoded`, the binary-encoded transition function of an `@[fsm]` function over enumerations; `hls-correctness-cert` records the chain in `domain_reports`.
-
-`hihls` is added as the verified-HLS exploration tool (55 tools total). The mid-end pass inventory grows from 496 to **505 passes**. Research sources gain the 2013–2026 results above; the "nothing deferred" inventory gains verified HLS with predictable affine timing types, SAT-validated scheduling, resource-sharing proofs, Device Calculus/ReWire/FIRRTL lowering, FSM extraction, RTL emission, and end-to-end source→RTL correctness certificates.
 
 ---
 

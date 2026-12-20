@@ -45,7 +45,7 @@ func vectorProof(before, after *Function) (ruleClaim, bool) {
 	if !ok {
 		return ruleClaim{}, false
 	}
-	return valueGraphProof(split, ref)
+	return valueGraphProof(split, ref, nil)
 }
 
 // vectorProofOf is vectorProof memoized like proveChange (memoProof),
@@ -60,18 +60,16 @@ func vectorProofOf(before, after *Function, beforeHash, afterHash hash.Hash) []r
 	}).claims
 }
 
-// laneOpcodes maps lane operations to the MIR opcodes computing one lane.
-var laneOpcodes = map[string]Opcode{"add": OpAdd, "sub": OpSub, "and": OpAnd, "or": OpOr, "xor": OpXor,
-	"mul": OpMul, "shl": OpShl, "sar": OpSar}
-
 // expandVectors returns fn with every OpVector replaced by its reference
 // semantics, the scalar loop the interpreter runs: lane j = 0, 1, … while
-// j <u D reads x = B[j] (and y = C[j] when the program reads y, else
-// y = C), computes the lane program over x, y and c = C, and stores the
+// j <u D reads x = B[sx·j] (and y = C[sy·j] when the program reads y,
+// else y = C; sx, sy are the sources' strides, 1 unless the reduction
+// says otherwise), computes the lane program over x, y and c = C, and stores the
 // lane to A[j] (fill: C; copy: x), or for a reduction folds it into an
-// accumulator starting at the operation's identity, which is the result.
-// The block holding the vector instruction is split at it. ok is false for
-// a program the interpreter does not run.
+// accumulator starting at the operation's identity, which is the result,
+// or for an ordered fold into an accumulator starting at A. The block
+// holding the vector instruction is split at it. ok is false for a
+// program the interpreter does not run.
 func expandVectors(fn *Function) (*Function, bool) {
 	out := cloneFunction(fn)
 	used := labelSet(out)
@@ -87,20 +85,11 @@ func expandVectors(fn *Function) (*Function, bool) {
 			continue
 		}
 		vec := block.Insts[at]
-		kind, steps, err := decodeProgram(vec.Target)
+		kind, steps, strides, err := decodeStridedProgram(vec.Target)
 		if err != nil {
 			return nil, false
 		}
-		red := reduction(kind)
-		switch {
-		case red != "":
-		case kind == "fill" || kind == "copy":
-			if len(steps) != 0 {
-				return nil, false
-			}
-		case kind != "map" || len(steps) == 0:
-			return nil, false
-		}
+		red, fd := reduction(kind), fold(kind)
 		head := uniqueLabel(out, used, block.Label+"/vector")
 		used[head] = true
 		lane := uniqueLabel(out, used, block.Label+"/lane")
@@ -109,9 +98,15 @@ func expandVectors(fn *Function) (*Function, bool) {
 		used[rest] = true
 		j, j1, xj, xe := fresh(), fresh(), fresh(), fresh()
 		var body []Inst
-		load := func(base Value) Value {
+		// Lane j of a source with stride s reads its element s·j.
+		load := func(base Value, stride uint64) Value {
+			index := j
+			if stride != 1 {
+				index = fresh()
+				body = append(body, Inst{Op: OpMul, Dst: index, A: j, B: immediate(stride)})
+			}
 			v := fresh()
-			body = append(body, Inst{Op: OpLoad, Dst: v, A: base, B: j})
+			body = append(body, Inst{Op: OpLoad, Dst: v, A: base, B: index})
 			return v
 		}
 		var value Value
@@ -119,12 +114,15 @@ func expandVectors(fn *Function) (*Function, bool) {
 		case kind == "fill":
 			value = vec.C
 		case len(steps) == 0:
-			value = load(vec.B)
+			value = load(vec.B, strides[0])
 		default:
-			vals := map[string]Value{"x": load(vec.B), "y": vec.C, "c": vec.C}
+			vals := map[string]Value{"x": load(vec.B, strides[0]), "y": vec.C, "c": vec.C}
+			for i, arg := range vec.Args {
+				vals[vectorArgName(i)] = arg
+			}
 			for _, s := range steps {
 				if s.a == "y" || s.b == "y" {
-					vals["y"] = load(vec.C)
+					vals["y"] = load(vec.C, strides[1])
 					break
 				}
 			}
@@ -134,8 +132,12 @@ func expandVectors(fn *Function) (*Function, bool) {
 				if !ok || !okA {
 					return nil, false
 				}
-				in := Inst{Op: op, Dst: fresh(), A: a, B: immediate(s.op.shift)}
-				if op != OpShl && op != OpSar {
+				in := Inst{Op: op, Dst: fresh(), A: a}
+				switch op {
+				case OpShl, OpSar:
+					in.B = immediate(s.op.shift)
+				case OpFSqrt:
+				default:
 					if in.B, ok = vals[s.b]; !ok {
 						return nil, false
 					}
@@ -147,10 +149,14 @@ func expandVectors(fn *Function) (*Function, bool) {
 		}
 		phis := []Inst{{Op: OpPhi, Dst: j, Phi: []PhiArg{{Pred: block.Label, Value: immediate(0)}, {Pred: lane, Value: j1}}}}
 		var restInsts []Inst
-		if red != "" {
+		if red != "" || fd != "" {
+			init, op := immediate(reduceIdentity(red)), reductionOpcode(red)
+			if fd != "" {
+				init, op = vec.A, foldOpcode(fd)
+			}
 			acc, acc1 := fresh(), fresh()
-			phis = append(phis, Inst{Op: OpPhi, Dst: acc, Phi: []PhiArg{{Pred: block.Label, Value: immediate(reduceIdentity(red))}, {Pred: lane, Value: acc1}}})
-			body = append(body, Inst{Op: laneOpcodes[red], Dst: acc1, A: acc, B: value})
+			phis = append(phis, Inst{Op: OpPhi, Dst: acc, Phi: []PhiArg{{Pred: block.Label, Value: init}, {Pred: lane, Value: acc1}}})
+			body = append(body, Inst{Op: op, Dst: acc1, A: acc, B: value})
 			if vec.Dst.Kind == VReg {
 				restInsts = append(restInsts, Inst{Op: OpMov, Dst: vec.Dst, A: acc})
 			}
@@ -265,7 +271,7 @@ func stripMine(before, after *Function) (*Function, bool) {
 		if counter.Kind != VReg {
 			return nil, false
 		}
-		if !stripMineLoop(out, c, loop, pi, counter, vec.D, copied) {
+		if !stripMineLoop(out, c, loop, pi, counter, vec.D, copied, maxVReg(after)) {
 			return nil, false
 		}
 		split = true
@@ -274,8 +280,10 @@ func stripMine(before, after *Function) (*Function, bool) {
 }
 
 // stripMineLoop strip-mines loop (of c, over fn) entered from preheader pi
-// at counter <u bound, computing copied in the preheader first.
-func stripMineLoop(fn *Function, c *cfgInfo, loop *loopInfo, pi int, counter, bound Value, copied []Inst) bool {
+// at counter <u bound, computing copied in the preheader first. copied and
+// bound are registers of the vectorized function, numbered up to top: the
+// copy's registers are numbered above both functions'.
+func stripMineLoop(fn *Function, c *cfgInfo, loop *loopInfo, pi int, counter, bound Value, copied []Inst, top int) bool {
 	h := loop.header
 	header := &fn.Blocks[h]
 	phis := phiCount(header)
@@ -303,7 +311,7 @@ func stripMineLoop(fn *Function, c *cfgInfo, loop *loopInfo, pi int, counter, bo
 		}
 	}
 	used := labelSet(fn)
-	next := maxVReg(fn) + 1
+	next := max(maxVReg(fn), top) + 1
 	fresh := func() Value {
 		next++
 		return regValue(next - 1)

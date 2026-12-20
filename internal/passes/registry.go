@@ -1,6 +1,7 @@
 package passes
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -40,6 +41,10 @@ const (
 
 // erasurePass is the CORE implementation of check-erasure.
 const erasurePass = "check-erasure"
+
+// inplacePass is the mid-end's uniqueness-based in-place update, which
+// runs at every level (Plan).
+const inplacePass = "inplace-update"
 
 // MechanismOf reports what implements the named pass.
 func MechanismOf(name string) Mechanism {
@@ -83,7 +88,7 @@ func midendImplementation(name string) string {
 var backendStages = map[string][]string{
 	"law-egraph": {"aegraph", "pipeline"}, "speculate-pure": {"aegraph", "pipeline"}, "licm": {"aegraph", "pipeline"},
 	"dead-total-dce": {"dce", "pipeline"},
-	"modref-precise": {"memory", "pipeline"}, "alias-eliminate": {"memory", "pipeline"},
+	"modref-precise": {"memory", "pipeline", "call-summary"}, "alias-eliminate": {"memory", "pipeline"},
 	"inline-budget":   {"inline"},
 	"superopt-block":  {"superopt"},
 	"unroll-by-grade": {"unroll", "pipeline"},
@@ -151,7 +156,7 @@ func ImplementationFor(name string) (string, bool) {
 const DeclineReason = "no implementation on HILANG CORE"
 
 // declineReasons are the passes no supported target can implement, with
-// why (IMPLEMENTATION.md §13.5): their manifest reason replaces
+// why (implementation.md §13.5): their manifest reason replaces
 // DeclineReason.
 var declineReasons = map[string]string{
 	"rdma-lower": "no supported target can post RDMA queue-pair operations: a queue pair is reached only through " +
@@ -286,6 +291,16 @@ func (p *registered) Rewrites() pass.Relation {
 	return ""
 }
 
+// refused is the outcome of a rewrite whose certification failed: a
+// check of the kernel rejecting the rewritten module declines the rewrite
+// (the module stays as it was); any other failure is the pass's.
+func refused(m ir.Module, name string, err error) (pass.Outcome, error) {
+	if errors.As(err, new(*core.AdmissionError)) {
+		return declined(m, "rewrite refused: kernel re-admission: "+err.Error()), nil
+	}
+	return pass.Outcome{}, fmt.Errorf("%s: %w", name, err)
+}
+
 func declined(m ir.Module, reason string) pass.Outcome {
 	return pass.Outcome{Module: m, Status: pass.Declined, Reason: reason}
 }
@@ -341,6 +356,18 @@ func (p *registered) runCore(c *pass.Context, m ir.Module) (pass.Outcome, error)
 		if !changed {
 			return pass.Outcome{Module: m, Status: pass.Checked, Artifact: cbor.EncodeMaps(artifact)}, nil
 		}
+		// The kernel's re-admission searches nothing: what it asks of
+		// the rewritten terms is recorded first, the conditions a
+		// rewrite states under new hypotheses (a multi-versioning guard)
+		// proved there (Recertify). A rewrite the kernel's checks reject,
+		// or whose conditions the prover cannot certify, is refused, as
+		// its re-admission would refuse it.
+		if out, err = core.Recertify(out); err != nil {
+			if d := (core.Diagnostic{}); errors.As(err, &d) {
+				return declined(m, "rewrite refused: "+d.Error()), nil
+			}
+			return refused(m, p.spec.Name, err)
+		}
 	}
 	data := core.Encode(out)
 	if string(data) == string(m.Data) {
@@ -379,7 +406,7 @@ func (p *registered) runDomain(c *pass.Context, m ir.Module) (pass.Outcome, erro
 		// hypotheses; the kernel replays whatever is added.
 		md, err := core.Recertify(*out.module)
 		if err != nil {
-			return pass.Outcome{}, fmt.Errorf("%s: %w", p.spec.Name, err)
+			return refused(m, p.spec.Name, err)
 		}
 		data := core.Encode(md)
 		if string(data) == string(m.Data) {
@@ -452,10 +479,13 @@ var levelPlans sync.Map // int → []Step
 
 // Plan returns every registered pass in dependency order with whether it
 // runs at optimization level opt. Checks and analyses run at every level
-// (§4.3 rule 4), proof erasure included; the CORE mid-end rewrites run at
-// opt ≥ 1; a backend pass runs when one of its stages is one the backend
-// runs at opt (backend.StagesAt, the single source of truth); a pass with
-// no implementation is declined.
+// (§4.3 rule 4), proof erasure included; so does the uniqueness-based
+// in-place update (inplace-update and its alias fp2-inplace), a lowering
+// that gives a uniquely owned value's update its O(1) cost rather than an
+// optimization; the other CORE mid-end rewrites run at opt ≥ 1; a backend
+// pass runs when one of its stages is one the backend runs at opt
+// (backend.StagesAt, the single source of truth); a pass with no
+// implementation is declined.
 func Plan(opt int) ([]Step, error) {
 	opt = min(max(opt, 0), backend.MaxOpt)
 	if p, ok := levelPlans.Load(opt); ok {
@@ -475,7 +505,7 @@ func Plan(opt int) ([]Step, error) {
 		step := Step{Name: name, Enabled: true}
 		switch MechanismOf(name) {
 		case Core:
-			if opt == 0 && name != erasurePass {
+			if opt == 0 && name != erasurePass && midendImplementation(name) != inplacePass {
 				step.Enabled, step.Reason = false, "disabled at --opt=0"
 			}
 		case Backend:
@@ -523,7 +553,7 @@ func Classification(specs []Spec) []byte {
 	b.WriteString("Generated by `go generate ./internal/passes` from `internal/passes/passes.json` (the pass\n")
 	b.WriteString("tables of `docs/spec/implementation.md`, `docs/spec/specification.md` Appendix A) and the registry in\n")
 	b.WriteString("`internal/passes/registry.go`. Do not edit.\n\n")
-	b.WriteString("Each of the 530 passes is classified by what implements it on HILANG, which is also what the\n")
+	fmt.Fprintf(&b, "Each of the %d passes is classified by what implements it on HILANG, which is also what the\n", len(specs))
 	b.WriteString("manifest of every compilation records for it:\n\n")
 	b.WriteString("| Mechanism | Passes | Manifest record |\n|---|---|---|\n")
 	for _, row := range []struct {
@@ -531,7 +561,7 @@ func Classification(specs []Spec) []byte {
 		desc string
 	}{
 		{Frontend, "`checked`: re-runs on CORE without changing it; identity relation"},
-		{Core, "`transformed` (mid-end: output re-admitted by the kernel; `check-erasure`: output recomputed from the admitted input) or `checked`; mid-end rewrites `declined` at `--opt=0`"},
+		{Core, "`transformed` (mid-end: output re-admitted by the kernel; `check-erasure`: output recomputed from the admitted input) or `checked`; mid-end rewrites but the in-place update (`inplace-update`, `fp2-inplace`) `declined` at `--opt=0`"},
 		{Domain, "by class: transform `transformed` (output re-admitted by the kernel); check `checked`, or the compilation fails at the source span; artifact, report and analysis `domain` (identity relation; a report's fields go to the manifest's `domain_reports`); `declined` when the module has nothing for the pass"},
 		{Backend, "certified from the claims of its backend stages' validation records, `unverified` when a stage has no proof, `declined` when no stage ran"},
 		{None, "`declined: " + DeclineReason + "`, or the reason a pass cannot run on any supported target (below)"},

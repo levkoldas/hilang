@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-online line=8 message="pager: claimed ratio 2.000 below the tight bound 3.000"
 /// LRU with a cache of 3 claimed 2-competitive: below the tight bound k,
 /// so competitive-type-check rejects the claim.
 module example::online_ratio where

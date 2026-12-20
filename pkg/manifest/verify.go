@@ -325,6 +325,14 @@ func (m *Manifest) verify(rep *Report, opt VerifyOptions) {
 			}
 		}
 	}
+	// machine_validation states how far the artifact's machine code is
+	// proved equal to its MIR: anything but "proved" (or "none", no
+	// machine code) fails release verification.
+	if opt.Strict || opt.RequireMachineProof {
+		if status, ok := m.Fields["machine_validation"].(string); ok && status != "proved" && !strings.HasPrefix(status, "none") {
+			rep.record("strict-machine-validation", fmt.Errorf("machine code %s", status))
+		}
+	}
 	if opt.RequireMachineProof {
 		for _, bc := range v.Backend {
 			for _, c := range bc.Claims {

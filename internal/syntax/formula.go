@@ -7,7 +7,7 @@ import (
 )
 
 // FormulaKind enumerates the forms of the refinement logic (§1.3 formula):
-// linear integer arithmetic over terms, comparisons, the propositional
+// integer and Float arithmetic over terms, comparisons, the propositional
 // connectives, measure/function application, and quantifiers over finite
 // or bounded domains.
 type FormulaKind uint8
@@ -20,10 +20,13 @@ const (
 	FormulaUnary                     // Op is "-" or "¬"; Args[0]
 	FormulaBinary                    // Op is an arithmetic, comparison or connective operator; Args[0], Args[1]
 	FormulaQuant                     // Op is "∀" or "∃"; Vars range over Domain or BoundOp Bound; Args[0] is the body
+	FormulaString                    // Name is the literal's text (escapes decoded)
+	FormulaChar                      // Name is the character (escapes decoded)
+	FormulaFloat                     // Name is the literal text of a Float
 )
 
 func (k FormulaKind) String() string {
-	return [...]string{"var", "int", "bool", "app", "unary", "binary", "quant"}[k]
+	return [...]string{"var", "int", "bool", "app", "unary", "binary", "quant", "string", "char", "float"}[k]
 }
 
 // Formula is a parsed refinement predicate or a term inside one. Connective
@@ -116,8 +119,12 @@ func (f *Formula) write(b *strings.Builder, min int) {
 		b.WriteByte('(')
 	}
 	switch f.Kind {
-	case FormulaVar, FormulaInt, FormulaBool:
+	case FormulaVar, FormulaInt, FormulaFloat, FormulaBool:
 		b.WriteString(f.Name)
+	case FormulaString:
+		b.WriteString(quoteString(f.Name))
+	case FormulaChar:
+		b.WriteString(quoteChar(f.Name))
 	case FormulaApp:
 		b.WriteString(f.Name)
 		b.WriteByte('(')
@@ -185,7 +192,7 @@ func (p *parser) formulaPrec(min int) (*Formula, error) {
 		}
 		t := p.cur()
 		prec, ok := formulaInfix[t.Text]
-		if !ok || t.Kind != TokSymbol || prec < min || p.inAngle && t.Text == ">" {
+		if !ok || t.Kind != TokSymbol || prec < min {
 			return lhs, nil
 		}
 		p.advance()
@@ -275,7 +282,7 @@ func (p *parser) formulaQuant() (*Formula, error) {
 
 func startsFormulaAtom(t *lexeme) bool {
 	switch t.Kind {
-	case TokIdent, TokQIdent, TokInt:
+	case TokIdent, TokQIdent, TokInt, TokString, TokChar:
 		return true
 	case TokKeyword:
 		return t.Text == "true" || t.Text == "false"
@@ -356,9 +363,18 @@ func (p *parser) formulaAtom() (*Formula, error) {
 	case t.Kind == TokInt:
 		p.advance()
 		return &Formula{Kind: FormulaInt, Name: t.Text, Span: p.spanFrom(start)}, nil
+	case t.Kind == TokFloat:
+		p.advance()
+		return &Formula{Kind: FormulaFloat, Name: t.Text, Span: p.spanFrom(start)}, nil
 	case t.Kind == TokKeyword && (t.Text == "true" || t.Text == "false"):
 		p.advance()
 		return &Formula{Kind: FormulaBool, Name: t.Text, Span: p.spanFrom(start)}, nil
+	case t.Kind == TokString:
+		p.advance()
+		return &Formula{Kind: FormulaString, Name: t.Text, Span: p.spanFrom(start)}, nil
+	case t.Kind == TokChar:
+		p.advance()
+		return &Formula{Kind: FormulaChar, Name: t.Text, Span: p.spanFrom(start)}, nil
 	case t.Kind == TokSymbol && t.Text == "(":
 		p.advance()
 		var inner *Formula

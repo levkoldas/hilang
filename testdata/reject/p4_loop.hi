@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-p4 line=7 message="dataplane: parser main loops through ip→start"
 module example::p4_loop where
   @[open] import std::p4
 

@@ -13,7 +13,7 @@ func fakeSolvers(t *testing.T, answers map[string]string) {
 	t.Helper()
 	dir := t.TempDir()
 	for name, answer := range answers {
-		script := "#!/bin/sh\nwhile read -r _; do :; done\nprintf '" + answer + "'\n"
+		script := "#!/bin/sh\nwhile read -r line; do [ \"$line\" = '(check-sat)' ] && break; done\nprintf '" + answer + "'\nwhile read -r _; do :; done\n"
 		writeExecutable(t, filepath.Join(dir, name), []byte(script))
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

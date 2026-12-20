@@ -7,25 +7,31 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
+	"hilang/internal/core/track"
 	"hilang/internal/hash"
 	"hilang/internal/ir"
 	"hilang/internal/syntax"
 )
 
 type elaborator struct {
-	file    hash.Hash
-	nextID  ir.NodeID
+	file   hash.Hash
+	nextID ir.NodeID
+	// kernel views the elaborator's tables as a kernel context (env).
+	kernel  kenv
 	globals map[string]*Term
 	effects map[string][]*Op
 	// ownEffects are the effects the module itself declares: their
 	// operations win over an imported effect's of the same name.
-	ownEffects  map[string]bool
+	ownEffects map[string]bool
+	// native are the effects declared @[native] (kenv.native).
+	native      map[string]bool
 	ctors       map[string]*Term
 	types       map[string]*Term
-	protocols   map[string]*sessionType
 	decls       map[string]*Decl
 	budget      uint64
+	solvers     []string // the external solvers of the declaration's solver contract
 	obligations []Obligation
 	certs       []Certificate
 	md          ModuleData
@@ -55,6 +61,16 @@ type elaborator struct {
 	clause *clauseScope
 	// effectParams are each effect's parameters (evidence_elab.go).
 	effectParams map[string][]*Binding
+	// decreasingBy are the decreasing_by scripts, by function
+	// (contracts.go).
+	decreasingBy map[string][]syntax.Tactic
+	// inferred are each function's implicit binders written without a
+	// multiplicity, erased until its body uses them at run time
+	// (inferMults).
+	inferred map[string][]*Binding
+	// stale counts the declarations admitted before the latest inferred
+	// binder became unrestricted (settleInferredMults).
+	stale int
 }
 
 // Elaborate parses and elaborates source bytes into a kernel-checkable CORE
@@ -73,15 +89,23 @@ func elaborateModule(src []byte, file hash.Hash, resolve Resolver, stack []strin
 }
 
 func elaborateParsed(f *syntax.File, resolve Resolver, stack []string) (ir.Module, error) {
+	if err := checkAttributes(f); err != nil {
+		return ir.Module{}, err
+	}
 	flattenMutual(f)
-	if err := syntax.Expand(f); err != nil {
+	macros, err := importedMacros(f, resolve)
+	if err != nil {
+		return ir.Module{}, err
+	}
+	if err := syntax.Expand(f, macros); err != nil {
 		return ir.Module{}, err
 	}
 	e := &elaborator{
 		file:    f.FileHash,
 		globals: map[string]*Term{}, effects: map[string][]*Op{},
-		ctors: map[string]*Term{}, types: map[string]*Term{},
-		protocols: map[string]*sessionType{}, decls: map[string]*Decl{},
+		native: map[string]bool{},
+		ctors:  map[string]*Term{}, types: map[string]*Term{},
+		decls:   map[string]*Decl{},
 		md:      ModuleData{Version: 1, Module: f.Module, Source: f.FileHash, Spans: f.Spans},
 		aliases: map[string]string{}, linked: map[string]bool{},
 		handlerOps: map[string]map[string]bool{}, effectParams: map[string][]*Binding{},
@@ -89,36 +113,41 @@ func elaborateParsed(f *syntax.File, resolve Resolver, stack []string) (ir.Modul
 		projDecls: map[string][]Decl{}, methods: map[string]string{},
 		classDefaults: map[string]map[string]*syntax.Clause{}, instanceOf: map[*syntax.Decl]*instanceInfo{},
 		local: map[string]bool{}, open: map[string]string{}, eager: map[string]bool{},
+		inferred: map[string][]*Binding{},
 	}
+	e.kernel = kenv{globals: track.Wrap(e.globals), effects: track.Wrap(e.effects), ctors: track.Wrap(e.ctors),
+		file: e.file, defs: track.Wrap(e.decls), data: track.Wrap(e.data), ctorInfo: track.Wrap(e.ctorInfo), native: track.Wrap(e.native),
+		oracle: searchingOracle()}
 	if err := e.importAll(f, resolve, stack); err != nil {
 		return ir.Module{}, err
 	}
 	if err := e.registerAll(f); err != nil {
 		return ir.Module{}, err
 	}
-	for i := range f.Decls {
-		sd := &f.Decls[i]
-		decls, err := e.elabDecls(sd)
-		if err != nil {
-			name := sd.Name
-			if inst := e.instanceOf[sd]; inst != nil {
-				name = inst.name
-			}
-			return ir.Module{}, fmt.Errorf("core: declaration %s: %w", name, err)
-		}
-		for _, coreDecl := range decls {
-			if err := e.admit(coreDecl); err != nil {
-				return ir.Module{}, fmt.Errorf("core: declaration %s: %w", coreDecl.Name, err)
-			}
+	linked := len(e.md.Decls)
+	admitted := make([][2]int, len(f.Decls))
+	for _, group := range elaborationOrder(f) {
+		if err := e.elabGroup(f, group, admitted); err != nil {
+			return ir.Module{}, err
 		}
 	}
+	if err := e.settleInferredMults(); err != nil {
+		return ir.Module{}, err
+	}
+	// The module lists its declarations in source order, whatever order
+	// they were elaborated in.
+	ordered := slices.Clip(e.md.Decls[:linked])
+	for _, r := range admitted {
+		ordered = append(ordered, e.md.Decls[r[0]:r[1]]...)
+	}
+	e.md.Decls = ordered
 	e.keepReached()
 	// Verification conditions are generated once every declaration's
 	// signature (with its inferred effect row) is final: they must be the
 	// ones Check derives from the finished module.
 	fns := map[string]*Decl{}
 	for i := range e.md.Decls {
-		if d := &e.md.Decls[i]; d.Kind == "fn" || d.Kind == "research" {
+		if d := &e.md.Decls[i]; d.Kind == "fn" {
 			fns[d.Name] = d
 		}
 	}
@@ -129,9 +158,17 @@ func elaborateParsed(f *syntax.File, resolve Resolver, stack []string) (ir.Modul
 			}
 		}
 	}
+	if err := e.certifyTermination(fns); err != nil {
+		return ir.Module{}, err
+	}
 	e.md.Obligations = e.obligations
 	e.md.Certificates = e.certs
-	data := Encode(e.md)
+	// Admission runs no search: what its checks ask is recorded now.
+	md, err := CertifyAdmission(e.md)
+	if err != nil {
+		return ir.Module{}, err
+	}
+	data := Encode(md)
 	return ir.Module{IR: ir.CORE, Data: data, Hash: hash.Bytes(data)}, nil
 }
 
@@ -152,6 +189,196 @@ func flattenMutual(f *syntax.File) {
 		}
 	}
 	f.Decls = out
+}
+
+// elaborationOrder groups the declarations of f (indices into f.Decls)
+// into the strongly connected components of the graph in which a
+// declaration points at each function of the module its bodies name,
+// callees first: a function that declares no effect row has the row its
+// body infers, and every caller elaborated after it sees that row, so
+// effect inference does not depend on declaration order. Components come
+// in source order where the calls allow it (a module whose functions
+// precede their callers keeps its order) and list their members in
+// source order.
+func elaborationOrder(f *syntax.File) [][]int {
+	fns := map[string]int{}
+	for i := range f.Decls {
+		if d := &f.Decls[i]; d.Kind == syntax.DeclFn && (d.Body != nil || len(d.Clauses) > 0) {
+			fns[d.Name] = i
+		}
+	}
+	prefix := f.Module + "::"
+	succ := make([][]int, len(f.Decls))
+	for i := range f.Decls {
+		seen := map[int]bool{}
+		walkDeclExprs(&f.Decls[i], func(x *syntax.Expr) {
+			if x.Name == "" {
+				return
+			}
+			j, ok := fns[x.Name]
+			if !ok {
+				j, ok = fns[strings.TrimPrefix(x.Name, prefix)]
+			}
+			if ok && !seen[j] {
+				seen[j] = true
+				succ[i] = append(succ[i], j)
+			}
+		})
+		slices.Sort(succ[i])
+	}
+	// Tarjan's algorithm emits each component after every component it
+	// reaches.
+	index, low := make([]int, len(f.Decls)), make([]int, len(f.Decls))
+	onStack := make([]bool, len(f.Decls))
+	var stack []int
+	var groups [][]int
+	next := 1
+	var visit func(v int)
+	visit = func(v int) {
+		index[v], low[v] = next, next
+		next++
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range succ[v] {
+			switch {
+			case index[w] == 0:
+				visit(w)
+				low[v] = min(low[v], low[w])
+			case onStack[w]:
+				low[v] = min(low[v], index[w])
+			}
+		}
+		if low[v] != index[v] {
+			return
+		}
+		var group []int
+		for {
+			w := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			onStack[w] = false
+			group = append(group, w)
+			if w == v {
+				break
+			}
+		}
+		slices.Sort(group)
+		groups = append(groups, group)
+	}
+	for v := range f.Decls {
+		if index[v] == 0 {
+			visit(v)
+		}
+	}
+	return groups
+}
+
+// walkDeclExprs calls visit on every expression of a declaration's bodies
+// (its body, clauses and the declarations of its where block).
+func walkDeclExprs(d *syntax.Decl, visit func(*syntax.Expr)) {
+	var expr func(x *syntax.Expr)
+	expr = func(x *syntax.Expr) {
+		if x == nil {
+			return
+		}
+		visit(x)
+		for _, c := range [...]*syntax.Expr{x.Fn, x.Value, x.Body, x.Then, x.Else, x.Scrut} {
+			expr(c)
+		}
+		for _, a := range x.Args {
+			expr(a)
+		}
+		for i := range x.Cases {
+			expr(x.Cases[i].Body)
+		}
+		for i := range x.Inits {
+			expr(x.Inits[i].Value)
+		}
+	}
+	expr(d.Body)
+	for i := range d.Clauses {
+		expr(d.Clauses[i].Body)
+	}
+	for i := range d.Where {
+		walkDeclExprs(&d.Where[i], visit)
+	}
+}
+
+// rowInferred reports whether d is a function whose effect row its body
+// infers: it declares none, neither with `!` nor on its result type.
+func rowInferred(d *syntax.Decl) bool {
+	if d.Kind != syntax.DeclFn || d.Effect != nil {
+		return false
+	}
+	t := d.Result
+	for t != nil && t.Kind == syntax.TypeParen {
+		t = t.Result
+	}
+	return t == nil || t.Kind != syntax.TypeComputation
+}
+
+// elabGroup elaborates one component of elaborationOrder. Members of a
+// recursive component call each other before their rows are known: each
+// starts from the empty row, and while some member's body performs more
+// than the row its callers were elaborated with, the component is
+// elaborated again with the rows inferred so far (admit gives later
+// callers each inferred row). Rows only grow, over the finitely many
+// labels and row variables the bodies mention, so this reaches the least
+// fixed point. admitted[i] receives the range of e.md.Decls that source
+// declaration i elaborated to.
+func (e *elaborator) elabGroup(f *syntax.File, group []int, admitted [][2]int) error {
+	decls, diags := len(e.md.Decls), len(e.md.Diagnostics)
+	assumed := map[string]Row{}
+	for {
+		for _, i := range group {
+			start := len(e.md.Decls)
+			if err := e.elabSourceDecl(&f.Decls[i]); err != nil {
+				return err
+			}
+			admitted[i] = [2]int{start, len(e.md.Decls)}
+		}
+		if len(group) == 1 {
+			return nil
+		}
+		grew := false
+		for _, i := range group {
+			sd := &f.Decls[i]
+			if d := e.decls[sd.Name]; rowInferred(sd) && d != nil && !rowIncludes(assumed[sd.Name], d.Effect) {
+				assumed[sd.Name] = rowUnion(assumed[sd.Name], d.Effect)
+				grew = true
+			}
+		}
+		if !grew {
+			return nil
+		}
+		e.md.Decls, e.md.Diagnostics = e.md.Decls[:decls], e.md.Diagnostics[:diags]
+	}
+}
+
+// elabSourceDecl elaborates one source declaration and admits its CORE
+// declarations.
+func (e *elaborator) elabSourceDecl(sd *syntax.Decl) error {
+	decls, err := e.elabDecls(sd)
+	if err != nil {
+		name := sd.Name
+		if inst := e.instanceOf[sd]; inst != nil {
+			name = inst.name
+		}
+		return fmt.Errorf("core: declaration %s: %w", name, err)
+	}
+	for _, coreDecl := range decls {
+		if err := e.settleUsage(&coreDecl); err != nil {
+			return fmt.Errorf("core: declaration %s: %w", coreDecl.Name, err)
+		}
+		if err := e.admit(coreDecl); err != nil {
+			return fmt.Errorf("core: declaration %s: %w", coreDecl.Name, err)
+		}
+	}
+	if sd.Kind == syntax.DeclInstance {
+		if err := e.elabInstanceLaws(sd); err != nil {
+			return fmt.Errorf("core: declaration %s: %w", e.instanceOf[sd].name, err)
+		}
+	}
+	return nil
 }
 
 // elabDecls elaborates one source declaration into its CORE declarations:
@@ -175,6 +402,7 @@ func (e *elaborator) elabDecls(sd *syntax.Decl) ([]Decl, error) {
 				return nil, err
 			}
 			out = append(out, defaults...)
+			out = append(out, e.classLawDecls(&out[0])...)
 		}
 		return out, nil
 	case syntax.DeclInstance:
@@ -199,7 +427,7 @@ func (e *elaborator) admit(coreDecl Decl) error {
 	}
 	if coreDecl.Name != "" {
 		e.decls[coreDecl.Name] = &coreDecl
-		if (coreDecl.Kind == "fn" || coreDecl.Kind == "research") && coreDecl.Body != nil {
+		if coreDecl.Kind == "fn" && coreDecl.Body != nil {
 			// Later callers see the inferred effect row and grade.
 			e.globals[coreDecl.Name] = signatureOf(&coreDecl)
 		}
@@ -214,8 +442,8 @@ func (e *elaborator) node(kind TermKind, span ir.Span) *Term {
 }
 
 func (e *elaborator) env() *kenv {
-	return &kenv{globals: e.globals, effects: e.effects, ctors: e.ctors, file: e.file,
-		defs: e.decls, data: e.data, ctorInfo: e.ctorInfo}
+	k := e.kernel
+	return &k
 }
 
 // registerAll declares every declaration of a module before any body is
@@ -288,28 +516,13 @@ func (e *elaborator) registerAll(f *syntax.File) error {
 			if err := e.elabEffectOps(d); err != nil {
 				return err
 			}
-		case syntax.DeclFn, syntax.DeclResearch, syntax.DeclTheorem, syntax.DeclLemma, syntax.DeclLaw:
+		case syntax.DeclFn, syntax.DeclTheorem, syntax.DeclLemma:
 			sig, err := e.signature(d)
 			if err != nil {
 				return err
 			}
 			e.globals[d.Name] = sig
 		case syntax.DeclProtocol:
-			fields := map[string]*sessionType{}
-			for _, field := range d.Fields {
-				text := field.Name
-				if field.Type != nil && field.Type.Name != "" {
-					text = field.Type.Name
-				}
-				s, err := parseSession(text)
-				if err != nil {
-					return typeError(field.Span, "invalid protocol field %s: %v", field.Name, err)
-				}
-				fields[field.Name] = s
-			}
-			for name, s := range fields {
-				e.protocols[name] = s
-			}
 			e.globals[d.Name] = &Term{Kind: KSess, Name: d.Name}
 		case syntax.DeclHandler:
 			if !isInterruptHandler(d) {
@@ -321,6 +534,13 @@ func (e *elaborator) registerAll(f *syntax.File) error {
 				return err
 			}
 			e.globals[d.Name] = ty
+		}
+	}
+	for _, sd := range structures {
+		if sd.Kind == syntax.DeclClass {
+			if err := e.registerLaws(sd); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range f.Decls {
@@ -346,7 +566,7 @@ func (e *elaborator) signature(d *syntax.Decl) (*Term, error) {
 	if result == nil {
 		result = unitType()
 	}
-	theorem := d.Kind == syntax.DeclTheorem || d.Kind == syntax.DeclLemma || d.Kind == syntax.DeclLaw
+	theorem := d.Kind == syntax.DeclTheorem || d.Kind == syntax.DeclLemma
 	row := e.elabRowOrEmpty(d.Effect)
 	if d.Effect == nil && result.Kind == KComputation {
 		row = result.Effect // `: T ! row`
@@ -372,20 +592,25 @@ func (e *elaborator) signature(d *syntax.Decl) (*Term, error) {
 
 func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 	d := Decl{Kind: strings.ToLower(sd.Kind.String()), Name: sd.Name, Span: sd.Span, Modifiers: append([]string(nil), sd.Modifiers...)}
+	e.solvers = nil
 	for _, c := range sd.Contracts {
-		if c.Kind == syntax.ContractProofBudget {
+		switch c.Kind {
+		case syntax.ContractProofBudget:
 			d.ProofBudget, _ = strconv.ParseUint(c.Text, 10, 64)
+		case syntax.ContractSolver:
+			e.solvers = []string{c.Text}
+			if c.Text == "both" {
+				e.solvers = []string{"z3", "cvc5"}
+			}
 		}
 	}
 	e.budget = d.ProofBudget
+	// Only a function body has a declared row to resolve operations in.
+	e.rowExpect = Row{}
 	for _, a := range sd.Attributes {
 		// Each argument of @[a, b(1, 2)] is one attribute: "a", "b(1,2)".
 		for _, arg := range a.Args {
-			text := arg.Name
-			if len(arg.Values) > 0 {
-				text += "(" + strings.Join(arg.Values, ",") + ")"
-			}
-			d.Attributes = append(d.Attributes, text)
+			d.Attributes = append(d.Attributes, FormatAttr(arg.Name, arg.Values...))
 		}
 	}
 	locals := map[string]bool{}
@@ -402,7 +627,7 @@ func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 	d.Effect = e.elabRowOrEmpty(sd.Effect)
 	d.Grade = e.elabGradeOrZero(sd.Grade)
 	for _, c := range sd.Contracts {
-		cc, err := e.elabContract(&c, k, locals)
+		cc, err := e.elabContract(&c, k, result, locals)
 		if err != nil {
 			return d, err
 		}
@@ -422,17 +647,16 @@ func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 	case syntax.DeclProtocol:
 		d.Kind = "protocol"
 		for _, f := range sd.Fields {
-			// A protocol field is a session type, kept as its text.
-			text := f.Name
-			if f.Type != nil && f.Type.Name != "" {
-				text = f.Type.Name
+			if f.Session == nil {
+				return d, typeError(f.Span, "protocol role %s needs a session type", f.Name)
 			}
-			if _, err := parseSession(text); err != nil {
-				return d, typeError(f.Span, "invalid session %s: %v", f.Name, err)
+			s, err := e.elabSession(f.Session, k, nil)
+			if err != nil {
+				return d, err
 			}
-			d.Fields = append(d.Fields, &Field{Name: f.Name, Type: &Term{Kind: KSess, Name: text, Span: f.Span}, Span: f.Span})
+			d.Fields = append(d.Fields, &Field{Name: f.Name, Type: sessionTerm(s), Span: f.Span})
 		}
-		if err = checkSessionProtocol(&d); err != nil {
+		if err = checkSessionProtocol(k, &d); err != nil {
 			return d, err
 		}
 	case syntax.DeclHandler:
@@ -446,7 +670,7 @@ func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 		if err := e.elabHandlerClauses(&d, &sd, k); err != nil {
 			return d, err
 		}
-	case syntax.DeclTheorem, syntax.DeclLemma, syntax.DeclLaw:
+	case syntax.DeclTheorem, syntax.DeclLemma:
 		d.Kind = strings.ToLower(sd.Kind.String())
 		if err = e.elabTheorem(&d, k, &sd); err != nil {
 			return d, err
@@ -464,47 +688,36 @@ func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 				d.Result = d.Body.Type
 			}
 			declared := sd.Effect != nil
+			graded := sd.Grade != nil
+			if !graded && d.Result != nil && d.Result.Kind == KGradeAnn {
+				// `: T [g]` declares the grade on the result type.
+				d.Grade, graded = d.Result.Grade, true
+			}
 			if !declared && d.Result != nil && d.Result.Kind == KComputation {
 				// `: T ! row` declares the row on the result type.
 				d.Effect, declared = d.Result.Effect, true
 			}
 			bound := d.Grade
-			if sd.Grade == nil {
+			if !graded {
 				bound = d.Body.Grade // undeclared grades are inferred below
 			}
 			if !declared {
 				d.Effect = d.Body.Effect
-			} else if err = subeffect(d.Body.Effect, d.Effect, d.Body.Grade, bound); err != nil {
+			}
+			if err = subeffect(d.Body.Effect, d.Effect, d.Body.Grade, bound); err != nil {
 				return d, typeError(sd.Span, "%v", err)
 			}
-			if sd.Grade == nil {
+			if !graded {
 				d.Grade = d.Body.Grade
 			}
+		} else if sd.Effect == nil && d.Result != nil && d.Result.Kind == KComputation {
+			// A declaration without a body (a foreign function) declares
+			// its row on the result type as well.
+			d.Effect = d.Result.Effect
 		}
 	}
 
-	for i, c := range d.Contracts {
-		if c.Kind == "decreases" && i < len(sd.Contracts) && sd.Contracts[i].Term != nil {
-			d.Metric, err = e.checkExpr(k, sd.Contracts[i].Term, nil)
-			if err != nil {
-				return d, err
-			}
-		}
-		if c.Kind == "decreasing_by" {
-			for _, t := range sd.Contracts {
-				if t.Kind == syntax.ContractDecreasingBy && len(t.Tactics) > 0 {
-					d.DecreaseProof = &Proof{Kind: PTactic, Tactic: t.Tactics[0].Name, Goal: "decrease"}
-				}
-			}
-		}
-		if c.Kind == "proof_budget" {
-			d.ProofBudget, _ = strconv.ParseUint(c.Text, 10, 64)
-		}
-		if c.Kind == "solver" {
-			d.Solver = c.Text
-		}
-	}
-	if err = e.dischargeContracts(&d); err != nil {
+	if err = e.elabContracts(&d, &sd); err != nil {
 		return d, err
 	}
 	return d, nil
@@ -512,11 +725,13 @@ func (e *elaborator) elabDecl(sd syntax.Decl) (Decl, error) {
 
 // declBinders elaborates a declaration's binders, preceded by the
 // implicit arguments its signature uses without binding (functions and
-// theorems only).
+// theorems only). A function's implicit binder written without a
+// multiplicity starts erased and is recorded in e.inferred: inferMults
+// makes it unrestricted if the body uses it at run time.
 func (e *elaborator) declBinders(sd *syntax.Decl, k *kenv) ([]*Binding, *kenv, error) {
 	var binds []*Binding
 	switch sd.Kind {
-	case syntax.DeclFn, syntax.DeclResearch, syntax.DeclTheorem, syntax.DeclLemma, syntax.DeclLaw, syntax.DeclInstance:
+	case syntax.DeclFn, syntax.DeclTheorem, syntax.DeclLemma, syntax.DeclInstance:
 		names := make([]string, len(sd.Binders))
 		types := make([]*syntax.TypeExpr, 0, len(sd.Binders)+1)
 		for i := range sd.Binders {
@@ -530,20 +745,126 @@ func (e *elaborator) declBinders(sd *syntax.Decl, k *kenv) ([]*Binding, *kenv, e
 			k = k.bind(b.Name, b.Type, b.Mult)
 		}
 	}
+	fn := sd.Kind == syntax.DeclFn
+	var open []*Binding
 	for i := range sd.Binders {
-		b, err := e.elabBinder(&sd.Binders[i], k, map[string]bool{})
+		sb := &sd.Binders[i]
+		b, err := e.elabBinder(sb, k, map[string]bool{})
 		if err != nil {
 			return nil, nil, err
 		}
+		sortErased := false
 		if b.Implicit && b.Type != nil {
 			if s, err := sortOfSort(b.Type); err == nil || s.prop {
 				b.Mult = ir.Erased // type and proof arguments have no runtime representation
+				sortErased = true
 			}
+		}
+		if fn && !sortErased && sb.Kind == syntax.BinderImplicit && !sb.MultGiven && (sb.Type == nil || sb.Type.Kind != syntax.TypeMult) {
+			b.Mult = ir.Erased
+			open = append(open, b)
 		}
 		binds = append(binds, b)
 		k = e.bindAll(k, []*Binding{b})
 	}
+	if fn {
+		if len(open) > 0 {
+			e.inferred[sd.Name] = open
+		} else {
+			delete(e.inferred, sd.Name)
+		}
+	}
 	return binds, k, nil
+}
+
+// settleUsage runs the usage check of one elaborated declaration, so a
+// multiplicity violation is an elaboration error at the offending use. A
+// function's implicit binders written without a multiplicity get theirs
+// first (inferMults); its signature then has them, for its own recursive
+// calls and for every later caller. The declarations admitted before a
+// binder became unrestricted saw it erased: settleInferredMults checks
+// them again.
+func (e *elaborator) settleUsage(d *Decl) error {
+	if d.Body == nil {
+		return nil
+	}
+	open := e.inferred[d.Name]
+	if open == nil {
+		return checkLinearity(e.env(), d)
+	}
+	e.globals[d.Name] = signatureOf(d)
+	changed, err := e.inferMults(d, open)
+	if changed {
+		e.stale = len(e.md.Decls)
+	}
+	return err
+}
+
+// inferMults makes each of open, implicit binders of d written without a
+// multiplicity and erased so far, unrestricted when d's body uses it at
+// run time, and reports whether any changed. The returned error is the
+// usage check's verdict on the final multiplicities. An erased use of a
+// name that stays after its binder became unrestricted is of a variable
+// shadowing it: that binder stays erased and the use is the error.
+func (e *elaborator) inferMults(d *Decl, open []*Binding) (bool, error) {
+	changed := false
+	var last *erasedUse
+	var flipped *Binding
+	for {
+		err := checkLinearity(e.env(), d)
+		var use erasedUse
+		if !errors.As(err, &use) {
+			return changed, err
+		}
+		if last != nil && use.name == last.name && use.diag.Span == last.diag.Span {
+			flipped.Mult = ir.Erased
+			return changed, use.diag
+		}
+		i := slices.IndexFunc(open, func(b *Binding) bool { return b.Name == use.name && b.Mult == ir.Erased })
+		if i < 0 {
+			return changed, use.diag
+		}
+		flipped, last = open[i], &use
+		flipped.Mult = ir.Unrestricted
+		changed = true
+	}
+}
+
+// settleInferredMults finishes multiplicity inference once every
+// declaration is elaborated. A function admitted before a callee's
+// binder became unrestricted inferred its own binders and was checked
+// with that binder erased, so inference repeats until no binder changes,
+// and the stale declarations (all, if a binder changed here) are checked
+// again against the final signatures.
+func (e *elaborator) settleInferredMults() error {
+	if e.stale == 0 {
+		return nil
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range e.md.Decls {
+			d := &e.md.Decls[i]
+			open := e.inferred[d.Name]
+			if open == nil || d.Body == nil {
+				continue
+			}
+			c, err := e.inferMults(d, open)
+			if err != nil {
+				return fmt.Errorf("core: declaration %s: %w", d.Name, err)
+			}
+			if c {
+				changed, e.stale = true, len(e.md.Decls)
+			}
+		}
+	}
+	for i := range e.stale {
+		if d := &e.md.Decls[i]; d.Body != nil && e.inferred[d.Name] == nil {
+			if err := checkLinearity(e.env(), d); err != nil {
+				return fmt.Errorf("core: declaration %s: %w", d.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (e *elaborator) bindAll(k *kenv, binds []*Binding) *kenv {
@@ -569,6 +890,19 @@ func (e *elaborator) elabBinder(b *syntax.Binder, k *kenv, locals map[string]boo
 			out.Mult, ty = ty.Mult, ty.Args[0]
 		}
 		out.Type = ty
+	}
+	if out.Name == "" && out.Instance {
+		// An anonymous instance binder `[C T]` is used only through
+		// instance resolution. Its name starts with `$`, which no source
+		// identifier can spell, so it never captures, and is otherwise an
+		// identifier of the formula language (the class type with every
+		// other character `_`), so obligations may mention it.
+		out.Name = "$inst_" + strings.Map(func(r rune) rune {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return r
+			}
+			return '_'
+		}, out.Type.String())
 	}
 	return out, nil
 }
@@ -635,7 +969,7 @@ func (e *elaborator) elabType(t *syntax.TypeExpr, k *kenv, locals map[string]boo
 		out := e.node(KRefine, t.Span)
 		out.Name = t.Name
 		out.Args = []*Term{base}
-		f, err := lowerFormula(t.Pred, e.formulaNames(k, t.Name))
+		f, err := e.lowerScoped(t.Pred, k, map[string]*Term{t.Name: base})
 		if err != nil {
 			return nil, err
 		}
@@ -665,6 +999,7 @@ func (e *elaborator) elabType(t *syntax.TypeExpr, k *kenv, locals map[string]boo
 				return nil, err
 			}
 			out.Args = []*Term{res}
+			out.Effect = e.arrowRow(t, out)
 			return out, nil
 		}
 		left, err := e.elabType(t.Left, k, locals)
@@ -684,6 +1019,7 @@ func (e *elaborator) elabType(t *syntax.TypeExpr, k *kenv, locals map[string]boo
 			return nil, err
 		}
 		out.Args = []*Term{res}
+		out.Effect = e.arrowRow(t, out)
 		return out, nil
 	case syntax.TypeMult:
 		inner, err := e.elabType(t.Result, k, locals)
@@ -717,33 +1053,25 @@ func (e *elaborator) elabType(t *syntax.TypeExpr, k *kenv, locals map[string]boo
 		}
 		return out, nil
 	case syntax.TypeCap:
-		out := e.node(KCap, t.Span)
-		out.Name = t.Cap
-		return out, nil
+		return e.elabCapType(t, k, locals)
 	case syntax.TypeSess:
 		out := e.node(KSess, t.Span)
 		out.Name = t.Name
-		for i := range t.Args {
-			a, err := e.elabType(&t.Args[i], k, locals)
-			if err != nil {
-				return nil, err
-			}
-			out.Args = append(out.Args, a)
-		}
 		return out, nil
 	case syntax.TypeSum:
 		return e.elabTypeSum(t, k, locals)
 	case syntax.TypeLit, syntax.TypeOp:
 		return e.elabIndexTerm(t, k, locals)
-	case syntax.TypeLens, syntax.TypeApp:
+	case syntax.TypeLens:
+		// `lens S A` is the std::lens structure applied: Lens S A.
+		lens := &syntax.TypeExpr{Kind: syntax.TypeName, Name: "Lens", Args: []syntax.TypeExpr{*t.Left, *t.Right}, Span: t.Span}
+		return e.elabType(lens, k, locals)
+	case syntax.TypeApp:
 		if t.Name == "Array" && len(t.Args) != 1 {
 			return nil, typeError(t.Span, "Array takes its element type: Array<T>")
 		}
 		out := e.node(KCon, t.Span)
 		out.Name = t.Name
-		if out.Name == "" {
-			out.Name = "Tuple"
-		}
 		for i := range t.Args {
 			a, err := e.elabType(&t.Args[i], k, locals)
 			if err != nil {
@@ -758,7 +1086,7 @@ func (e *elaborator) elabType(t *syntax.TypeExpr, k *kenv, locals map[string]boo
 }
 
 func isDataConstructor(k *kenv, name string) bool {
-	_, ok := k.ctors[name]
+	_, ok := k.ctors.Get(name)
 	return ok
 }
 
@@ -789,15 +1117,12 @@ func (e *elaborator) elabRow(r *syntax.Row) Row {
 	out := Row{Closed: r.Tail == "∅" || r.Tail == ""}
 	for _, item := range r.Items {
 		label := item.Name
-		if len(item.Args) > 0 || item.Pred != nil {
+		if len(item.Args) > 0 {
 			parts := make([]string, 0, len(item.Args))
 			for _, a := range item.Args {
 				parts = append(parts, typeText(&a))
 			}
 			label += "<" + strings.Join(parts, ",") + ">"
-			if item.Pred != nil {
-				label += "[" + item.Pred.String() + "]"
-			}
 		}
 		out.Labels = append(out.Labels, label)
 	}
@@ -868,8 +1193,41 @@ func (e *elaborator) elabGrade(g *syntax.GradeExpr) Grade {
 		}
 	case syntax.GradeCeil:
 		out.Op, out.Text = ir.GCeil, exprText(g.Term)
+	case syntax.GradeSub:
+		// a - b is a plus the linear term -b: a difference is linear
+		// arithmetic of the parameters, not a semiring operation. The
+		// resource check proves the whole bound non-negative where it is
+		// declared.
+		left, right := e.elabGrade(&g.Args[0]), Grade{Op: ir.GCeil, Text: "-" + gradeArithText(&g.Args[1])}
+		out.Op, out.Args = ir.GAdd, []*Grade{&left, &right}
 	}
 	return out
+}
+
+// gradeArithText renders a grade expression as the arithmetic text of a
+// ⌈…⌉ term. Only linear forms render as arithmetic; ω, min, max and
+// ⌈log₂ …⌉ render as text the bound's reader rejects as not linear.
+func gradeArithText(g *syntax.GradeExpr) string {
+	switch g.Kind {
+	case syntax.GradeInt:
+		return strconv.FormatUint(g.Value, 10)
+	case syntax.GradeVar:
+		return g.Name
+	case syntax.GradeCeil:
+		return "(" + exprText(g.Term) + ")"
+	case syntax.GradeAdd, syntax.GradeSub, syntax.GradeMul:
+		if len(g.Args) == 2 {
+			op := map[syntax.GradeKind]string{syntax.GradeAdd: " + ", syntax.GradeSub: " - ", syntax.GradeMul: " * "}[g.Kind]
+			return "(" + gradeArithText(&g.Args[0]) + op + gradeArithText(&g.Args[1]) + ")"
+		}
+	case syntax.GradeInf:
+		return "ω"
+	case syntax.GradeMin:
+		return "min"
+	case syntax.GradeMax:
+		return "max"
+	}
+	return "?"
 }
 
 func exprText(x *syntax.Expr) string {
@@ -894,7 +1252,7 @@ func exprText(x *syntax.Expr) string {
 	}
 }
 
-func (e *elaborator) elabContract(c *syntax.Contract, k *kenv, locals map[string]bool) (*Contract, error) {
+func (e *elaborator) elabContract(c *syntax.Contract, k *kenv, result *Term, locals map[string]bool) (*Contract, error) {
 	out := &Contract{Kind: c.Kind.String(), Text: c.Text, Span: c.Span, Values: append([]string(nil), c.Values...)}
 	if c.Kind == syntax.ContractFlow {
 		clause, err := parseFlowClause(c.Text)
@@ -905,7 +1263,7 @@ func (e *elaborator) elabContract(c *syntax.Contract, k *kenv, locals map[string
 		return out, nil
 	}
 	if c.Pred != nil {
-		f, err := lowerFormula(c.Pred, e.formulaNames(k, "result"))
+		f, err := e.lowerScoped(c.Pred, k, map[string]*Term{"result": result})
 		if err != nil {
 			return nil, err
 		}
@@ -974,10 +1332,25 @@ func (e *elaborator) elabPattern(p *syntax.Pattern) *Pattern {
 		out.Kind = PatWildcard
 	case syntax.PatternLiteral:
 		out.Kind = PatLiteral
+		if p.Lit == syntax.LitChar {
+			// A Char is its code point: the pattern compares words.
+			if r, err := charLiteral(p.Name); err == nil {
+				out.Lit = strconv.Itoa(int(r))
+			}
+		}
 	case syntax.PatternCtor:
 		out.Kind = PatCtor
 	case syntax.PatternTuple:
+		// `(p, q, r)` is the pair pattern `(p, (q, r))`.
 		out.Kind = PatTuple
+		out.Args = []*Pattern{e.elabPattern(&p.Args[0])}
+		rest := p.Args[1:]
+		if len(rest) == 1 {
+			out.Args = append(out.Args, e.elabPattern(&rest[0]))
+		} else {
+			out.Args = append(out.Args, e.elabPattern(&syntax.Pattern{Kind: syntax.PatternTuple, Args: rest, Span: spanFrom(rest[0].Span, p.Span)}))
+		}
+		return out
 	case syntax.PatternInl:
 		out.Kind = PatInl
 	case syntax.PatternInr:
@@ -1099,15 +1472,20 @@ func (e *elaborator) elabBranching(k *kenv, x *syntax.Expr, want *Term) (*Term, 
 }
 
 // baseCompatible reports whether a value of type got may stand where want
-// is expected up to refinements: equal types, or equal value bases (Nat
-// widened to Int, top-level refinements erased). Refinements are not
-// checked here: the verification conditions (vcgen.go) carry them.
+// is expected up to refinements: equal types, or a function type with
+// smaller latent rows (subArrow), or equal value bases (Nat widened to
+// Int, top-level refinements erased), or a capability that grants at
+// least the wanted authority (capSubsumes). Refinements are not checked
+// here: the verification conditions (vcgen.go) carry them.
 func baseCompatible(k *kenv, got, want *Term) bool {
 	g, w := unwrapComputation(got), unwrapComputation(want)
 	if g != nil && g.Kind == KCon && g.Name == "Never" {
 		return true
 	}
-	if defEqIn(k, g, w) {
+	if g != nil && w != nil && g.Kind == KCap && w.Kind == KCap {
+		return capSubsumes(k, g, w)
+	}
+	if defEqIn(k, g, w) || subArrow(k, g, w) {
 		return true
 	}
 	return defEqIn(k, valueBase(g), valueBase(w))
@@ -1155,6 +1533,8 @@ func (e *elaborator) checkExpr(k *kenv, x *syntax.Expr, want *Term) (*Term, erro
 			return e.checkExpr(k, &syntax.Expr{Kind: syntax.ExprIdent, Name: name, Span: x.Span}, want)
 		}
 		got, err = e.elabField(k, x, nil)
+	case want != nil && x.Kind == syntax.ExprTuple:
+		got, err = e.elabPair(k, x, want)
 	case want != nil && (x.Kind == syntax.ExprInl || x.Kind == syntax.ExprInr):
 		if sum := whnfType(k, unwrapComputation(want)); sum != nil && sum.Kind == KSum && len(sum.Args) == 2 {
 			out := e.node(KInl, x.Span)
@@ -1328,7 +1708,8 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		}
 		return sortTerm, nil
 	case syntax.ExprLit:
-		if x.Text == "()" {
+		if x.Lit == syntax.LitInt && x.Text == "()" {
+			// The unit literal `()`; the string "()" is a string.
 			out := e.node(KUnit, x.Span)
 			out.Type = unitType()
 			return out, nil
@@ -1344,7 +1725,11 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		case syntax.LitString:
 			out.Name, out.Text = "string", x.Text
 		case syntax.LitChar:
-			out.Name, out.Text = "char", x.Text
+			r, err := charLiteral(x.Text)
+			if err != nil {
+				return nil, typeError(x.Span, "%v", err)
+			}
+			out.Name, out.Text, out.Value = "char", x.Text, uint64(r)
 		case syntax.LitBool:
 			out.Name, out.Text = "bool", x.Text
 		}
@@ -1383,22 +1768,7 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 	case syntax.ExprBy:
 		return e.elabByExpr(k, x)
 	case syntax.ExprComptime:
-		inner, err := e.inferExpr(k, x.Body)
-		if err != nil {
-			return nil, err
-		}
-		n, isBool, err := comptimeEval(inner, e.decls)
-		if err != nil {
-			return nil, typeError(x.Span, "%v", err)
-		}
-		out := e.node(KLit, x.Span)
-		if isBool {
-			out.Name, out.Text = "bool", strconv.FormatBool(n != 0)
-		} else {
-			out.Name, out.Text, out.Value = "int", strconv.FormatInt(n, 10), uint64(n)
-		}
-		out.Type = e.typeOfLit(out)
-		return out, nil
+		return e.comptime(k, x)
 	case syntax.ExprQuote, syntax.ExprUnquote:
 		return nil, typeError(x.Span, "%s is only valid inside a macro body", x.Kind)
 	case syntax.ExprAtomic, syntax.ExprSynchronous:
@@ -1410,7 +1780,7 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		}
 		out.Args = []*Term{inner}
 		out.Type = inner.Type
-		out.Effect = rowUnion(inner.Effect, Row{Labels: []string{"atom<L>"}})
+		out.Effect = rowUnion(inner.Effect, atomicRow)
 		out.Grade = gradeSeq(inner.Grade, gradeOne())
 		return out, nil
 	case syntax.ExprHandle:
@@ -1454,17 +1824,7 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		out.Type = unitType()
 		return out, nil
 	case syntax.ExprRevise, syntax.ExprRevoke, syntax.ExprConsume:
-		out := e.node(KPrim, x.Span)
-		out.Name = strings.ToLower(x.Kind.String())
-		for _, a := range x.Args {
-			arg, err := e.inferExpr(k, a)
-			if err != nil {
-				return nil, err
-			}
-			out.Args = append(out.Args, arg)
-		}
-		out.Type = unitType()
-		return out, nil
+		return e.elabAuthority(k, x)
 	case syntax.ExprBorrow:
 		out := e.node(KBorrow, x.Span)
 		orig, ok := k.lookup(x.Name)
@@ -1497,7 +1857,9 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		}
 		out.Args = []*Term{body}
 		out.Type = body.Type
-		out.Effect = rowUnion(body.Effect, Row{Labels: []string{"alloc<R>"}})
+		// Opening a region allocates nothing itself: the allocations
+		// in its body carry their own effects.
+		out.Effect = body.Effect
 		return out, nil
 	case syntax.ExprAs:
 		// Type ascription: the value is checked against the target, which
@@ -1533,21 +1895,7 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 	case syntax.ExprRecord:
 		return e.elabRecord(k, x, nil)
 	case syntax.ExprTuple:
-		out := e.node(KProd, x.Span)
-		ty := e.node(KCon, x.Span)
-		ty.Name = "Prod"
-		for _, a := range x.Args {
-			v, err := e.inferExpr(k, a)
-			if err != nil {
-				return nil, err
-			}
-			out.Args = append(out.Args, v)
-			ty.Args = append(ty.Args, unwrapComputation(v.Type))
-			out.Effect = rowUnion(out.Effect, v.Effect)
-			out.Grade = gradeSeq(out.Grade, v.Grade)
-		}
-		out.Type = ty
-		return out, nil
+		return e.elabPair(k, x, nil)
 	case syntax.ExprInl, syntax.ExprInr:
 		out := e.node(KInl, x.Span)
 		if x.Kind == syntax.ExprInr {
@@ -1576,7 +1924,7 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		// `assume φ` asserts φ: a verification condition proves it where
 		// it occurs (vcgen.go).
 		out := e.node(KAssume, x.Span)
-		f, err := lowerFormula(x.Pred, e.formulaNames(k))
+		f, err := e.lowerScoped(x.Pred, k, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1584,9 +1932,15 @@ func (e *elaborator) inferExpr(k *kenv, x *syntax.Expr) (*Term, error) {
 		out.Type = propType()
 		return out, nil
 	case syntax.ExprTick:
+		// `tick e` is e, charged one unit of cost.
+		inner, err := e.inferExpr(k, x.Body)
+		if err != nil {
+			return nil, err
+		}
 		out := e.node(KTick, x.Span)
-		out.Type = unitType()
-		out.Grade = gradeOne()
+		out.Args = []*Term{inner}
+		out.Type, out.Effect = inner.Type, inner.Effect
+		out.Grade = gradeSeq(gradeOne(), inner.Grade)
 		return out, nil
 	case syntax.ExprBlock:
 		return e.elabBlock(k, x)
@@ -1645,8 +1999,10 @@ func (e *elaborator) typeOfLit(t *Term) *Term {
 	switch t.Name {
 	case "bool":
 		return boolType()
-	case "string", "char":
+	case "string":
 		return con("String")
+	case "char":
+		return con("Char")
 	case "float":
 		return con("Float")
 	default:
@@ -1709,6 +2065,23 @@ func (e *elaborator) elabOp(k *kenv, x *syntax.Expr) (*Term, error) {
 		if name != "fadd" && name != "fsub" && name != "fmul" && name != "fdiv" {
 			out.Type = boolType()
 		}
+		return out, nil
+	}
+	if lc, rc := isChar(left.Type), isChar(right.Type); lc || rc {
+		// Characters are ordered by code point and have no arithmetic.
+		if !lc || !rc {
+			other := right.Type
+			if !lc {
+				other = left.Type
+			}
+			return nil, typeError(x.Span, "%s mixes Char and %s; convert with char_code or char_of_code", x.Name, other)
+		}
+		switch x.Name {
+		case "=", "==", "≡", "≠", "!=", "<", "≤", "<=", ">", "≥", ">=":
+		default:
+			return nil, typeError(x.Span, "operator %s is not defined on Char", x.Name)
+		}
+		out.Type = boolType()
 		return out, nil
 	}
 	out.Type = primResultType(x.Name, left.Type, right.Type, nil)
@@ -1776,20 +2149,17 @@ func (e *elaborator) elabTheorem(d *Decl, k *kenv, sd *syntax.Decl) error {
 		return nil
 	}
 	c := declContext(d)
-	tp := &tacticProver{env: env, source: e.file}
+	tp := e.tacticProver(env)
 	var proof *Proof
 	var err error
 	switch {
 	case sd.Proof == nil:
-		proof, err = tp.prove(goal, c, []syntax.Tactic{{Name: "smt", Span: d.Span}})
+		proof, err = tp.prove(goal, c, nil)
 	case sd.Proof.Kind == syntax.ProofTerm && sd.Proof.Term != nil:
 		proof, err = e.proofTerm(goal, c, sd.Proof.Term)
 	default:
 		if len(sd.Proof.Tactics) == 0 {
 			return typeError(d.Span, "empty proof block")
-		}
-		if e.budget > 0 && uint64(len(sd.Proof.Tactics)) > e.budget {
-			return typeError(d.Span, "proof budget %d exceeded by %d tactics", e.budget, len(sd.Proof.Tactics))
 		}
 		proof, err = tp.prove(goal, c, e.canonTactics(sd.Proof.Tactics))
 	}
@@ -1811,22 +2181,74 @@ func (e *elaborator) elabTheorem(d *Decl, k *kenv, sd *syntax.Decl) error {
 
 // formulaNames resolves the names of a formula: a name bound in k (or one
 // of the formula's own binders, bound) stays; a global — a constructor, a
-// function, by short opened or alias-qualified name — becomes canonical.
+// function, by short opened or alias-qualified name — becomes canonical,
+// and a class method its projection.
 func (e *elaborator) formulaNames(k *kenv, bound ...string) func(string) string {
 	return func(name string) string {
 		if hasBinding(k, name) || slices.Contains(bound, name) {
 			return name
 		}
-		return e.canon(name)
+		c := e.canon(name)
+		if _, ok := e.env().globalType(c); !ok {
+			if p, ok := e.methods[c]; ok {
+				return p
+			}
+		}
+		return c
 	}
 }
 
-func varNames(c *pctx) []string {
-	out := make([]string, 0, len(c.vars))
-	for n := range c.vars {
-		out = append(out, n)
+// formulaScope resolves the names of a formula in scope k with the
+// formula's own binders (bound, by type): formulaNames resolves them, and
+// a name is a Float by its type, a function's by its result.
+func (e *elaborator) formulaScope(k *kenv, bound map[string]*Term) formulaScope {
+	names := make([]string, 0, len(bound))
+	for n := range bound {
+		names = append(names, n)
 	}
-	return out
+	return formulaScope{
+		canon: e.formulaNames(k, names...),
+		float: func(name string) bool {
+			if t, ok := bound[name]; ok {
+				return floatValued(t)
+			}
+			if b, ok := k.lookup(name); ok {
+				return floatValued(b.Type)
+			}
+			t, ok := e.env().globalType(e.canon(name))
+			return ok && floatValued(t)
+		},
+	}
+}
+
+// floatValued reports whether a value of type t, applied to all its
+// arguments, is a Float.
+func floatValued(t *Term) bool {
+	for {
+		_, rest, ok := piHead(unwrapComputation(typeBase(t)))
+		if !ok {
+			break
+		}
+		t = rest
+	}
+	b := valueBase(t)
+	return b != nil && b.Kind == KCon && b.Name == "Float"
+}
+
+// lowerScoped lowers a source formula in scope k with the formula's own
+// binders (bound, by type): names resolve as formulaScope does, and a
+// method applied without its instance takes the one in scope
+// (completeMethods).
+func (e *elaborator) lowerScoped(f *syntax.Formula, k *kenv, bound map[string]*Term) (*Formula, error) {
+	out, err := lowerFormula(f, e.formulaScope(k, bound))
+	if err != nil {
+		return nil, err
+	}
+	out, err = e.completeMethods(out, k)
+	if err != nil {
+		return nil, typeError(f.Span, "%v", err)
+	}
+	return out, nil
 }
 
 // canonTactics resolves the declaration names tactics cite (the laws of
@@ -1855,7 +2277,7 @@ func (e *elaborator) proofTerm(goal *Formula, c *pctx, x *syntax.Expr) (*Proof, 
 		}
 		return &Proof{Kind: PRefl, Span: x.Span}, nil
 	case syntax.ExprAssume:
-		f, err := lowerFormula(x.Pred, e.formulaNames(nil, varNames(c)...))
+		f, err := lowerFormula(x.Pred, e.formulaScope(nil, c.vars))
 		if err != nil {
 			return nil, err
 		}
@@ -1867,7 +2289,7 @@ func (e *elaborator) proofTerm(goal *Formula, c *pctx, x *syntax.Expr) (*Proof, 
 		}
 		return nil, typeError(x.Pred.Span, "%s is not a hypothesis in context", x.Pred)
 	case syntax.ExprBy:
-		tp := &tacticProver{env: e.proofEnv(), source: e.file}
+		tp := e.tacticProver(e.proofEnv())
 		return tp.prove(goal, c, e.canonTactics(x.Tactics))
 	}
 	return nil, fmt.Errorf("core: %s is not a proof of %s", x.Kind, goal)
@@ -1877,11 +2299,20 @@ func (e *elaborator) proofTerm(goal *Formula, c *pctx, x *syntax.Expr) (*Proof, 
 // certifies each. Subtractions of Nat operands are typed Nat first where
 // the path condition proves them non-negative (choices.md C1).
 func (e *elaborator) verifyBody(d *Decl, decls map[string]*Decl) error {
-	g := newVCGen(e.env(), decls)
+	g := newVCGen(e.env(), track.Wrap(decls))
 	if hasNatSubtraction(d.Body) {
 		g.natSub = func(ctx *lctx, t *Term, a, b *LinExpr) {
 			diff, err := linSub(a, b)
 			if err != nil {
+				return
+			}
+			if isConstLin(diff) {
+				// A constant difference (a negative literal is written
+				// 0 - k) is decided by its value: certifying it would
+				// search the path condition for a contradiction.
+				if diff.Const >= 0 {
+					t.Type = con("Nat")
+				}
 				return
 			}
 			text, err := canonText(atomF(diff, CompGe, &LinExpr{}))
@@ -1993,42 +2424,6 @@ func formulaOrNil(goal string) *Formula {
 		return nil
 	}
 	return f
-}
-
-func (e *elaborator) dischargeContracts(d *Decl) error {
-	constraints := []gradeConstraint{}
-	for _, c := range d.Contracts {
-		switch c.Kind {
-		case "ensures":
-			if d.Body == nil {
-				return typeError(c.Span, "ensures needs a body to verify it against")
-			}
-		case "allocation", "stack":
-			expr, inf := gradeAffine(*c.Grade)
-			if inf || expr == nil {
-				return typeError(c.Span, "%s bound is infinite", c.Kind)
-			}
-			constraints = append(constraints, gradeConstraint{Expr: expr, Kind: c.Kind, Span: c.Span})
-		case "no_alloc":
-			if d.Effect.Contains("alloc<R>") || d.Effect.Contains("alloc") {
-				return typeError(c.Span, "function declares no_alloc but its row contains alloc")
-			}
-		case "no_race":
-			if d.Effect.Contains("atom<L>") && len(d.Params) == 0 {
-				return typeError(c.Span, "atom effect without a location capability can race")
-			}
-		case "no_syscall":
-			if d.Effect.Contains("io") {
-				return typeError(c.Span, "effect io violates no_syscall")
-			}
-		}
-	}
-	if len(constraints) > 0 {
-		if _, err := solveGrades(constraints, nil); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // elabApp elaborates an application; want, when known, is the expected
@@ -2160,9 +2555,7 @@ func (e *elaborator) elabApp(k *kenv, x *syntax.Expr, want *Term) (*Term, error)
 			if checked, err = e.inferExpr(k, arg); err != nil {
 				return nil, err
 			}
-			if err := rowInstantiation(want, checked.Type, rows); err != nil {
-				return nil, typeError(arg.Span, "%v", err)
-			}
+			rowInstantiation(want, checked.Type, rows)
 			if inst := substRows(want, rows); !baseCompatible(k, checked.Type, inst) {
 				return nil, typeError(arg.Span, "expected %s but expression has type %s", inst, checked.Type)
 			}
@@ -2178,6 +2571,9 @@ func (e *elaborator) elabApp(k *kenv, x *syntax.Expr, want *Term) (*Term, error)
 		ty = substTerm(rest, b.Name, checked)
 		out.Effect = rowUnion(out.Effect, checked.Effect)
 		out.Grade = gradeSeq(out.Grade, checked.Grade)
+	}
+	if err := checkRowBounds(rows, e.kernel.native.At); err != nil {
+		return nil, typeError(x.Span, "%v", err)
 	}
 	if want != nil {
 		// Checking mode: the expected type solves metavariables the

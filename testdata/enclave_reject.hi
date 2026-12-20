@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-tee line=16 message="enclave code accesses the host resource Host.file"
 module example::enclave_reject where
   @[open] import std::tee
 

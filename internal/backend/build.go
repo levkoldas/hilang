@@ -125,11 +125,13 @@ type higherOrderCounts struct {
 // handlers (core.LowerEffects: defunctionalization, then evidence
 // translation with statically resolved handlers); every call of a closure
 // known where it is made is specialized to that closure first
-// (core.SpecializeKnownClosures).
+// (core.SpecializeKnownClosures). The roots of the evidence translation
+// are a program's entry, or a separately compiled library's exported
+// functions.
 func lowerHigherOrder(md core.ModuleData) (core.ModuleData, higherOrderCounts, error) {
 	var counts higherOrderCounts
-	entry := EntryOf(md)
-	if entry == nil {
+	root, ok := EffectRoot(md)
+	if !ok {
 		out, closures, err := core.Defunctionalize(md)
 		if err != nil {
 			return md, counts, err
@@ -138,7 +140,7 @@ func lowerHigherOrder(md core.ModuleData) (core.ModuleData, higherOrderCounts, e
 		out, _ = core.SpecializeKnownClosures(out)
 		return out, counts, nil
 	}
-	out, stats, err := core.LowerEffects(md, entry.Name)
+	out, stats, err := core.LowerEffects(md, root)
 	if err != nil {
 		return md, counts, fmt.Errorf("backend: %w", err)
 	}
@@ -168,7 +170,7 @@ func Build(md core.ModuleData, target Target, cpu Features, constants map[string
 type lowering struct {
 	function func(d *core.Decl, name string, byName map[string]*core.Decl, workers map[string]string, facts Facts, layout *dataLayout, target Target) (*Function, error)
 	wrapper  func(d *core.Decl, shape EntryShape, worker string, facts Facts, layout *dataLayout, target Target) (Function, error)
-	runtime  func(name string, layout *dataLayout, buffered bool) (Function, bool)
+	runtime  func(name string, layout *dataLayout, buffered bool, target Target) (Function, bool)
 	partial  bool
 }
 
@@ -217,6 +219,7 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 	if err != nil {
 		return nil, err
 	}
+	layout.cpu = cpu
 	powCount := 0
 	for i := range md.Decls {
 		if md.Decls[i].Body != nil {
@@ -227,6 +230,11 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		md.Decls = append(md.Decls, *generatedPowerDecl())
 	}
 	exports, externs := separateDecls(md)
+	foreign, err := planForeign(md, target)
+	if err != nil {
+		return nil, err
+	}
+	layout.foreign = foreign
 	funcs := compilableFunctions(md)
 	if len(externs) > 0 {
 		funcs = slices.DeleteFunc(funcs, func(d *core.Decl) bool { return externs[d.Name] })
@@ -235,7 +243,7 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		return nil, fmt.Errorf("backend: module %q has no compilable function body", md.Module)
 	}
 
-	entry := pickEntry(funcs)
+	entry := pickEntry(funcs, md)
 	for _, d := range funcs {
 		if d.Name == entryName {
 			entry = d
@@ -279,14 +287,22 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 			if m.External == nil {
 				m.External = map[string]Signature{}
 			}
-			sig := Signature{Params: make([]Class, len(d.Params)), Result: classOf(d.Result)}
-			for i, p := range d.Params {
-				if p != nil {
-					sig.Params[i] = classOf(p.Type)
-				}
-			}
+			sig := externSignature(d)
 			m.External[d.Name] = sig
+			if len(sig.Params) != len(d.Params) {
+				if layout.externClosures == nil {
+					layout.externClosures = map[string][]int{}
+				}
+				layout.externClosures[d.Name] = core.ClosureParams(d)
+			}
 		}
+	}
+	for name, cc := range foreign.calls {
+		// The C function another object (C code) defines.
+		if m.External == nil {
+			m.External = map[string]Signature{}
+		}
+		m.External[foreignTarget(name)] = cc.sig
 	}
 
 	// Interrupt handlers are roots like the entry: the startup object's
@@ -316,7 +332,7 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		}
 	}
 	facts := factsFor(entry, constants)
-	callsWorker := len(exports) > 0 || len(interrupts) > 0
+	callsWorker := len(exports) > 0 || len(interrupts) > 0 || len(foreign.exports) > 0
 	// Separately compiled objects share no standard-output buffer: they
 	// write descriptor 1 directly.
 	buffered := len(exports) == 0 && len(externs) == 0
@@ -331,6 +347,12 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		}
 		m.Entry = entry.Name
 		m.Functions = []Function{wrapper}
+		if usesOp(&wrapper, OpArgv) {
+			m.argvProbes = entryArgvProbes(shape)
+		}
+		if m.BPF, err = bpfProgramOf(funcs, entry, shape, target); err != nil {
+			return nil, err
+		}
 		// A constant or identity entry never reaches its worker, so there
 		// is no reason to emit one. Every other entry needs the worker plus
 		// the closure of functions reachable through KApp.
@@ -349,6 +371,32 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 
 	seen := make(map[string]bool)
 	var add func(*core.Decl) error
+	// addCallable compiles d and the C-callable function name running
+	// it, planned as cc (cffi.go).
+	callables := map[string]bool{}
+	addCallable := func(d *core.Decl, name string, cc *cCall) error {
+		if callables[name] {
+			return nil
+		}
+		callables[name] = true
+		if taken[name] {
+			return fmt.Errorf("backend: the C symbol %s of %s names another function", name, d.Name)
+		}
+		if err := add(d); err != nil {
+			return err
+		}
+		worker := workers[d.Name]
+		i := slices.IndexFunc(m.Functions, func(f Function) bool { return f.Name == worker })
+		if i < 0 {
+			return fmt.Errorf("backend: %s, which C calls, has no code", d.Name)
+		}
+		fn, err := cCallableFunction(name, worker, cc, d, m.Functions[i].Params, m.Functions[i].Facts)
+		if err != nil {
+			return err
+		}
+		m.Functions = append(m.Functions, fn)
+		return nil
+	}
 	add = func(d *core.Decl) error {
 		if seen[d.Name] {
 			return nil
@@ -370,7 +418,9 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		}
 
 		var called, refs []string
-		collectCalls(d.Body, &called, &refs)
+		if !isBPFMapDecl(d) { // its body only names the map's type
+			collectCalls(d.Body, &called, &refs)
+		}
 		for _, name := range refs {
 			// A parameterless function used as a value is called.
 			if callee := byName[name]; callee != nil && len(callee.Params) == 0 {
@@ -381,13 +431,64 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 		}
 		for _, name := range called {
 			callee := byName[name]
-			if callee == nil && (core.IsBuiltin(name) || layout.byCtor[name] != nil || externs[name]) {
+			if cc := foreign.calls[name]; callee == nil && cc != nil {
+				// The C function is another object's; a callback it
+				// takes runs a closure through its C-callable entry.
+				for _, t := range cc.decl.Params {
+					if t.Kind != core.ForeignClosure {
+						continue
+					}
+					entry := byName[core.ClosureEntryName(len(t.Params))]
+					if entry == nil {
+						return fmt.Errorf("backend: %s takes a callback of %d arguments, but defunctionalization made no %s", name, len(t.Params), core.ClosureEntryName(len(t.Params)))
+					}
+					ecc, err := planCCall(target, closureEntrySignature(t))
+					if err != nil {
+						return err
+					}
+					if err := addCallable(entry, cCallableName(workers[entry.Name]), ecc); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if ks := layout.externClosures[name]; callee == nil && ks != nil {
+				// Another object's function taking closures: each
+				// crosses through the closure ABI entry of its arity.
+				for _, k := range ks {
+					if k == 0 {
+						continue
+					}
+					entry := byName[core.ClosureEntryName(k)]
+					if entry == nil {
+						return fmt.Errorf("backend: %s takes a closure of %d arguments, but defunctionalization made no %s", name, k, core.ClosureEntryName(k))
+					}
+					if err := add(entry); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if callee == nil && (core.IsBuiltin(name) || layout.byCtor[name] != nil || externs[name] || name == core.CallIndirectBuiltin) {
 				continue // lowered inline, or defined by another object
 			}
 			if callee == nil {
 				return fmt.Errorf("backend: call to unknown function %q", name)
 			}
 			if err := add(callee); err != nil {
+				return err
+			}
+		}
+		for _, name := range cFunctionTargets(d.Body, nil) {
+			callee := byName[name]
+			if callee == nil {
+				return fmt.Errorf("backend: %s %s: no function %s", core.CFunctionBuiltin, name, name)
+			}
+			cc, err := callable(target, callee, md)
+			if err != nil {
+				return err
+			}
+			if err := addCallable(callee, cCallableName(workers[name]), cc); err != nil {
 				return err
 			}
 		}
@@ -414,13 +515,30 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 			return nil, err
 		}
 	}
+	for _, d := range funcs {
+		sym, ok := foreign.exports[d.Name]
+		if !ok {
+			continue
+		}
+		cc, err := callable(target, d, md)
+		if err != nil {
+			return nil, err
+		}
+		if err := addCallable(d, sym, cc); err != nil {
+			return nil, err
+		}
+		m.Exports = append(m.Exports, sym)
+	}
 	addRuntime(m, layout, buffered && usesStdout(m), lw.runtime)
+	if err := storeArgBlock(m, layout); err != nil {
+		return nil, err
+	}
 	if len(exports) > 0 || len(externs) > 0 {
 		// Separately compiled objects share one ABI: every object reserves
 		// the arena registers, and the program's entry maps the arena.
 		m.Heap = true
 	}
-	allocates := ""
+	bpfRuntimeExternals(m)
 	spawned := map[string]bool{}
 	for fi := range m.Functions {
 		for bi := range m.Functions[fi].Blocks {
@@ -428,9 +546,6 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 				switch inst.Op {
 				case OpAlloc:
 					m.Heap = true
-					if allocates == "" {
-						allocates = m.Functions[fi].Name
-					}
 				case OpSpawn:
 					spawned[inst.Target] = true
 				}
@@ -445,18 +560,15 @@ func buildModule(md core.ModuleData, target Target, cpu Features, constants map[
 			fn.Result = ClassInt
 		}
 	}
-	if m.Heap && target == BPF {
-		// The verifier admits only statically bounded stack memory (512
-		// bytes, not shared across the frames of a call chain) and no
-		// allocator; an arena-allocated array or boxed value has nowhere
-		// to live.
-		if allocates == "" {
-			return nil, fmt.Errorf("backend: eBPF programs have no heap: separately compiled objects need the arena")
-		}
-		return nil, fmt.Errorf("backend: eBPF programs have no heap: %s allocates (an array or a boxed value), which eBPF cannot", allocates)
+	if target == BPF && (len(exports) > 0 || len(externs) > 0) {
+		// The verifier admits only statically bounded stack memory and
+		// no allocator: there is no arena for separately compiled objects
+		// to share. An eBPF program's own allocations move to its stack
+		// after optimization, or are rejected then (bpf_stack.go).
+		return nil, limitf(CapHeap, "backend: eBPF programs have no heap: separately compiled objects need the arena")
 	}
 	if len(layout.rodata.bytes) != 0 && target == BPF {
-		return nil, fmt.Errorf("backend: eBPF programs have no constant pool; strings are not supported on bpf")
+		return nil, limitf(CapConstantPool, "backend: eBPF programs have no constant pool; strings are not supported on bpf")
 	}
 	return m, nil
 }
@@ -485,20 +597,25 @@ func compilableFunctions(md core.ModuleData) []*core.Decl {
 // EntryOf returns the declaration Emit compiles as the program entry, or
 // nil when the module has no function body of its own.
 func EntryOf(md core.ModuleData) *core.Decl {
-	return pickEntry(compilableFunctions(md))
+	return pickEntry(compilableFunctions(md), md)
 }
 
 // pickEntry chooses the entry among the module's own functions: an
 // imported declaration (its name is path-qualified, a::b::f) is never the
 // program entry. A declared entry point wins whatever its parameters
 // (EntryShapeOf checks them), matching the compiler's entry evaluation;
-// then the first function of one parameter, then the first of none, then
-// the first function.
-func pickEntry(decls []*core.Decl) *core.Decl {
+// then the first function of one parameter the entry ABI admits, then the
+// first admitted one of none, then the first function (which EntryShapeOf
+// then rejects).
+func pickEntry(decls []*core.Decl, md core.ModuleData) *core.Decl {
+	admitted := func(d *core.Decl) bool {
+		_, err := EntryShapeOf(d, md)
+		return err == nil
+	}
 	for _, want := range [...]func(*core.Decl) bool{
 		func(d *core.Decl) bool { return d.Name == "main" || d.Name == "hi_main" || d.Name == "@main" },
-		func(d *core.Decl) bool { return len(d.Params) == 1 },
-		func(d *core.Decl) bool { return len(d.Params) == 0 },
+		func(d *core.Decl) bool { return len(d.Params) == 1 && admitted(d) },
+		func(d *core.Decl) bool { return len(d.Params) == 0 && admitted(d) },
 		func(*core.Decl) bool { return true },
 	} {
 		for _, d := range decls {
@@ -523,7 +640,9 @@ func factsFor(d *core.Decl, constants map[string]uint64) Facts {
 		slots[canonicalEffectLabel(label)] = i
 	}
 	f := Facts{
-		Pure:          len(labels) == 0 && !openRow,
+		// A partial function may not terminate (A2): its row does not
+		// say so, but it is no more pure than one with div.
+		Pure:          len(labels) == 0 && !openRow && !slices.Contains(d.Modifiers, "partial"),
 		Effects:       append([]string(nil), labels...),
 		EvidenceSlots: slots,
 		OpenRow:       openRow,
@@ -540,22 +659,23 @@ func factsFor(d *core.Decl, constants map[string]uint64) Facts {
 			if i, ok := paramIndex[c.Term.Name]; ok {
 				f.Secret = append(f.Secret, i)
 			}
-		case c.Kind == "flow" && len(c.Values) == 4 && c.Values[1] != "public" && c.Values[2] == "result" && c.Values[3] == "public":
+		case c.Kind == "flow" && len(c.Values) == 4 && c.Values[1] != "Public" && c.Values[2] == "result" && c.Values[3] == "Public":
 			if i, ok := paramIndex[c.Values[0]]; ok {
 				f.FlowSecret = append(f.FlowSecret, i)
 			}
-		case c.Kind == "no_alloc":
+		case c.Kind == "no_alloc", c.Kind == "allocation" && c.Grade != nil && c.Grade.String() == "0":
+			// no-alloc-verify: allocation ≤ 0 is the no_alloc contract.
 			f.NoAlloc = true
 		}
 	}
-	for _, a := range d.Attributes {
-		if v, ok := strings.CutPrefix(a, "size("); ok {
-			if n, err := strconv.Atoi(strings.TrimSuffix(v, ")")); err == nil && n > 0 {
-				f.SizeBudget = n
-			}
+	if args, ok := d.Attr("size"); ok {
+		if n, err := strconv.Atoi(args[0]); err == nil && n > 0 {
+			f.SizeBudget = n
 		}
 	}
-	if v, ok := constants[d.Name]; ok {
+	if isBPFMapDecl(d) {
+		// Its value is the map the loader patches in, never its body's.
+	} else if v, ok := constants[d.Name]; ok {
 		f.Constant = &v
 	} else if v, ok := declaredConstant(d); ok {
 		f.Constant = &v
@@ -566,13 +686,6 @@ func factsFor(d *core.Decl, constants map[string]uint64) Facts {
 }
 
 func declaredConstant(d *core.Decl) (uint64, bool) {
-	for _, a := range d.Attributes {
-		if strings.Contains(strings.ToLower(a), "const") {
-			if v, ok := parseConstToken(a); ok {
-				return v, true
-			}
-		}
-	}
 	for _, c := range d.Contracts {
 		if c == nil {
 			continue
@@ -600,11 +713,6 @@ func coldPaths(d *core.Decl) []int {
 		if n, ok := parseConstToken(s); ok && n <= 1024 && !seen[int(n)] {
 			seen[int(n)] = true
 			out = append(out, int(n))
-		}
-	}
-	for _, a := range d.Attributes {
-		if strings.Contains(strings.ToLower(a), "cold") {
-			add(a)
 		}
 	}
 	for _, c := range d.Contracts {
@@ -635,6 +743,9 @@ func parseConstToken(s string) (uint64, bool) {
 }
 
 func lowerFunction(d *core.Decl, name string, byName map[string]*core.Decl, workers map[string]string, facts Facts, layout *dataLayout, target Target) (*Function, error) {
+	if fn, ok := bpfMapFunction(d, name, facts); ok {
+		return fn, nil
+	}
 	b := newBuilder(name, d.Params, facts)
 	b.fn.Result = classOf(d.Result)
 	b.target = target
@@ -650,7 +761,7 @@ func lowerFunction(d *core.Decl, name string, byName map[string]*core.Decl, work
 	b.current().Term = Term{Kind: TermReturn, Value: result}
 	b.fn.regionResets, b.fn.arraysFreed, b.fn.exnJoins = b.regionResets, b.arraysFreed, b.exnJoins
 	b.fn.fences, b.fn.fencesElided, b.fn.sessionOps = b.fences, b.fencesElided, b.sessionOps
-	b.fn.tensorRewrites, b.fn.tensorFusions, b.fn.tensorRules = b.tensorRewrites, b.tensorFusions, b.tensorRules
+	b.fn.tensorRewrites, b.fn.tensorFusions, b.fn.tensorClaims = b.tensorRewrites, b.tensorFusions, b.tensorClaims
 	b.fn.tensorSaturated, b.fn.tensorBudgetHit = b.tensorSaturated, b.tensorBudgetHit
 	return b.fn, nil
 }
@@ -660,11 +771,14 @@ type builder struct {
 	facts           Facts
 	env             map[string]Value
 	patternBindings []savedBinding[Value]
+	// cells are the cells of the enclosing matches marked for cell reuse,
+	// innermost last; NoValue in an arm that matches no constructor
+	// (data.go constructAt).
+	cells           []Value
 	blockIdx        map[string]int
 	nextBlockSuffix map[string]int
 	curIdx          int
 	nextReg         int
-	tuples          map[int][]Value
 	regionResets    int
 	arraysFreed     int
 	exnJoins        int
@@ -674,12 +788,12 @@ type builder struct {
 	data            *dataLayout
 	// matDims holds the dimensions of matrices whose shape is known at
 	// compile time; tensor* count the tensor e-graph's work (tensor.go).
-	matDims        map[Value][2]uint64
+	matDims         map[Value][2]uint64
 	tensorRewrites  int
 	tensorFusions   int
 	tensorSaturated int
 	tensorBudgetHit int
-	tensorRules    []string
+	tensorClaims    []string
 	// lazyTensor holds let-bound tensor expressions fused into their
 	// single use (fusibleLet); target selects the product kernel.
 	lazyTensor map[string]*core.Term
@@ -715,7 +829,6 @@ func newBuilder(name string, params []*core.Binding, facts Facts) *builder {
 		facts:      facts,
 		env:        make(map[string]Value),
 		blockIdx:   make(map[string]int),
-		tuples:     make(map[int][]Value),
 		matDims:    make(map[Value][2]uint64),
 		lazyTensor: make(map[string]*core.Term),
 	}
@@ -846,14 +959,14 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 	switch t.Kind {
 	case core.KLit:
 		switch t.Name {
-		case "int", "nat":
+		case "int", "nat", "char":
 			return immValue(t.Value), nil
 		case "bool":
 			if strings.EqualFold(t.Text, "true") || (t.Text == "" && t.Value != 0) {
 				return immValue(1), nil
 			}
 			return immValue(0), nil
-		case "string", "char":
+		case "string":
 			return b.stringLiteral(t.Text), nil
 		case "float":
 			f, err := strconv.ParseFloat(strings.ReplaceAll(t.Text, "_", ""), 64)
@@ -877,10 +990,13 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 			b.emitCall(dst, workers[t.Name], nil)
 			return dst, nil
 		}
+		if cc := b.foreignCall(t.Name); cc != nil && len(cc.decl.Params) == 0 {
+			return b.lowerCCall(t.Name, cc, nil, workers)
+		}
 		return Value{}, fmt.Errorf("backend: unbound variable %q", t.Name)
 	case core.KUnit:
 		return immValue(0), nil
-	case core.KProd:
+	case core.KProd, core.KInl, core.KInr:
 		parts := make([]Value, 0, len(t.Args))
 		for _, arg := range t.Args {
 			value, err := b.lower(arg, byName, workers, depth+1)
@@ -889,27 +1005,16 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 			}
 			parts = append(parts, value)
 		}
-		handle := b.newVReg()
-		if len(parts) > 0 {
-			b.copyTo(handle, parts[0])
-		} else {
-			b.copyTo(handle, immValue(0))
-		}
-		b.tuples[handle.ID] = parts
-		return handle, nil
+		return b.construct(structuralCtor(t.Kind), parts)
 	case core.KProj:
-		if len(t.Args) != 1 || t.Value < 1 {
+		if len(t.Args) != 1 || (t.Value != 1 && t.Value != 2) {
 			return Value{}, fmt.Errorf("backend: malformed projection")
 		}
 		inner, err := b.lower(t.Args[0], byName, workers, depth+1)
 		if err != nil {
 			return Value{}, err
 		}
-		parts := b.tuples[inner.ID]
-		if int(t.Value) > len(parts) {
-			return Value{}, fmt.Errorf("backend: projection %d outside tuple", t.Value)
-		}
-		return parts[t.Value-1], nil
+		return b.field(pairCtor, inner, int(t.Value-1)), nil
 	case core.KBorrow:
 		if len(t.Args) != 1 || len(t.Binds) == 0 || t.Binds[0] == nil {
 			return Value{}, fmt.Errorf("backend: malformed borrow")
@@ -923,18 +1028,22 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 			return Value{}, fmt.Errorf("backend: malformed region")
 		}
 		// region-arena: allocations inside the region come from the arena
-		// above the mark taken here and are all released by one reset at
-		// region exit — unless the result may hold one of them.
-		mark := b.newVReg()
-		b.emit(OpRegionEnter, mark, Value{}, Value{})
+		// above the mark taken here; its exit reclaims them (regionExit:
+		// a reset, or an evacuation of the result's memory). A region
+		// that keeps its memory (regionKeeps) takes no mark.
+		keeps := b.regionKeeps(t.Args[0].Type)
+		var mark Value
+		if !keeps {
+			mark = b.newVReg()
+			b.emit(OpRegionEnter, mark, Value{}, Value{})
+		}
 		saved := bindValue(b.env, t.Binds[0].Name, immValue(0))
 		result, err := b.lower(t.Args[0], byName, workers, depth+1)
 		saved.restore(b.env)
-		if err == nil && !mayHoldMemory(t.Args[0].Type) {
-			b.emit(OpRegionExit, Value{}, mark, Value{})
-			b.regionResets++
+		if err != nil || keeps {
+			return result, err
 		}
-		return result, err
+		return b.regionExit(mark, result, t.Args[0].Type), nil
 	case core.KDrop:
 		if len(t.Args) != 1 {
 			return Value{}, fmt.Errorf("backend: malformed drop")
@@ -948,10 +1057,6 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 			return b.lower(t.Args[0], byName, workers, depth+1)
 		}
 		return immValue(0), nil
-	case core.KInl:
-		return immValue(0), nil
-	case core.KInr:
-		return immValue(1), nil
 	case core.KLam:
 		return Value{}, fmt.Errorf("backend: lambda survived defunctionalization")
 	case core.KLet:
@@ -1086,7 +1191,25 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 				}
 				args = append(args, v)
 			}
-			return b.construct(name, args)
+			return b.constructAt(t, name, args)
+		}
+		if f, ok := core.CFunctionTarget(t); ok {
+			// The address of f's C-callable function (cffi.go).
+			if workers[f] == "" {
+				return Value{}, fmt.Errorf("backend: %s %s: no function %s", core.CFunctionBuiltin, f, f)
+			}
+			return b.funcAddr(cCallableName(workers[f])), nil
+		}
+		if cc := b.foreignCall(t.Args[0].Name); cc != nil {
+			args := make([]Value, 0, len(t.Args)-1)
+			for _, a := range t.Args[1:] {
+				v, err := b.lower(a, byName, workers, depth+1)
+				if err != nil {
+					return Value{}, err
+				}
+				args = append(args, v)
+			}
+			return b.lowerCCall(t.Args[0].Name, cc, args, workers)
 		}
 		if name := t.Args[0].Name; core.IsBuiltin(name) && byName[name] == nil {
 			lower := func(t *core.Term, depth int) (Value, error) { return b.lower(t, byName, workers, depth) }
@@ -1120,6 +1243,17 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 			}
 			return b.lowerBuiltin(name, args)
 		}
+		if t.Args[0].Name == core.CallIndirectBuiltin {
+			args := make([]Value, 0, len(t.Args)-1)
+			for _, a := range t.Args[1:] {
+				v, err := b.lower(a, byName, workers, depth+1)
+				if err != nil {
+					return Value{}, err
+				}
+				args = append(args, v)
+			}
+			return b.lowerCallIndirect(t.Args[0], args)
+		}
 		callee := workers[t.Args[0].Name]
 		if callee == "" {
 			return Value{}, fmt.Errorf("backend: call to unknown function %q", t.Args[0].Name)
@@ -1131,6 +1265,10 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 				return Value{}, err
 			}
 			args = append(args, v)
+		}
+		args, err := b.closureABIArgs(t.Args[0].Name, args, workers)
+		if err != nil {
+			return Value{}, err
 		}
 		dst := b.newVReg()
 		b.emitCall(dst, callee, args)
@@ -1157,6 +1295,10 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 		// String is written to standard error and exits with status 1. The
 		// computation after it is unreachable, and no unwinding tables are
 		// needed.
+		// std::bpf's helpers (bpf_program.go).
+		if core.OperationEffect(t.Name) == "Bpf" {
+			return b.lowerBpf(t, func(a *core.Term) (Value, error) { return b.lower(a, byName, workers, depth+1) })
+		}
 		// The default handler of std::io's native Io effect.
 		if core.OperationEffect(t.Name) == "Io" {
 			args := make([]Value, 0, len(t.Args))
@@ -1190,9 +1332,10 @@ func (b *builder) lowerTerm(t *core.Term, byName map[string]*core.Decl, workers 
 		// core.LowerEffects compiled every handled operation away, so only
 		// operations without a native lowering arrive here.
 		return Value{}, fmt.Errorf("backend: operation %q has no native lowering", t.Name)
-	case core.KTick, core.KAssume:
+	case core.KAssume:
 		return immValue(0), nil
-	case core.KCast:
+	case core.KCast, core.KTick:
+		// A cast and a tick (a cost annotation) are their operand.
 		if len(t.Args) >= 1 {
 			return b.lower(t.Args[0], byName, workers, depth+1)
 		}
@@ -1294,7 +1437,9 @@ func (b *builder) lowerMatch(t *core.Term, scrut Value, byName map[string]*core.
 			b.restorePatternBindings(mark)
 			return Value{}, err
 		}
+		cells := b.enterArm(t, c, scrut)
 		value, err := b.lower(c.Body, byName, workers, depth+1)
+		b.leaveArm(cells)
 		b.restorePatternBindings(mark)
 		if err != nil {
 			return Value{}, err
@@ -1786,10 +1931,8 @@ func constValue(t *core.Term, facts Facts, env map[string]uint64, depth int) (ui
 	case core.KVar:
 		v, ok := env[t.Name]
 		return v, ok
-	case core.KUnit, core.KInl:
+	case core.KUnit:
 		return 0, true
-	case core.KInr:
-		return 1, true
 	case core.KPrim:
 		if len(t.Args) != 2 {
 			return 0, false
@@ -1959,6 +2102,28 @@ func (b *builder) newArray(n, x Value) Value {
 	return arr
 }
 
+// resizeArray is array_resize a n x: n elements, the first min(n, len a)
+// copied from a, the rest x.
+func (b *builder) resizeArray(a, n, x Value) Value {
+	arr := b.allocArray(n)
+	old := b.newVReg()
+	b.emit(OpLoad, old, a, immValue(^uint64(0)))
+	keep := b.choose(CondLt, n, old, n, old)
+	b.countedLoop(keep, func(k Value) {
+		v := b.newVReg()
+		b.emit(OpLoad, v, a, k)
+		b.emit(OpStore, Value{}, arr, k).C = v
+	})
+	rest := b.newVReg()
+	b.emit(OpSub, rest, n, keep)
+	b.countedLoop(rest, func(k Value) {
+		at := b.newVReg()
+		b.emit(OpAdd, at, keep, k)
+		b.emit(OpStore, Value{}, arr, at).C = x
+	})
+	return arr
+}
+
 // allocArray allocates n uninitialized elements behind a length header
 // and returns the address of element 0; the caller stores every element.
 func (b *builder) allocArray(n Value) Value {
@@ -1977,16 +2142,20 @@ func (b *builder) allocArray(n Value) Value {
 // accesses trap out of bounds; the %unchecked forms carry a bounds proof
 // from the mid-end; %inplace updates the array the caller no longer uses.
 func (b *builder) lowerBuiltin(name string, args []Value) (Value, error) {
+	if a, ok := core.MMIOBuiltin(name); ok {
+		return b.lowerMMIO(name, a, args)
+	}
 	want := map[string]int{"array_new": 2, "array_len": 1, "array_get": 2, core.ArrayGetUnchecked: 2, core.ArrayGetLast: 2, core.ArrayGetLastUnchecked: 2,
 		"print_int": 1, "channel_new": 1, "channel_peer": 1,
 		"float_of_int": 1, "int_of_float": 1, "float_sqrt": 1, "float_bits": 1, "float_from_bits": 1,
 		"popcount": 1, "clz": 1, "ctz": 1, "mulhi": 2, "umulhi": 2, "sbi_call": 5, "sbi_value": 5,
-		"string_len": 1, "string_byte": 2, "string_concat": 2, "string_slice": 3, "string_eq": 2,
-		"print_string": 1, "file_open": 1, "file_read": 2, "file_close": 1,
-		"shared_new": 1, "atomic_get": 2, "atomic_set": 3, "atomic_add": 3, "atomic_cas": 4, "spawn": 2, "join": 1,
+		"string_len": 1, "string_byte": 2, "string_concat": 2, "string_slice": 3, "string_eq": 2, "string_of_bytes": 3,
+		"char_code": 1, "char_of_code": 1,
+		"print_string": 1,
+		"shared_new":   1, "atomic_get": 2, "atomic_set": 3, "atomic_add": 3, "atomic_cas": 4, "spawn": 2, "join": 1,
 		"array_set": 3, core.ArraySetUnchecked: 3, core.ArraySetInPlace: 3, core.ArraySetInPlaceUnchecked: 3,
 		"matrix_new": 2, "matrix_rows": 1, "matrix_cols": 1, "matrix_get": 3, "matrix_set": 4,
-		"array_prefetch": 2, "numa_bind": 2, "generation_check": 3}[name]
+		"array_prefetch": 2, "numa_bind": 2, "generation_check": 3, "array_resize": 3}[name]
 	if len(args) != want {
 		return Value{}, fmt.Errorf("backend: %s takes %d arguments, got %d", name, want, len(args))
 	}
@@ -2038,6 +2207,8 @@ func (b *builder) lowerBuiltin(name string, args []Value) (Value, error) {
 		return args[0], nil
 	case "array_new":
 		return b.newArray(args[0], args[1]), nil
+	case "array_resize":
+		return b.resizeArray(args[0], args[1], args[2]), nil
 	case "array_prefetch":
 		b.emit(OpPrefetch, Value{}, args[0], args[1])
 		return immValue(0), nil
@@ -2083,22 +2254,6 @@ func (b *builder) lowerBuiltin(name string, args []Value) (Value, error) {
 	})
 	b.emit(OpStore, Value{}, dst, args[1]).C = args[2]
 	return dst, nil
-}
-
-// mayHoldMemory reports whether a value of type t may refer to arena
-// memory (arrays, data values, or anything not known to be a scalar).
-func mayHoldMemory(t *core.Term) bool {
-	if t != nil && t.Kind == core.KComputation && len(t.Args) > 0 {
-		t = t.Args[0]
-	}
-	if t == nil || t.Kind != core.KCon {
-		return true
-	}
-	switch t.Name {
-	case "Int", "Nat", "Bool", "Unit":
-		return false
-	}
-	return true
 }
 
 // freeIfTop releases array arr when it is the most recent allocation —

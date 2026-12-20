@@ -23,6 +23,13 @@ import (
 //	boxed     otherwise an arena block of the fields, preceded by a tag
 //	          word only when the type has more than one constructor
 //	          (tag-minimize)
+//
+// Pairs and binary sums are the built-in data types of a structure with
+// two fields and of a type with two one-field constructors, so they take
+// the boxed representation: a pair is a block of its two components, an
+// injection a block of its tag (inl 0, inr 1) and its payload. Being
+// words, they pass to and return from calls and nest like any data; a
+// local one's loads are forwarded from its stores (memssa.go).
 type reprKind uint8
 
 const (
@@ -32,6 +39,26 @@ const (
 	reprPacked
 	reprBoxed
 )
+
+// The pseudo-constructors of pairs and sums. No data constructor can be
+// named so: inl and inr are keywords, and "(,)" is not an identifier.
+const (
+	pairCtor = "(,)"
+	inlCtor  = "inl"
+	inrCtor  = "inr"
+)
+
+// structuralCtor is the pseudo-constructor that builds a pair (KProd) or
+// an injection (KInl, KInr).
+func structuralCtor(k core.TermKind) string {
+	switch k {
+	case core.KInl:
+		return inlCtor
+	case core.KInr:
+		return inrCtor
+	}
+	return pairCtor
+}
 
 type dataRepr struct {
 	kind     reprKind
@@ -62,10 +89,28 @@ type dataLayout struct {
 	// spans numbers the source spans instructions come from.
 	rodata rodataPool
 	spans  spanTable
+	// cpu is the target CPU, for the lowering choices that depend on its
+	// vector unit (the matrix product kernel, tensor.go).
+	cpu Features
+	// foreign is the module's C interface: the plans of its foreign
+	// calls (cffi.go).
+	foreign *foreignPlan
+	// externClosures is, for each function another HILANG object defines
+	// with closure parameters, the arity of each closure parameter, 0
+	// for any other (core.ClosureParams; closureABIArgs).
+	externClosures map[string][]int
+	// decls are the module's data declarations by name, and evac the
+	// evacuation layouts of region results by key (evacuate.go).
+	decls map[string]*core.Decl
+	evac  map[string]*evacShape
 }
 
 func buildDataLayout(md core.ModuleData) (*dataLayout, error) {
-	l := &dataLayout{byCtor: map[string]*dataRepr{}, counts: map[reprKind]int{}}
+	l := &dataLayout{byCtor: map[string]*dataRepr{
+		pairCtor: {kind: reprBoxed, ctors: []string{pairCtor}, arity: map[string]int{pairCtor: 2}},
+	}, counts: map[reprKind]int{}, decls: map[string]*core.Decl{}, evac: map[string]*evacShape{}}
+	sum := &dataRepr{kind: reprBoxed, ctors: []string{inlCtor, inrCtor}, arity: map[string]int{inlCtor: 1, inrCtor: 1}}
+	l.byCtor[inlCtor], l.byCtor[inrCtor] = sum, sum
 	for i := range md.Decls {
 		d := &md.Decls[i]
 		if d.Kind != "data" || len(d.Ctors) == 0 {
@@ -115,6 +160,7 @@ func buildDataLayout(md core.ModuleData) (*dataLayout, error) {
 			r.kind = reprBoxed
 		}
 		l.counts[r.kind]++
+		l.decls[d.Name] = d
 		for _, c := range d.Ctors {
 			l.byCtor[c.Name] = r
 		}
@@ -129,6 +175,50 @@ func ctorFields(t *core.Term) ([]*core.Term, *core.Term) {
 		t = t.Args[0]
 	}
 	return fields, t
+}
+
+// enterArm starts the body of an arm c of match t on scrut and returns
+// the mark leaveArm restores: in a match marked for cell reuse
+// (core.CellReuse) the arm's marked constructor applications build in
+// scrut's cell when the arm matched a constructor (constructAt).
+func (b *builder) enterArm(t *core.Term, c *core.Case, scrut Value) int {
+	mark := len(b.cells)
+	if t.Text == core.CellReuse {
+		cell := Value{}
+		if c.Pattern.Kind == core.PatCtor {
+			cell = scrut
+		}
+		b.cells = append(b.cells, cell)
+	}
+	return mark
+}
+
+func (b *builder) leaveArm(mark int) { b.cells = b.cells[:mark] }
+
+// constructAt builds the constructor application t, ctor applied to args.
+// Marked for cell reuse, a value laid out as a block is built in the cell
+// of the innermost marked match: its tag and fields are overwritten. The
+// kernel checked that the cell is unique, that the arm's pattern read its
+// fields and that the new value fits (core uniqueness.go). Otherwise it
+// is a fresh value (construct).
+func (b *builder) constructAt(t *core.Term, ctor string, args []Value) (Value, error) {
+	r := b.data.byCtor[ctor]
+	if t.Text != core.CellReuse || len(b.cells) == 0 || r == nil || r.kind != reprBoxed || len(args) != r.arity[ctor] {
+		return b.construct(ctor, args)
+	}
+	cell := b.cells[len(b.cells)-1]
+	if cell.Kind == NoValue {
+		return b.construct(ctor, args)
+	}
+	at := 0
+	if r.tagged() {
+		b.emit(OpStore, Value{}, cell, immValue(0)).C = immValue(uint64(r.tagOf(ctor)))
+		at = 1
+	}
+	for i, a := range args {
+		b.emit(OpStore, Value{}, cell, immValue(uint64(at+i))).C = a
+	}
+	return cell, nil
 }
 
 // construct builds the value of ctor applied to args.
@@ -253,43 +343,56 @@ func (b *builder) matchPattern(pat *core.Pattern, v Value, fail string) error {
 		return nil
 	case core.PatWildcard:
 		return nil
-	case core.PatLiteral, core.PatInl, core.PatInr:
+	case core.PatLiteral:
 		var value uint64
-		switch pat.Kind {
-		case core.PatLiteral:
-			switch pat.Lit {
-			case "true":
-				value = 1
-			case "false", "()":
-				value = 0
-			default:
-				n, err := strconv.ParseInt(pat.Lit, 0, 64)
-				if err != nil {
-					return fmt.Errorf("backend: invalid match literal %q", pat.Lit)
-				}
-				value = uint64(n)
-			}
-		case core.PatInr:
+		switch pat.Lit {
+		case "true":
 			value = 1
+		case "false", "()":
+			value = 0
+		default:
+			n, err := strconv.ParseInt(pat.Lit, 0, 64)
+			if err != nil {
+				return fmt.Errorf("backend: invalid match literal %q", pat.Lit)
+			}
+			value = uint64(n)
 		}
 		ok := b.addBlock("lit_ok")
 		b.current().Term = Term{Kind: TermIf, Cmp: CondEq, A: v, B: immValue(value), Then: ok, Else: fail}
 		b.curIdx = b.blockIdx[ok]
 		return nil
+	case core.PatTuple, core.PatInl, core.PatInr:
+		ctor := pairCtor
+		switch pat.Kind {
+		case core.PatInl:
+			ctor = inlCtor
+		case core.PatInr:
+			ctor = inrCtor
+		}
+		if len(pat.Args) != b.data.byCtor[ctor].arity[ctor] {
+			return fmt.Errorf("backend: %s pattern with %d components", ctor, len(pat.Args))
+		}
+		return b.matchFields(ctor, pat.Args, v, fail)
 	case core.PatCtor:
 		if b.data.byCtor[pat.Name] == nil {
 			return fmt.Errorf("backend: unknown constructor %s", pat.Name)
 		}
-		b.testCtor(pat.Name, v, fail)
-		for i, sub := range pat.Args {
-			if sub.Kind == core.PatWildcard {
-				continue
-			}
-			if err := b.matchPattern(sub, b.field(pat.Name, v, i), fail); err != nil {
-				return err
-			}
-		}
-		return nil
+		return b.matchFields(pat.Name, pat.Args, v, fail)
 	}
 	return fmt.Errorf("backend: unsupported match pattern %d", pat.Kind)
+}
+
+// matchFields tests that v was built by ctor and matches its fields
+// against args.
+func (b *builder) matchFields(ctor string, args []*core.Pattern, v Value, fail string) error {
+	b.testCtor(ctor, v, fail)
+	for i, sub := range args {
+		if sub.Kind == core.PatWildcard {
+			continue
+		}
+		if err := b.matchPattern(sub, b.field(ctor, v, i), fail); err != nil {
+			return err
+		}
+	}
+	return nil
 }

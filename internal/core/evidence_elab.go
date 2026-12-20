@@ -1,14 +1,16 @@
 package core
 
 import (
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
+	"hilang/internal/core/track"
 	"hilang/internal/ir"
 	"hilang/internal/syntax"
 )
 
-// Elaboration of handlers (IMPLEMENTABLE-SPEC §2.3 HANDLE).
+// Elaboration of handlers (specification.md §2.3 HANDLE).
 //
 // A handler clause `op name x₁ … xₙ => e` binds the operation's arguments
 // at the types of the operation's signature (`name : A₁ -> … -> Aₙ -> B`)
@@ -80,7 +82,7 @@ func (e *elaborator) elabHandlerClauses(d *Decl, sd *syntax.Decl, k *kenv) error
 			}
 			label = instanceLabel(eff, inst) + "." + op.Name
 		} else {
-			opEff, o, err := e.resolveOperation(c.Name, c.Span)
+			opEff, o, err := e.resolveOperation(c.Name, Row{}, c.Span)
 			if err != nil {
 				return err
 			}
@@ -348,6 +350,10 @@ func (e *elaborator) declareEffect(d *syntax.Decl) error {
 		ops = append(ops, &Op{Name: op.Name, Span: op.Span})
 	}
 	e.effects[d.Name] = ops
+	// An own declaration shadows an imported effect of its name.
+	e.native[d.Name] = slices.ContainsFunc(d.Attributes, func(a syntax.Attribute) bool {
+		return slices.ContainsFunc(a.Args, func(x syntax.AttrArg) bool { return x.Name == "native" })
+	})
 	if e.ownEffects == nil {
 		e.ownEffects = map[string]bool{}
 	}
@@ -393,7 +399,7 @@ func (e *elaborator) registerHandler(d *syntax.Decl) {
 		case eff != "":
 			ops[instanceLabel(eff, inst)+"."+c.Name] = true
 		default:
-			if opEff, _, err := e.resolveOperation(c.Name, c.Span); err == nil {
+			if opEff, _, err := e.resolveOperation(c.Name, Row{}, c.Span); err == nil {
 				ops[opEff+"."+c.Name] = true
 			} else {
 				ops[c.Name] = true
@@ -452,8 +458,14 @@ func (e *elaborator) isOperation(name string) bool {
 }
 
 // resolveOperation resolves an operation name: `E.op` is effect E's; a
-// bare name is the operation of the one effect declaring it.
-func (e *elaborator) resolveOperation(name string, span ir.Span) (string, *Op, error) {
+// bare name is the operation of the one effect declaring it. When several
+// effects declare it, the candidates narrow to those the declared row of
+// the enclosing function (row; empty outside a function body) admits,
+// then to the module's own effects, which shadow imported ones (the
+// prelude's Io among them) as its own declarations do. A narrowing that
+// would leave none is skipped; more than one candidate left is an error
+// naming them.
+func (e *elaborator) resolveOperation(name string, row Row, span ir.Span) (string, *Op, error) {
 	effPart, opName := splitLabel(effectLabelName(name))
 	if effPart != "" {
 		eff := e.canon(effPart)
@@ -464,48 +476,61 @@ func (e *elaborator) resolveOperation(name string, span ir.Span) (string, *Op, e
 		}
 		return "", nil, typeError(span, "effect %s has no operation %s", effPart, opName)
 	}
-	effs := make([]string, 0, len(e.effects))
-	for eff := range e.effects {
-		effs = append(effs, eff)
+	type candidate struct {
+		eff string
+		op  *Op
 	}
-	sort.Strings(effs)
-	var found []string
-	var op *Op
-	for _, eff := range effs {
+	var found []candidate
+	for _, eff := range slices.Sorted(maps.Keys(e.effects)) {
 		for _, o := range e.effects[eff] {
 			if o.Name == opName {
-				found = append(found, eff+"."+opName)
-				if op == nil {
-					op = o
-				}
+				found = append(found, candidate{eff, o})
 			}
 		}
 	}
-	if len(found) > 1 {
-		// The module's own effect wins over imported ones (the prelude's
-		// Io among them), as its own declarations do.
-		var own []string
-		for _, l := range found {
-			if e.ownEffects[OperationEffect(l)] {
-				own = append(own, l)
+	narrow := func(keep func(eff string) bool) {
+		if len(found) < 2 {
+			return
+		}
+		var kept []candidate
+		for _, c := range found {
+			if keep(c.eff) {
+				kept = append(kept, c)
 			}
 		}
-		if len(own) == 1 {
-			eff := OperationEffect(own[0])
-			for _, o := range e.effects[eff] {
-				if o.Name == opName {
-					return eff, o, nil
-				}
-			}
+		if len(kept) > 0 {
+			found = kept
 		}
 	}
+	narrow(func(eff string) bool { return e.rowAdmitsOperation(row, eff, opName) })
+	narrow(func(eff string) bool { return e.ownEffects[eff] })
 	switch len(found) {
 	case 0:
 		return "", nil, typeError(span, "effect operation %s is not declared", name)
 	case 1:
-		return OperationEffect(found[0]), op, nil
+		return found[0].eff, found[0].op, nil
 	}
-	return "", nil, typeError(span, "operation %s is ambiguous: %s; qualify it", opName, strings.Join(found, ", "))
+	names := make([]string, len(found))
+	for i, c := range found {
+		names[i] = c.eff + "." + opName
+	}
+	return "", nil, typeError(span, "operation %s is ambiguous: %s; qualify it or declare one effect in the function's row", opName, strings.Join(names, ", "))
+}
+
+// rowAdmitsOperation reports whether row admits operation op of effect
+// eff: as its label (`E.op`, an instance's `E<T>.op`) or by naming the
+// effect.
+func (e *elaborator) rowAdmitsOperation(row Row, eff, op string) bool {
+	for _, l := range row.Labels {
+		le, lop := splitLabel(effectLabelName(l))
+		if le == "" {
+			le, lop = l, op
+		}
+		if lop == op && e.canon(effectBase(le)) == eff {
+			return true
+		}
+	}
+	return false
 }
 
 // elabPerformAt elaborates a perform of operation name with args; want,
@@ -514,7 +539,7 @@ func (e *elaborator) resolveOperation(name string, span ir.Span) (string, *Op, e
 // type; it is recorded on the term (Binds: the effect's parameters bound
 // to the instance) and in its label.
 func (e *elaborator) elabPerformAt(k *kenv, name string, args []*syntax.Expr, span ir.Span, want *Term) (*Term, error) {
-	eff, op, err := e.resolveOperation(name, span)
+	eff, op, err := e.resolveOperation(name, e.rowExpect, span)
 	if err != nil {
 		return nil, err
 	}
@@ -664,7 +689,7 @@ func (e *elaborator) expandRowLabels(r Row) Row {
 			}
 		}
 		if !strings.Contains(l, ".") && e.isOperation(l) {
-			if eff, op, err := e.resolveOperation(l, ir.Span{}); err == nil && len(e.effectParams[eff]) == 0 {
+			if eff, op, err := e.resolveOperation(l, Row{}, ir.Span{}); err == nil && len(e.effectParams[eff]) == 0 {
 				out.Labels = append(out.Labels, eff+"."+op.Name)
 				continue
 			}
@@ -672,6 +697,50 @@ func (e *elaborator) expandRowLabels(r Row) Row {
 		out.Labels = append(out.Labels, l)
 	}
 	return out.Normalize()
+}
+
+// dischargedLabels are the labels of r a handler of the operations ops
+// discharges: those operations, and each label `l<E>` over a declared
+// effect E whose operations ops all are (`state<Counter>`). resolve names
+// E's declaration.
+func dischargedLabels(effects *track.Table[[]*Op], resolve func(string) string, r Row, ops map[string]bool) map[string]bool {
+	out, cloned := ops, false
+	for _, l := range r.Labels {
+		i := strings.IndexByte(l, '<')
+		if i <= 0 || !strings.HasSuffix(l, ">") || effects.At(resolve(l[:i])) != nil {
+			continue
+		}
+		eff := resolve(l[i+1 : len(l)-1])
+		decl := effects.At(eff)
+		handled := len(decl) > 0
+		for _, op := range decl {
+			handled = handled && ops[eff+"."+op.Name]
+		}
+		if !handled {
+			continue
+		}
+		if !cloned {
+			out, cloned = maps.Clone(ops), true
+		}
+		out[l] = true
+	}
+	return out
+}
+
+// declaredEffect resolves the effect name of a row label: the declared
+// effect it is, or the one it is the last path component of.
+func declaredEffect(effects *track.Table[[]*Op]) func(string) string {
+	return func(name string) string {
+		if effects.At(name) != nil {
+			return name
+		}
+		for full := range effects.All() {
+			if strings.HasSuffix(full, "::"+name) {
+				return full
+			}
+		}
+		return name
+	}
 }
 
 // handlerHead splits `h` or `h e₁ … eₙ` into the handler name and its
@@ -743,9 +812,10 @@ func (e *elaborator) elabHandle(k *kenv, x *syntax.Expr) (*Term, error) {
 	}
 	out.Args = []*Term{body, handler}
 	out.Type = body.Type
-	// The handler discharges the operations it has clauses for; its
-	// clauses' own effects remain.
-	out.Effect = rowUnion(out.Effect, rowSubtract(body.Effect, ops))
+	// The handler discharges the operations it has clauses for, and a
+	// label over an effect all of whose operations it handles
+	// (`state<Counter>`); its clauses' own effects remain.
+	out.Effect = rowUnion(out.Effect, rowSubtract(body.Effect, dischargedLabels(e.kernel.effects, e.canon, body.Effect, ops)))
 	if h != nil {
 		out.Effect = rowUnion(out.Effect, h.Effect)
 		if h.Result != nil && body.Type != nil && !isAnswerPlaceholder(body.Type) {

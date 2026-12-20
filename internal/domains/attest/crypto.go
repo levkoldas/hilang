@@ -22,17 +22,11 @@ func CryptoFunctions(v *domains.View) ([]CryptoFn, error) {
 	var out []CryptoFn
 	for _, d := range v.Attributed("crypto") {
 		f := CryptoFn{Decl: d}
-		for _, a := range d.Attributes {
-			switch domains.AttributeName(a) {
-			case "crypto":
-				if args := domains.AttributeArgs(a); len(args) == 1 {
-					f.Spec = args[0]
-				} else if len(args) > 1 {
-					return nil, domains.Diagnostic(DiagCode, d.Span, "@[crypto(spec)] names one reference function")
-				}
-			case "secret":
-				f.Secrets = append(f.Secrets, domains.AttributeArgs(a)...)
-			}
+		if args, _ := d.Attr("crypto"); len(args) == 1 {
+			f.Spec = args[0]
+		}
+		for _, args := range d.AttrEach("secret") {
+			f.Secrets = append(f.Secrets, args...)
 		}
 		for _, s := range f.Secrets {
 			if !slices.ContainsFunc(d.Params, func(b *core.Binding) bool { return b != nil && b.Name == s }) {
@@ -158,7 +152,7 @@ func equivalence(v *domains.View, fn, spec string) (string, error) {
 	p := core.NewProver(v.Data)
 	for i := range v.Data.Decls {
 		d := &v.Data.Decls[i]
-		if d.Kind != "theorem" && d.Kind != "lemma" && d.Kind != "law" || d.Proof == nil {
+		if d.Kind != "theorem" && d.Kind != "lemma" || d.Proof == nil {
 			continue
 		}
 		goal, _, ok, err := p.Statement(d.Name)

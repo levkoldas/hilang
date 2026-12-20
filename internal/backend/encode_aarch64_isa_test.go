@@ -358,7 +358,9 @@ func TestEncodeArm64SpillSlotsAndSetcc(t *testing.T) {
 // TestEncodeArm64CalleeSavedPairs: a function that writes callee-saved
 // registers and calls saves them (and x30) in stp pairs, moves its
 // parameters into place as one parallel copy and its call arguments as
-// another, breaking the cycle x0 ↔ x1 through x17.
+// another, breaking the cycle x0 ↔ x1 through x17. A function whose only
+// call is a tail call keeps x30 for the callee and needs no frame: it
+// places the arguments and branches.
 func TestEncodeArm64CalleeSavedPairs(t *testing.T) {
 	got := listFunction(t, AArch64, Function{Params: make([]Class, 2), Blocks: []Block{{
 		Label: "entry",
@@ -396,16 +398,10 @@ func TestEncodeArm64CalleeSavedPairs(t *testing.T) {
 		Term: Term{Kind: TermReturn, Value: armX(0)},
 	}}})
 	expectListing(t, got,
-		"\tsub sp, sp, #0x10",
-		"\tstr x30, [sp]",
-		".Lf.0:",
 		"\tmov x17, x1",
 		"\tmov x1, x0",
 		"\tmov x0, x17",
-		"\tbl f",
-		"\tldr x30, [sp]",
-		"\tadd sp, sp, #0x10",
-		"\tret")
+		"\tb f")
 }
 
 func TestEncodeArm64RelocationErrors(t *testing.T) {

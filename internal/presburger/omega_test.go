@@ -94,3 +94,22 @@ func TestOmegaIntegrality(t *testing.T) {
 		}
 	}
 }
+
+// An answer the procedure cannot compute is unknown: an error with false,
+// never a guessed "satisfiable".
+func TestOmegaUnknownIsNotSatisfiable(t *testing.T) {
+	const big = 1 << 62
+	p := Problem{Vars: 2, Cons: []Constraint{
+		{Coef: []int64{big + 1, 3}, Const: -1},
+		{Coef: []int64{-(big - 1), 5}, Const: 7},
+		{Coef: []int64{3, -(big + 3)}, Const: 2},
+		{Coef: []int64{-7, big - 5}, Const: 1},
+	}}
+	ok, err := p.Satisfiable()
+	if err == nil {
+		t.Skip("decided without overflow")
+	}
+	if ok {
+		t.Fatalf("answered satisfiable with %v", err)
+	}
+}

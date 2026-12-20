@@ -27,9 +27,11 @@ func TestParseCPU(t *testing.T) {
 		{AArch64, "armv8.1-a", noNative, "lse", ""},
 		{AArch64, "armv8-a,+cssc", noNative, "cssc", ""},
 		// RVA22U64 and RVA23U64 mandate Zicbop (RISC-V Profiles,
-		// "RVA22U64 Mandatory Extensions"; RVA23 Profiles §3.1.1.2).
+		// "RVA22U64 Mandatory Extensions"; RVA23 Profiles §3.1.1.2), and
+		// RVA23U64 the vector extension.
 		{RISCV64, "rva22u64", noNative, "zba,zbb,zicbop", ""},
-		{RISCV64, "rva23u64,-zba", noNative, "zbb,zicond,zicbop", ""},
+		{RISCV64, "rva23u64,-zba", noNative, "zbb,zicond,zicbop,v", ""},
+		{RISCV64, "rv64gc,+v", noNative, "v", ""},
 		{X86_64, "native", noNative, "", "no native CPU"},
 		{X86_64, "armv8-a", noNative, "", "unknown x86_64 CPU"},
 		{AArch64, "armv8-a,+avx2", noNative, "", "unknown aarch64 CPU feature"},
@@ -61,9 +63,12 @@ func TestCPUInfoFeatures(t *testing.T) {
 		{X86_64, "model name : flags\nnotflags: avx2\nflags-extra: abm\n\u2003flags\t: popcnt\u00a0avx2\nflags: popcnt", "popcnt"},
 		// A big.LITTLE machine: only the features every core has count.
 		{AArch64, "processor\t: 0\nFeatures\t: fp asimd atomics cssc\n\nprocessor\t: 1\nFeatures\t: fp asimd atomics\n", "lse"},
-		{RISCV64, "processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdcv_zicsr_zba_zbb_zicond\n", "zba,zbb,zicond"},
+		{RISCV64, "processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdcv_zicsr_zba_zbb_zicond\n", "zba,zbb,zicond,v"},
 		{RISCV64, "processor\t: 0\nisa\t\t: rv64imafdc_zicsr_zifencei\n", ""},
 		{RISCV64, "isa : RV64GC__ZBA_ZBB_ZICOND\nisa : rv64gc_zba_ZICOND", "zba,zicond"},
+		// V is a single letter of the base; every hart must have it.
+		{RISCV64, "isa : rv64gcv_zba\nisa : rv64imafdcv_zba_zbb", "zba,v"},
+		{RISCV64, "isa : rv64gcv_zba\nisa : rv64gc_zba", "zba"},
 	}
 	for _, tc := range cases {
 		got, err := CPUInfoFeatures(tc.target, tc.cpuinfo)

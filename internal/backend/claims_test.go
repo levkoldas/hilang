@@ -69,7 +69,7 @@ func TestOptimizerClaimsVerify(t *testing.T) {
 
 func TestLawsYieldRingClaims(t *testing.T) {
 	src := "module t::d where\n" +
-		"  law shrink (x : Int) : (x * 7) - (x * 5) = x + x := by { smt }\n" +
+		"  @[law] theorem shrink (x : Int) : (x * 7) - (x * 5) = x + x := by { omega }\n" +
 		"  total fn main (n : Int) : Int\n    = (n *% 7) -% (n *% 5)\n"
 	m, err := core.Elaborate([]byte(src), hash.Bytes([]byte(src)))
 	if err != nil {

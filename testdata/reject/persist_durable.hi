@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-persist line=10 message="log: operation 1 completes before it is durable"
 /// An operation completes before its write is fenced: a crash after the
 /// completion would lose it, so durable-linearizability-check rejects it.
 module example::persist_durable where

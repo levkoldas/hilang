@@ -1,7 +1,8 @@
+// expect-error: E.PASS kernel-code=domain-persist line=8 message="forged: a Persistent node built directly caches a measure nothing computed from its"
 /// A Persistent node built around the smart constructor caches a measure
 /// (here 7) its children do not have: finger-tree-invariant-check rejects
 /// it.
 module example::persist_rawnode where
   @[open] import std::persistent
 
-  total fn forged : Persistent MapDS Size = Bin Tip 1 10 { size := 7 } Tip
+  total fn forged : Persistent MapDS Size = Bin 0 1 { size := 7 } (Leaf 0 10) (Leaf 1 20)

@@ -1,0 +1,11 @@
+module example::even_odd where
+  @[open] import std::io
+
+  // Mutual recursion 10^7 deep, every call a tail call: it runs in
+  // constant stack at every optimization level and on every target.
+  partial fn even (n : Int) : Bool = if n = 0 then true else odd (n - 1)
+  partial fn odd (n : Int) : Bool = if n = 0 then false else even (n - 1)
+
+  partial fn main : ()
+    = let u = println (if even 10000000 then 1 else 0) in
+      println (if odd 10000001 then 1 else 0)

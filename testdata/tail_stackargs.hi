@@ -1,0 +1,20 @@
+module example::tail_stackargs where
+  // Mutual tail recursion across stack-argument counts: f passes g more
+  // stack words than it received (12 parameters: 6 stack words on x86-64,
+  // 4 on AArch64 and RISC-V), g 10 (4 and 2), h 5 (none), and h's tail
+  // call grows them again. Every call is a tail call, so the recursion
+  // runs in constant stack at any depth.
+  partial fn f (n : Int) (a : Int) (b : Int) (c : Int) (d : Int) (e : Int) (x : Int) (y : Int) (p : Int) (q : Int) (r : Int) (s : Int) : Int
+    = if n = 0 then a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * x + 7 * y + 8 * p + 9 * q + 10 * r + 11 * s
+      else g (n - 1) (b + p) (c + q) d e x y (a + r + s) (n % 7) (n % 3)
+
+  partial fn g (n : Int) (a : Int) (b : Int) (c : Int) (d : Int) (e : Int) (x : Int) (y : Int) (z : Int) (w : Int) : Int
+    = if n = 0 then a - b + c - d + e - x + y - z + w
+      else h (n - 1) (a + z) (b + w) (c + d) (e + x + y)
+
+  partial fn h (n : Int) (a : Int) (b : Int) (c : Int) (d : Int) : Int
+    = if n = 0 then a * b + c * d
+      else f (n - 1) (a % 1000) (b % 1000) (c % 1000) (d % 1000) n (n % 5) (n % 11) (n % 13) (n % 17) (n % 19) (n % 23)
+
+  // n is the first command-line argument (0 when absent), so nothing folds.
+  partial fn main (n : Int) : Int = f (n + 3000000) 1 2 3 4 5 6 7 8 9 10 11 % 256

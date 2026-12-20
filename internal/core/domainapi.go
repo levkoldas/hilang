@@ -41,7 +41,7 @@ func NewProver(md *ModuleData) *Prover {
 func (p *Prover) theorem(name string) (*Decl, int, error) {
 	for i := range p.md.Decls {
 		d := &p.md.Decls[i]
-		if d.Name == name && (d.Kind == "theorem" || d.Kind == "lemma" || d.Kind == "law") {
+		if d.Name == name && (d.Kind == "theorem" || d.Kind == "lemma") {
 			return d, i, nil
 		}
 	}
@@ -154,4 +154,18 @@ func (p *Prover) NormalForm(name string) (string, int, error) {
 // replay of its refutation payload in exact arithmetic.
 func VerifyCertificate(c *Certificate, goal string, hyps []string) error {
 	return verifyCertificate(c, goal, hyps)
+}
+
+// BuiltinTypeArgs is the number of erased type arguments an application
+// of builtin name carries before its runtime arguments in elaborated CORE
+// (cap-strip and monomorphization remove them): the element type of the
+// array builtins, the protocols of the channel builtins.
+func BuiltinTypeArgs(name string) int {
+	ty, ok := builtinType(name)
+	n := 0
+	for ok && ty != nil && ty.Kind == KPi && len(ty.Binds) > 0 && ty.Binds[0].Implicit {
+		n++
+		ty = ty.Args[0]
+	}
+	return n
 }

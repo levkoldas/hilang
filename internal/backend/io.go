@@ -26,6 +26,19 @@ import (
 // Standard error and other descriptors are written directly. A failed
 // write or read exits with ioErrorExitCode.
 //
+// Where threads can run (Linux, wasi-threads: outputThreads) one lock,
+// the word outputLock, guards the buffer and the static scratch spaces:
+// hi%out, hi%flush, hi%writeInt, hi%writeChar and hi%put hold it for the
+// whole write, so one write's bytes reach their descriptor together and
+// the buffer's pending count matches its bytes. The lock is a futex
+// mutex (Drepper, "Futexes Are Tricky", mutex 2, with compare-and-swap
+// for the exchange): 0 free, 1 held, 2 held with waiters. Taking a free
+// lock is one compare-and-swap; a contended taker marks it 2 and waits
+// on the word (futex wait; memory.atomic.wait64); a release that finds 2
+// stores 0 and wakes one waiter. The atomics are sequentially
+// consistent, so a release happens before the next take. A freestanding
+// program has one thread and no lock (makeFreestanding).
+//
 // The work is done by runtime functions generated once per module when
 // used (runtimeFunction); a call of one is all a perform costs.
 
@@ -35,6 +48,8 @@ const (
 	stdoutBuffer   = "hi%stdout"
 	digitsBuffer   = "hi%digits"
 	stdoutCapacity = 1 << 16
+	// outputLock is the word of the output lock.
+	outputLock = "hi%outlock"
 	// readAllChunk is the number of words readAll grows its string by.
 	readAllChunk = 1 << 13
 	// ioErrorExitCode is the exit status of a failed write or read of a
@@ -44,21 +59,45 @@ const (
 
 // The runtime functions; % cannot occur in a source name.
 const (
-	rtOut      = "hi%out"      // (fd, address, bytes): buffered on descriptor 1
-	rtWriteAll = "hi%writeAll" // (fd, address, bytes): write until done
-	rtFlush    = "hi%flush"    // (): write the pending output
-	rtWriteInt = "hi%writeInt" // (fd, n, newline): decimal digits of n
-	rtReadAll  = "hi%readAll"  // (fd) → string: read to end of file
+	rtOut       = "hi%out"       // (fd, address, bytes): buffered on descriptor 1
+	rtWriteAll  = "hi%writeAll"  // (fd, address, bytes): write until done
+	rtFlush     = "hi%flush"     // (): write the pending output
+	rtWriteInt  = "hi%writeInt"  // (fd, n, newline): decimal digits of n
+	rtReadAll   = "hi%readAll"   // (fd) → string: read to end of file
+	rtWriteChar = "hi%writeChar" // (fd, c): the UTF-8 encoding of c
+	// With threads: hi%out with the output lock held, and the lock's
+	// taking and release.
+	rtOutLocked = "hi%outLocked" // (fd, address, bytes)
+	rtLock      = "hi%lock"      // ()
+	rtUnlock    = "hi%unlock"    // ()
 )
 
 // ioEffect is the native effect the backend implements: std::io's Io,
-// operation by operation (name and type, as std/io.hi declares them).
-var ioEffect = map[string]string{
-	"write":    "(ω _:Int) -> (ω _:String) -> Unit",
-	"writeInt": "(ω _:Int) -> (ω _:Int) -> Unit",
-	"read":     "(ω _:Int) -> (ω _:Int) -> String",
-	"readAll":  "(ω _:Int) -> String",
-	"poll":     "(ω _:Int) -> Unit",
+// operation by operation (name, type as std/io.hi declares it, and
+// arity).
+var ioEffect = map[string]struct {
+	typ   string
+	arity int
+}{
+	"write":     {"(ω _:Int) -> (ω _:String) -> Unit", 2},
+	"writeInt":  {"(ω _:Int) -> (ω _:Int) -> Unit", 2},
+	"writeChar": {"(ω _:Int) -> (ω _:Char) -> Unit", 2},
+	"read":      {"(ω _:Int) -> (ω _:Int) -> String", 2},
+	"readAll":   {"(ω _:Int) -> String", 1},
+	"poll":      {"(ω _:Int) -> Unit", 1},
+	"open":      {"(ω _:String) -> (ω _:Int) -> Int", 2},
+	"close":     {"(ω _:Int) -> Int", 1},
+	"put":       {"(ω _:Int) -> (ω _:String) -> Int", 2},
+	"stat":      {"(ω _:String) -> (ω _:Int) -> Int", 2},
+	"unlink":    {"(ω _:String) -> (ω _:Int) -> Int", 2},
+	"rename":    {"(ω _:String) -> (ω _:String) -> Int", 2},
+	"mkdir":     {"(ω _:String) -> Int", 1},
+	"readDir":   {"(ω _:Int) -> String", 1},
+	"args":      {"(ω _:Unit) -> String", 1},
+	"environ":   {"(ω _:Unit) -> String", 1},
+	"clock":     {"(ω _:Int) -> Int", 1},
+	"sleep":     {"(ω _:Int) -> Unit", 1},
+	"exit":      {"(ω _:Int) -> Unit", 1},
 }
 
 // checkNativeEffects rejects a native effect (`@[native]`, left
@@ -67,15 +106,15 @@ var ioEffect = map[string]string{
 func checkNativeEffects(md core.ModuleData) error {
 	for i := range md.Decls {
 		d := &md.Decls[i]
-		if d.Kind != "effect" || !slices.Contains(d.Attributes, "native") {
+		if d.Kind != "effect" || !d.HasAttr("native") {
 			continue
 		}
 		ok := d.Name == "Io" && len(d.Ops) == len(ioEffect)
 		for _, op := range d.Ops {
-			ok = ok && op != nil && op.Type != nil && ioEffect[op.Name] == op.Type.String()
+			ok = ok && op != nil && op.Type != nil && ioEffect[op.Name].typ == op.Type.String()
 		}
-		if !ok {
-			return fmt.Errorf("backend: effect %s is declared native, but the target implements only std::io's Io", d.Name)
+		if !ok && !bpfEffectDeclared(d) {
+			return fmt.Errorf("backend: effect %s is declared native, but the targets implement only std::io's Io and std::bpf's Bpf", d.Name)
 		}
 	}
 	return nil
@@ -84,12 +123,15 @@ func checkNativeEffects(md core.ModuleData) error {
 // lowerIo lowers a perform of operation op of std::io's Io with argument
 // values args.
 func (b *builder) lowerIo(op string, args []Value) (Value, error) {
-	want, ok := map[string]int{"write": 2, "writeInt": 2, "read": 2, "readAll": 1, "poll": 1}[op]
+	sig, ok := ioEffect[op]
 	if !ok {
 		return Value{}, fmt.Errorf("backend: Io has no operation %s", op)
 	}
-	if len(args) != want {
-		return Value{}, fmt.Errorf("backend: Io.%s takes %d arguments", op, want)
+	if len(args) != sig.arity {
+		return Value{}, fmt.Errorf("backend: Io.%s takes %d arguments", op, sig.arity)
+	}
+	if v, ok, err := b.lowerIoOp(op, args); ok {
+		return v, err
 	}
 	switch op {
 	case "write":
@@ -97,6 +139,9 @@ func (b *builder) lowerIo(op string, args []Value) (Value, error) {
 		return immValue(0), nil
 	case "writeInt":
 		b.emitCall(b.newVReg(), rtWriteInt, []Value{args[0], args[1], immValue(0)})
+		return immValue(0), nil
+	case "writeChar":
+		b.emitCall(b.newVReg(), rtWriteChar, []Value{args[0], args[1]})
 		return immValue(0), nil
 	case "read":
 		return b.readString(args[0], args[1]), nil
@@ -164,7 +209,7 @@ func usesStdout(m *Module) bool {
 	for fi := range m.Functions {
 		for bi := range m.Functions[fi].Blocks {
 			for _, inst := range m.Functions[fi].Blocks[bi].Insts {
-				if inst.Op == OpCall && (inst.Target == rtOut || inst.Target == rtWriteInt) {
+				if inst.Op == OpCall && (inst.Target == rtOut || inst.Target == rtWriteInt || inst.Target == rtWriteChar) {
 					return true
 				}
 			}
@@ -178,7 +223,7 @@ func usesStdout(m *Module) bool {
 // buffered selects the stdout buffer; without it (no buffered write, or
 // separately compiled objects, which share no buffer) descriptor 1 is
 // written directly and the exits' flushes are removed.
-func addRuntime(m *Module, layout *dataLayout, buffered bool, runtime func(string, *dataLayout, bool) (Function, bool)) {
+func addRuntime(m *Module, layout *dataLayout, buffered bool, runtime func(string, *dataLayout, bool, Target) (Function, bool)) {
 	if !buffered {
 		for fi := range m.Functions {
 			for bi := range m.Functions[fi].Blocks {
@@ -202,7 +247,7 @@ func addRuntime(m *Module, layout *dataLayout, buffered bool, runtime func(strin
 				if inst.Op != OpCall || have[inst.Target] {
 					continue
 				}
-				if fn, ok := runtime(inst.Target, layout, buffered); ok {
+				if fn, ok := runtime(inst.Target, layout, buffered, m.Target); ok {
 					have[inst.Target] = true
 					m.Functions = append(m.Functions, fn)
 				}
@@ -249,14 +294,20 @@ func flushBeforeTraps(m *Module) {
 
 // runtimeFunction builds the runtime function name; ok is false for
 // another name.
-func runtimeFunction(name string, layout *dataLayout, buffered bool) (Function, bool) {
+func runtimeFunction(name string, layout *dataLayout, buffered bool, target Target) (Function, bool) {
+	if fn, ok := evacRuntimeFunction(name, layout); ok {
+		return fn, true
+	}
 	params := map[string][]string{
 		rtOut: {"fd", "p", "n"}, rtWriteAll: {"fd", "p", "n"}, rtFlush: nil,
-		rtWriteInt: {"fd", "n", "newline"}, rtReadAll: {"fd"},
+		rtWriteInt: {"fd", "n", "newline"}, rtReadAll: {"fd"}, rtWriteChar: {"fd", "c"},
+		rtOutLocked: {"fd", "p", "n"}, rtLock: nil, rtUnlock: nil,
 	}
 	names, ok := params[name]
 	if !ok {
-		return Function{}, false
+		if names, ok = ioRuntimeParams[name]; !ok {
+			return Function{}, false
+		}
 	}
 	bindings := make([]*core.Binding, len(names))
 	for i, n := range names {
@@ -264,18 +315,37 @@ func runtimeFunction(name string, layout *dataLayout, buffered bool) (Function, 
 	}
 	b := newBuilder(name, bindings, Facts{})
 	b.data = layout
+	b.target = target
 	arg := func(n string) Value { return b.env[n] }
 	switch name {
 	case rtOut:
+		if b.outputThreads() {
+			b.emitCall(b.newVReg(), rtLock, nil)
+			b.emitCall(b.newVReg(), rtOutLocked, []Value{arg("fd"), arg("p"), arg("n")})
+			b.emitCall(b.newVReg(), rtUnlock, nil)
+			b.ret(immValue(0))
+			break
+		}
+		b.out(arg("fd"), arg("p"), arg("n"), buffered)
+	case rtOutLocked:
 		b.out(arg("fd"), arg("p"), arg("n"), buffered)
 	case rtWriteAll:
 		b.writeAll(arg("fd"), arg("p"), arg("n"))
 	case rtFlush:
-		b.flush()
+		b.locked(b.flushPending)
+		b.ret(immValue(0))
 	case rtWriteInt:
 		b.writeInt(arg("fd"), arg("n"), arg("newline"))
+	case rtWriteChar:
+		b.writeChar(arg("fd"), arg("c"))
 	case rtReadAll:
 		b.readAll(arg("fd"), buffered)
+	case rtLock:
+		b.lockOutput()
+	case rtUnlock:
+		b.unlockOutput()
+	default:
+		b.ioRuntimeBody(name, arg, buffered)
 	}
 	return *b.fn, true
 }
@@ -365,8 +435,9 @@ func (b *builder) writeAll(fd, p, n Value) {
 	b.ret(immValue(0))
 }
 
-// flush writes the pending bytes of the buffer.
-func (b *builder) flush() {
+// flushPending writes the pending bytes of the buffer, leaving the
+// builder in the block after.
+func (b *builder) flushPending() {
 	buf := b.buffer(stdoutBuffer, 8+stdoutCapacity)
 	fill := b.newVReg()
 	b.emit(OpLoad, fill, buf, immValue(0))
@@ -378,6 +449,83 @@ func (b *builder) flush() {
 	b.emit(OpStore, Value{}, buf, immValue(0)).C = immValue(0)
 	b.current().Term = Term{Kind: TermBranch, Then: done}
 	b.enter(done)
+}
+
+// outputThreads reports whether threads of b's program can write output
+// at the same time: on Linux and on wasi-threads.
+func (b *builder) outputThreads() bool {
+	return linuxTarget(b.target) || b.data.cpu.Has(FeatureThreads)
+}
+
+// locked emits body, which falls through, holding the output lock when
+// threads share the output.
+func (b *builder) locked(body func()) {
+	threads := b.outputThreads()
+	if threads {
+		b.emitCall(b.newVReg(), rtLock, nil)
+	}
+	body()
+	if threads {
+		b.emitCall(b.newVReg(), rtUnlock, nil)
+	}
+}
+
+// lockedOut is the runtime function a writer holding the output lock
+// (locked) writes through.
+func (b *builder) lockedOut() string {
+	if b.outputThreads() {
+		return rtOutLocked
+	}
+	return rtOut
+}
+
+// lockWord is the address of the output lock's word, at whose low 32
+// bits (little-endian on every target) a futex waits.
+func (b *builder) lockWord() Value { return b.buffer(outputLock, 8) }
+
+// lockAtomic emits an atomic of kind on the lock word w with operands.
+func (b *builder) lockAtomic(kind string, w Value, operands ...Value) Value {
+	dst := b.newVReg()
+	b.current().Insts = append(b.current().Insts, Inst{Op: OpAtomic, Dst: dst, Target: kind, Args: append([]Value{w, immValue(0)}, operands...)})
+	return dst
+}
+
+// lockOutput takes the output lock: free (0) → held (1) by one
+// compare-and-swap; otherwise, until a compare-and-swap of free → held
+// with waiters (2) succeeds, the lock is marked 2 (held → held with
+// waiters, unless it just became free) and the thread waits while the
+// word is 2.
+func (b *builder) lockOutput() {
+	w := b.lockWord()
+	c := b.lockAtomic(atomicCAS, w, immValue(0), immValue(1))
+	done, wait := b.addBlock("locked"), b.addBlock("lock_wait")
+	sleep, retry := b.addBlock("lock_sleep"), b.addBlock("lock_retry")
+	b.current().Term = Term{Kind: TermIf, Cmp: CondEq, A: c, B: immValue(0), Then: done, Else: wait}
+	b.enter(wait)
+	t := b.lockAtomic(atomicCAS, w, immValue(1), immValue(2))
+	b.current().Term = Term{Kind: TermIf, Cmp: CondEq, A: t, B: immValue(0), Then: retry, Else: sleep}
+	b.enter(sleep)
+	b.blockSys(b.newVReg(), sysFutexWait, w, immValue(2))
+	b.current().Term = Term{Kind: TermBranch, Then: retry}
+	b.enter(retry)
+	c2 := b.lockAtomic(atomicCAS, w, immValue(0), immValue(2))
+	b.current().Term = Term{Kind: TermIf, Cmp: CondEq, A: c2, B: immValue(0), Then: done, Else: wait}
+	b.enter(done)
+	b.ret(immValue(0))
+}
+
+// unlockOutput releases the output lock: a decrement that finds it held
+// without waiters (1) frees it; one that finds waiters (2) stores 0 and
+// wakes one.
+func (b *builder) unlockOutput() {
+	w := b.lockWord()
+	old := b.lockAtomic(atomicAdd, w, immValue(^uint64(0)))
+	done, wake := b.branch(CondEq, old, immValue(1), "unlocked", "lock_wake")
+	b.enter(wake)
+	b.lockAtomic(atomicSet, w, immValue(0))
+	b.blockSys(b.newVReg(), sysFutexWake, w)
+	b.current().Term = Term{Kind: TermBranch, Then: done}
+	b.enter(done)
 	b.ret(immValue(0))
 }
 
@@ -386,6 +534,10 @@ func (b *builder) flush() {
 // space from position 30; for a negative n the remainders are negative
 // and are negated, so MinInt64 works.
 func (b *builder) writeInt(fd, n, newline Value) {
+	threads := b.outputThreads()
+	if threads {
+		b.emitCall(b.newVReg(), rtLock, nil)
+	}
 	block := b.buffer(digitsBuffer, 32)
 	b.emit(OpStoreByte, Value{}, block, immValue(31)).C = immValue('\n')
 	pre := b.current().Label
@@ -420,7 +572,10 @@ func (b *builder) writeInt(fd, n, newline Value) {
 	b.emit(OpAdd, addr, block, start)
 	b.emit(OpAdd, end, newline, immValue(31))
 	b.emit(OpSub, length, end, start)
-	b.emitCall(b.newVReg(), rtOut, []Value{fd, addr, length})
+	b.emitCall(b.newVReg(), b.lockedOut(), []Value{fd, addr, length})
+	if threads {
+		b.emitCall(b.newVReg(), rtUnlock, nil)
+	}
 	b.ret(immValue(0))
 }
 

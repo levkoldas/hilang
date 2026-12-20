@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=14 message="1 noisy rounds spend ε = 4.776 at δ = 1e-05, beyond the budget ε = 1.000"
 module example::fed_budget where
   @[open] import std::federated
 

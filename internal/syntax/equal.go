@@ -15,14 +15,13 @@ func TreeDiff(a, b *File) string {
 	type tree struct {
 		Module     string
 		Decls      []Decl
-		Directives []Directive
 		Comments   []Comment
 		ProofNotes []string
 		Attributes []Attribute
 	}
 	return valueDiff(
-		reflect.ValueOf(tree{a.Module, a.Decls, a.Directives, a.Comments, a.ProofNotes, a.Attributes}),
-		reflect.ValueOf(tree{b.Module, b.Decls, b.Directives, b.Comments, b.ProofNotes, b.Attributes}),
+		reflect.ValueOf(tree{a.Module, a.Decls, a.Comments, a.ProofNotes, a.Attributes}),
+		reflect.ValueOf(tree{b.Module, b.Decls, b.Comments, b.ProofNotes, b.Attributes}),
 		"File")
 }
 

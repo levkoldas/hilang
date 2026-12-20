@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"strings"
 )
 
 func appendWasmSLEB(out []byte, v int64) []byte {
@@ -59,6 +60,16 @@ type wasmEncoder struct {
 	// flush: the function's arena exhaustion writes the pending output
 	// first (io.go).
 	flush bool
+	// types: wasmSysEnv's.
+	types map[int]uint32
+	// threads: a wasi-threads module (FeatureThreads): the arena is a
+	// chunk of the shared memory, global baseGlobal its start; grow is
+	// the first of the two i64 locals of its growth path (concurrency.go).
+	threads    bool
+	baseGlobal uint32
+	grow       uint32
+	// spawnTargets: wasmSysEnv's.
+	spawnTargets []string
 }
 
 // wasmFrameKind classifies an enclosing structured-control construct.
@@ -251,14 +262,57 @@ func (e *wasmEncoder) nodeWithin(x int, children []int) error {
 
 func (e *wasmEncoder) emitBlock(x int) error {
 	block := &e.blocks[x]
-	for _, inst := range block.Insts {
+	insts := block.Insts
+	tail := TailCall(block)
+	if tail != nil {
+		insts = insts[:len(insts)-1]
+	}
+	for _, inst := range insts {
 		if err := e.instr(inst); err != nil {
 			return fmt.Errorf("%s: %w", block.Label, err)
 		}
 	}
+	if tail != nil {
+		if err := e.tailCall(*tail); err != nil {
+			return fmt.Errorf("%s: %w", block.Label, err)
+		}
+		return nil
+	}
 	if err := e.term(x, block.Term); err != nil {
 		return fmt.Errorf("%s: %w", block.Label, err)
 	}
+	return nil
+}
+
+// tailCall emits the call ending a block that returns its result
+// (TailCall) as return_call or return_call_indirect: the callee's
+// activation replaces this function's. Every HILANG function has the
+// type (i64 …) -> i64, so the callee's result is this function's.
+func (e *wasmEncoder) tailCall(inst Inst) error {
+	for _, arg := range inst.Args {
+		if err := e.push(arg); err != nil {
+			return err
+		}
+	}
+	if inst.Op == OpCallIndirect {
+		typ, err := e.indirectType(inst)
+		if err != nil {
+			return err
+		}
+		if err := e.push(inst.A); err != nil {
+			return err
+		}
+		e.emit(0xa7, 0x13) // i32.wrap_i64; return_call_indirect
+		e.uleb(uint64(typ))
+		e.emit(0x00) // table 0
+		return nil
+	}
+	index, ok := e.funcIndices[inst.Target]
+	if !ok {
+		return fmt.Errorf("unresolved Wasm call %q", inst.Target)
+	}
+	e.emit(0x12) // return_call
+	e.uleb(uint64(index))
 	return nil
 }
 
@@ -466,6 +520,9 @@ func (e *wasmEncoder) instr(inst Inst) error {
 		e.uleb(uint64(index))
 		return e.localSet(inst.Dst)
 	case OpAlloc:
+		if e.threads {
+			return e.allocShared(inst)
+		}
 		// Global 0 is the arena pointer, global 1 its limit (the memory's
 		// size less the WASI scratch space). When words > (limit −
 		// pointer)/8 the memory grows by the
@@ -602,6 +659,8 @@ func (e *wasmEncoder) instr(inst Inst) error {
 	case OpFence:
 		e.emit(0xfe, 0x03, 0x00) // atomic.fence
 		return nil
+	case OpCallIndirect:
+		return e.callIndirect(inst)
 	case OpPrefetch:
 		return nil // Wasm has no prefetch
 	case OpVector:
@@ -610,6 +669,9 @@ func (e *wasmEncoder) instr(inst Inst) error {
 		e.emit(0x23, 0x00)
 		return e.localSet(inst.Dst)
 	case OpHeapReset:
+		if e.threads {
+			return e.resetShared(inst)
+		}
 		if err := e.push(inst.A); err != nil {
 			return err
 		}
@@ -696,7 +758,11 @@ func (e *wasmEncoder) term(x int, t Term) error {
 	return fmt.Errorf("unsupported Wasm terminator %d", t.Kind)
 }
 
-func wasmLocalLayout(blocks []Block) (registers, slots, vectors int, reduces bool) {
+// wasmLocalLayout counts the locals fn's blocks need: register colors,
+// spill slots, vector instructions (which share an i64 offset local) and
+// v128 locals: a reduction's accumulator, and for an ordered fold the
+// accumulator and the lanes of an iteration.
+func wasmLocalLayout(blocks []Block) (registers, slots, vectors, v128s int) {
 	maxReg, maxSlot := -1, -1
 	visit := func(v Value) {
 		switch v.Kind {
@@ -720,11 +786,16 @@ func wasmLocalLayout(blocks []Block) (registers, slots, vectors int, reduces boo
 			visit(inst.D)
 			if inst.Op == OpVector {
 				vectors++
-				reduces = reduces || inst.A.Kind == NoValue
+				switch {
+				case strings.HasPrefix(inst.Target, "fold-") || strings.Contains(inst.Target, ";"):
+					v128s = 2 // the fold's lanes or a step's t0 in the second
+				case !vectorStores(inst):
+					v128s = max(v128s, 1)
+				}
 			}
 		}
 	}
-	return maxReg + 1, maxSlot + 1, vectors, reduces
+	return maxReg + 1, maxSlot + 1, vectors, v128s
 }
 
 // wasmSysEnv is what a function's system calls need of its module: the
@@ -733,6 +804,17 @@ type wasmSysEnv struct {
 	imports     map[string]uint32 // function index of each WASI import by OpSys kind
 	heap        bool
 	scratchBase int64
+	// types is the type index of each arity's (n i64) -> i64 signature
+	// (OpCallIndirect's call_indirect).
+	types map[int]uint32
+	// threads and baseGlobal: the encoder's (wasmThreadGlobals).
+	threads    bool
+	baseGlobal uint32
+	// spawnTargets are the module's spawned functions (wasmSpawnTargets).
+	spawnTargets []string
+	// dataInit is the size of the passive constant segment the entry of
+	// a wasi-threads module initializes first (wasmDataInit), 0 otherwise.
+	dataInit int
 }
 
 func encodeWasmFunction(fn Function, indices map[string]uint32, memory64 bool, sys wasmSysEnv) ([]byte, error) {
@@ -747,10 +829,33 @@ func encodeWasmFunction(fn Function, indices map[string]uint32, memory64 bool, s
 			return nil, fmt.Errorf("backend: wasm: %s: %w", fn.Name, err)
 		}
 	}
-	e := &wasmEncoder{funcIndices: indices, blocks: fn.Blocks, cfg: cfg, memory64: memory64, sysImports: sys.imports,
-		heap: sys.heap, scratchBase: sys.scratchBase, flush: !isRuntimeFunction(fn.Name)}
+	e := newWasmFunctionEncoder(&fn, indices, memory64, sys)
+	e.cfg = cfg
+	if sys.dataInit > 0 {
+		e.body = append(e.body, wasmDataInit(sys.dataInit)...)
+	}
+	if cfg == nil {
+		err = e.emitBlock(0)
+	} else {
+		err = e.doTree(0)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("backend: wasm: %s/%w", fn.Name, err)
+	}
+	e.emit(0x00, 0x0b) // unreachable; end of function
+	return e.body, nil
+}
+
+// newWasmFunctionEncoder lays out fn's locals (its parameters, a local
+// per register color, one per spill slot, then OpVector's scratch and
+// accumulator and the i32 locals of OpArgv and wasm64 OpSys) and returns
+// the encoder of its body, which starts with their declaration.
+func newWasmFunctionEncoder(fn *Function, indices map[string]uint32, memory64 bool, sys wasmSysEnv) *wasmEncoder {
+	e := &wasmEncoder{funcIndices: indices, blocks: fn.Blocks, memory64: memory64, sysImports: sys.imports,
+		heap: sys.heap, scratchBase: sys.scratchBase, flush: !isRuntimeFunction(fn.Name), types: sys.types,
+		threads: sys.threads, baseGlobal: sys.baseGlobal, spawnTargets: sys.spawnTargets}
 	e.paramOffset = len(fn.Params)
-	regs, slots, vectors, reduces := wasmLocalLayout(fn.Blocks)
+	regs, slots, vectors, v128s := wasmLocalLayout(fn.Blocks)
 	e.slotBase = e.paramOffset + regs
 	locals := regs + slots
 	if vectors > 0 {
@@ -764,26 +869,36 @@ func encodeWasmFunction(fn Function, indices map[string]uint32, memory64 bool, s
 		}
 	}
 	next := uint32(len(fn.Params) + locals)
-	if reduces {
+	if v128s > 0 {
 		e.accumulator = next
-		next++
+		next += uint32(v128s)
 	}
 	locals32 := byte(0)
-	switch {
-	case usesOp(&fn, OpArgv):
+	if usesOp(fn, OpArgv) {
 		locals32 = 3
-	case memory64 && usesOp(&fn, OpSys):
-		locals32 = 2
+	}
+	if memory64 && usesOp(fn, OpSys) {
+		locals32 = max(locals32, wasiCallLocals)
 	}
 	e.i32Locals = next
+	// A threaded arena's growth path keeps the pages it asks for and
+	// the memory's old size in two i64 locals after the i32 ones.
+	growLocals := byte(0)
+	if sys.threads && (usesOp(fn, OpAlloc) || usesOp(fn, OpArgv)) {
+		growLocals = 2
+	}
+	e.grow = next + uint32(locals32)
 	groups := byte(0)
 	if locals > 0 {
 		groups++
 	}
-	if reduces {
+	if v128s > 0 {
 		groups++
 	}
 	if locals32 > 0 {
+		groups++
+	}
+	if growLocals > 0 {
 		groups++
 	}
 	e.emit(groups)
@@ -791,22 +906,16 @@ func encodeWasmFunction(fn Function, indices map[string]uint32, memory64 bool, s
 		e.uleb(uint64(locals))
 		e.emit(0x7e) // i64 locals
 	}
-	if reduces {
-		e.emit(0x01, 0x7b) // one v128 accumulator
+	if v128s > 0 {
+		e.emit(byte(v128s), 0x7b) // v128 accumulator (and a fold's lanes)
 	}
 	if locals32 > 0 {
 		e.emit(locals32, 0x7f) // i32 locals of OpArgv and wasm64 OpSys
 	}
-	if cfg == nil {
-		err = e.emitBlock(0)
-	} else {
-		err = e.doTree(0)
+	if growLocals > 0 {
+		e.emit(growLocals, 0x7e) // i64 locals of the threaded growth path
 	}
-	if err != nil {
-		return nil, fmt.Errorf("backend: wasm: %s/%w", fn.Name, err)
-	}
-	e.emit(0x00, 0x0b) // unreachable; end of function
-	return e.body, nil
+	return e
 }
 
 func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
@@ -847,32 +956,67 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 			importList = append(importList, imp)
 		}
 	}
+	// A wasi-threads module that spawns imports wasi's thread-spawn after
+	// them and defines wasi_thread_start after the program's functions.
+	threads, baseGlobal := wasmThreadGlobals(m)
+	var spawnTargets []string
+	if threads {
+		spawnTargets = wasmSpawnTargets(funcs)
+	}
+	spawns := len(spawnTargets) > 0
+	if spawns {
+		if !m.Heap {
+			return nil, fmt.Errorf("backend: wasm: a module that spawns has no arena")
+		}
+		sysImports[wasiThreadSpawn] = uint32(len(importList)) + 1
+		importList = append(importList, wasiThreadSpawnImport)
+	}
 	imported := uint32(len(importList)) + 1
 	indices := map[string]uint32{}
 	for i := range funcs {
 		indices[funcs[i].Name] = uint32(i) + imported
 	}
+	defined := uint32(len(funcs))
+	if spawns {
+		indices[wasmThreadStart] = imported + defined
+		defined++
+	}
 	// Type 0 is proc_exit's (i32) -> (), type 1 the entry's () -> () (a
 	// WASI command's _start, which leaves through proc_exit); every
-	// distinct HILANG signature (n i64 parameters) -> i64 gets one further
-	// type, then each WASI import its own.
+	// distinct HILANG signature (n i64 parameters) -> i64, a function's
+	// or an indirect call's, gets one further type, then each WASI import
+	// its own.
 	typeOf := map[int]uint32{}
 	var sigs []int
+	typeFor := func(params int) uint32 {
+		index, ok := typeOf[params]
+		if !ok {
+			index = uint32(len(sigs) + 2)
+			typeOf[params] = index
+			sigs = append(sigs, params)
+		}
+		return index
+	}
 	fnTypes := make([]uint32, len(funcs))
 	for i, fn := range funcs {
 		if i == 0 {
 			fnTypes[i] = 1
 			continue
 		}
-		index, ok := typeOf[len(fn.Params)]
-		if !ok {
-			index = uint32(len(sigs) + 2)
-			typeOf[len(fn.Params)] = index
-			sigs = append(sigs, len(fn.Params))
-		}
-		fnTypes[i] = index
+		fnTypes[i] = typeFor(len(fn.Params))
 	}
-	types := binary.AppendUvarint(nil, uint64(len(sigs)+2)+uint64(len(importList)))
+	elems, arities, err := wasmTable(m.Functions, indices)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range arities {
+		typeFor(n)
+	}
+	importTypes := uint64(len(importList))
+	if spawns {
+		importTypes++ // and wasi_thread_start's (i32, i32) -> ()
+	}
+	types := binary.AppendUvarint(nil, uint64(len(sigs)+2)+importTypes)
 	types = append(types, 0x60, 0x01, 0x7f, 0x00)
 	types = append(types, 0x60, 0x00, 0x00)
 	for _, params := range sigs {
@@ -889,20 +1033,34 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 		types = append(types, imp.params...)
 		types = append(types, 0x01, 0x7f) // errno
 	}
-	imports := binary.AppendUvarint(nil, uint64(imported))
+	if spawns {
+		types = append(types, 0x60, 0x02, 0x7f, 0x7f, 0x00)
+	}
+	importCount := uint64(imported)
+	if threads {
+		importCount++ // the shared memory
+	}
+	imports := binary.AppendUvarint(nil, importCount)
 	imports = appendWasmName(imports, "wasi_snapshot_preview1")
 	imports = appendWasmName(imports, "proc_exit")
 	imports = append(imports, 0x00, 0x00) // function; type 0
 	for i, imp := range importList {
-		imports = appendWasmName(imports, "wasi_snapshot_preview1")
+		module := "wasi_snapshot_preview1"
+		if imp.kind == wasiThreadSpawn {
+			module = "wasi"
+		}
+		imports = appendWasmName(imports, module)
 		imports = appendWasmName(imports, imp.name)
 		imports = append(imports, 0x00)
 		imports = binary.AppendUvarint(imports, uint64(len(sigs)+2+i))
 	}
 
-	fns := binary.AppendUvarint(nil, uint64(len(funcs)))
+	fns := binary.AppendUvarint(nil, uint64(defined))
 	for _, index := range fnTypes {
 		fns = binary.AppendUvarint(fns, uint64(index))
+	}
+	if spawns {
+		fns = binary.AppendUvarint(fns, uint64(len(sigs)+2+len(importList)))
 	}
 
 	// An allocating module's memory holds the arena (64 KiB pages), above
@@ -913,6 +1071,16 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 		pages = arenaBytes >> 16
 	}
 	pages = max(pages, uint64(rodataEnd+wasiScratch+0xffff)>>16)
+	if threads {
+		// wasi-threads: the host creates the shared memory the module
+		// imports (as env.memory) with at least pages and at most 4 GiB,
+		// so every thread's instance shares it.
+		imports = appendWasmName(imports, "env")
+		imports = appendWasmName(imports, "memory")
+		imports = append(imports, 0x02, 0x03) // memory; shared, with a maximum
+		imports = binary.AppendUvarint(imports, pages)
+		imports = binary.AppendUvarint(imports, wasmMaxPages)
+	}
 	// A wasm64 module that calls WASI gets a second, 32-bit memory
 	// (multi-memory): WASI preview1 passes 32-bit pointers into the
 	// memory exported as "memory", so that one is the WASI window and the
@@ -933,10 +1101,14 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 	}
 	// Globals 0 and 1: the arena pointer and limit (mutable i64); an
 	// instrumented module's profile counters take the arena's first bytes,
-	// whose address (0) global 2 holds.
+	// whose address (0) global 2 holds. A wasi-threads module's next
+	// global is the start of the arena's chunk (concurrency.go).
 	globalCount := uint64(2)
 	if m.profileBytes > 0 {
 		globalCount = 3
+	}
+	if threads {
+		globalCount++
 	}
 	globals := binary.AppendUvarint(nil, globalCount)
 	globals = append(globals, 0x7e, 0x01, 0x42)
@@ -950,6 +1122,11 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 		globals = appendWasmSLEB(globals, rodataEnd)
 		globals = append(globals, 0x0b)
 	}
+	if threads {
+		globals = append(globals, 0x7e, 0x01, 0x42) // the main thread's chunk: the arena's start
+		globals = appendWasmSLEB(globals, rodataEnd+int64(m.profileBytes))
+		globals = append(globals, 0x0b)
+	}
 
 	exports := appendWasmName([]byte{2}, "_start")
 	exports = append(exports, 0x00)
@@ -961,49 +1138,94 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 		exports = appendWasmName(exports, "heap")
 	}
 	exports = append(exports, 0x02, 0x00)
+	if spawns {
+		exports[0]++
+		exports = appendWasmName(exports, wasmThreadStart)
+		exports = append(exports, 0x00)
+		exports = binary.AppendUvarint(exports, uint64(indices[wasmThreadStart]))
+	}
 
-	codeSize := wasmUlebLen(len(funcs))
-	bodies := make([][]byte, len(funcs))
+	codeSize := wasmUlebLen(int(defined))
+	bodies := make([][]byte, len(funcs), defined)
+	env := wasmSysEnv{imports: sysImports, heap: m.Heap, scratchBase: rodataEnd, types: typeOf, threads: threads, baseGlobal: baseGlobal, spawnTargets: spawnTargets}
 	for i := range funcs {
-		body, err := encodeWasmFunction(funcs[i], indices, memory64, wasmSysEnv{imports: sysImports, heap: m.Heap, scratchBase: rodataEnd})
+		fenv := env
+		if i == 0 && threads && m.rodata != nil {
+			fenv.dataInit = len(m.rodata.bytes)
+		}
+		body, err := encodeWasmFunction(funcs[i], indices, memory64, fenv)
 		if err != nil {
 			return nil, err
 		}
 		bodies[i] = body
 		codeSize += wasmUlebLen(len(body)) + len(body)
 	}
+	if spawns {
+		body, err := wasmThreadStartBody(spawnTargets, indices, baseGlobal)
+		if err != nil {
+			return nil, err
+		}
+		bodies = append(bodies, body)
+		codeSize += wasmUlebLen(len(body)) + len(body)
+	}
 	names := appendWasmName(nil, "name")
-	funcNames := binary.AppendUvarint(nil, uint64(len(funcs)))
+	funcNames := binary.AppendUvarint(nil, uint64(defined))
 	for _, fn := range funcs {
 		funcNames = binary.AppendUvarint(funcNames, uint64(indices[fn.Name]))
 		funcNames = appendWasmName(funcNames, fn.Name)
 	}
+	if spawns {
+		funcNames = binary.AppendUvarint(funcNames, uint64(indices[wasmThreadStart]))
+		funcNames = appendWasmName(funcNames, wasmThreadStart)
+	}
 	names = appendWasmSection(names, 0x01, funcNames)
 
 	size := 8 + wasmSectionSize(len(types)) + wasmSectionSize(len(imports)) +
-		wasmSectionSize(len(fns)) + wasmSectionSize(len(memory)) + wasmSectionSize(len(exports)) +
+		wasmSectionSize(len(fns)) + wasmSectionSize(len(exports)) +
 		wasmSectionSize(codeSize) + wasmSectionSize(len(names))
+	if !threads {
+		size += wasmSectionSize(len(memory))
+	}
 	if m.Heap {
 		size += wasmSectionSize(len(globals))
 	}
-	data := wasmDataSection(m, memory64)
+	tableSec, elemSec := wasmTableSections(elems, len(arities) > 0)
+	if elemSec != nil {
+		size += wasmSectionSize(len(tableSec)) + wasmSectionSize(len(elemSec))
+	}
+	data := wasmDataSection(m, memory64, threads)
 	if data != nil {
 		size += wasmSectionSize(len(data))
+		if threads {
+			size += wasmSectionSize(1)
+		}
 	}
 	out := make([]byte, 0, size)
 	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
 	out = appendWasmSection(out, 1, types)
 	out = appendWasmSection(out, 2, imports)
 	out = appendWasmSection(out, 3, fns)
-	out = appendWasmSection(out, 5, memory)
+	if elemSec != nil {
+		out = appendWasmSection(out, 4, tableSec)
+	}
+	if !threads {
+		out = appendWasmSection(out, 5, memory)
+	}
 	if m.Heap {
 		out = appendWasmSection(out, 6, globals)
 	}
 	out = appendWasmSection(out, 7, exports)
+	if elemSec != nil {
+		out = appendWasmSection(out, 9, elemSec)
+	}
+	if data != nil && threads {
+		// memory.init and data.drop need the data count section.
+		out = appendWasmSection(out, 12, []byte{1})
+	}
 
 	// Write each body directly into the final code section.
 	out = binary.AppendUvarint(append(out, 10), uint64(codeSize))
-	out = binary.AppendUvarint(out, uint64(len(funcs)))
+	out = binary.AppendUvarint(out, uint64(defined))
 	for _, body := range bodies {
 		out = binary.AppendUvarint(out, uint64(len(body)))
 		out = append(out, body...)
@@ -1017,7 +1239,11 @@ func encodeWasmModule(m *Module, memory64 bool) ([]byte, error) {
 
 // vector encodes OpVector with SIMD128: the scratch local counts the byte
 // offset down from 8·count; each iteration loads, combines and stores one
-// v128 (two i64 lanes).
+// v128 (two i64 lanes). A lane program computes step by step on the
+// operand stack, each intermediate parked in the v128 temporary local
+// (the accumulator's successor) for the next step's t0. An ordered fold
+// counts the offset up instead and folds lane 0, then lane 1, into lane 0
+// of the accumulator with f64.add, f64.sub or f64.mul.
 func (e *wasmEncoder) vector(inst Inst) error {
 	kind, steps, err := decodeProgram(inst.Target)
 	if err != nil {
@@ -1027,14 +1253,16 @@ func (e *wasmEncoder) vector(inst Inst) error {
 		e.emit(0xfd)
 		e.uleb(uint64(op))
 	}
-	var idxBuf [binary.MaxVarintLen32]byte
-	idx := binary.AppendUvarint(idxBuf[:0], uint64(e.scratch))
+	local := func(op byte, n uint32) {
+		e.emit(op)
+		e.uleb(uint64(n))
+	}
+	acc, tmp := e.accumulator, e.accumulator+1
 	addr := func(base Value) error {
 		if err := e.push(base); err != nil {
 			return err
 		}
-		e.emit(0x20)
-		e.body = append(e.body, idx...)
+		local(0x20, e.scratch)
 		e.emit(0x7c) // i64.add
 		if !e.memory64 {
 			e.emit(0xa7)
@@ -1043,79 +1271,43 @@ func (e *wasmEncoder) vector(inst Inst) error {
 	}
 	operand := func(name string) error {
 		switch name {
-		case "x":
-			if err := addr(inst.B); err != nil {
+		case "x", "y":
+			base := inst.B
+			if name == "y" {
+				base = inst.C
+			}
+			if err := addr(base); err != nil {
 				return err
 			}
 			simd(0x00)
 			e.emit(0x00, 0x00) // v128.load
-		case "y":
-			if err := addr(inst.C); err != nil {
-				return err
-			}
-			simd(0x00)
-			e.emit(0x00, 0x00)
 		case "c":
 			if err := e.push(inst.C); err != nil {
+				return err
+			}
+			simd(0x12) // i64x2.splat
+		case "t0":
+			local(0x20, tmp)
+		default: // an invariant c1 …, broadcast like c
+			if err := e.push(inst.Args[vectorArg(name)]); err != nil {
 				return err
 			}
 			simd(0x12) // i64x2.splat
 		}
 		return nil
 	}
-	red := reduction(kind)
-	var accBuf [binary.MaxVarintLen32]byte
-	acc := binary.AppendUvarint(accBuf[:0], uint64(e.accumulator))
-	if red != "" {
-		// The accumulator starts at the combining operation's identity.
-		simd(0x0c) // v128.const
-		lane := reduceIdentity(red)
-		for range 2 {
-			for i := range 8 {
-				e.emit(byte(lane >> (8 * i)))
-			}
+	// program leaves the lanes of the lane program (x without steps) on
+	// the stack.
+	program := func() error {
+		if len(steps) == 0 {
+			return operand("x")
 		}
-		e.emit(0x21)
-		e.body = append(e.body, acc...)
-	}
-	if err := e.push(inst.D); err != nil {
-		return err
-	}
-	e.iconst(3)
-	e.emit(0x86, 0x21) // i64.shl; local.set
-	e.body = append(e.body, idx...)
-	e.emit(0x02, 0x40, 0x20) // block; local.get
-	e.body = append(e.body, idx...)
-	e.emit(0x50, 0x0d, 0x00) // i64.eqz; br_if 0
-	e.emit(0x03, 0x40, 0x20) // loop; local.get
-	e.body = append(e.body, idx...)
-	e.iconst(16)
-	e.emit(0x7d, 0x21) // i64.sub; local.set
-	e.body = append(e.body, idx...)
-	if red != "" {
-		e.emit(0x20) // local.get accumulator
-		e.body = append(e.body, acc...)
-	} else if err := addr(inst.A); err != nil {
-		return err
-	}
-	if red != "" && len(steps) == 0 {
-		kind = "copy" // the lanes are the loaded elements
-	}
-	switch kind {
-	case "fill":
-		if err := operand("c"); err != nil {
-			return err
-		}
-	case "copy":
-		if err := operand("x"); err != nil {
-			return err
-		}
-	default:
 		for i, st := range steps {
-			if i == 0 {
-				if err := operand(st.a); err != nil {
-					return err
-				}
+			if i > 0 {
+				local(0x21, tmp) // t0
+			}
+			if err := operand(st.a); err != nil {
+				return err
 			}
 			switch st.op.name {
 			case "shl", "sar":
@@ -1127,28 +1319,117 @@ func (e *wasmEncoder) vector(inst Inst) error {
 					simd(0xcc)
 				}
 				continue
+			case "fsqrt":
+				simd(0xef) // f64x2.sqrt
+				continue
 			}
 			if err := operand(st.b); err != nil {
 				return err
 			}
-			code := map[string]uint32{"add": 0xce, "sub": 0xd1, "mul": 0xd5, "and": 0x4e, "or": 0x50, "xor": 0x51}[st.op.name]
+			code := map[string]uint32{"add": 0xce, "sub": 0xd1, "mul": 0xd5, "and": 0x4e, "or": 0x50, "xor": 0x51,
+				"fadd": 0xf0, "fsub": 0xf1, "fmul": 0xf2, "fdiv": 0xf3}[st.op.name]
 			if code == 0 {
 				return fmt.Errorf("no SIMD128 lane operation %s", st.op.name)
 			}
 			simd(code)
 		}
+		return nil
+	}
+	if fd := fold(kind); fd != "" {
+		combine, ok := map[string]byte{"fadd": 0xa0, "fsub": 0xa1, "fmul": 0xa2}[fd]
+		if !ok {
+			return fmt.Errorf("no SIMD128 fold %s", fd)
+		}
+		if err := e.push(inst.A); err != nil {
+			return err
+		}
+		simd(0x12) // i64x2.splat: lane 0 holds the accumulator
+		local(0x21, acc)
+		e.iconst(0)
+		local(0x21, e.scratch)
+		e.emit(0x02, 0x40, 0x03, 0x40) // block; loop
+		local(0x20, e.scratch)
+		if err := e.push(inst.D); err != nil {
+			return err
+		}
+		e.iconst(3)
+		e.emit(0x86, 0x5a, 0x0d, 0x01) // i64.shl; i64.ge_u; br_if 1 (done)
+		if err := program(); err != nil {
+			return err
+		}
+		local(0x21, tmp)
+		local(0x20, acc)
+		local(0x20, acc)
+		simd(0x21) // f64x2.extract_lane 0
+		e.emit(0)
+		for lane := range byte(2) {
+			local(0x20, tmp)
+			simd(0x21) // f64x2.extract_lane
+			e.emit(lane, combine)
+		}
+		simd(0x22) // f64x2.replace_lane 0
+		e.emit(0)
+		local(0x21, acc)
+		local(0x20, e.scratch)
+		e.iconst(16)
+		e.emit(0x7c) // i64.add
+		local(0x21, e.scratch)
+		e.emit(0x0c, 0x00, 0x0b, 0x0b) // br 0 (loop); end loop; end block
+		local(0x20, acc)
+		simd(0x1d) // i64x2.extract_lane 0
+		e.emit(0)
+		return e.localSet(inst.Dst)
+	}
+	red := reduction(kind)
+	if red != "" {
+		// The accumulator starts at the combining operation's identity.
+		simd(0x0c) // v128.const
+		lane := reduceIdentity(red)
+		for range 2 {
+			for i := range 8 {
+				e.emit(byte(lane >> (8 * i)))
+			}
+		}
+		local(0x21, acc)
+	}
+	if err := e.push(inst.D); err != nil {
+		return err
+	}
+	e.iconst(3)
+	e.emit(0x86) // i64.shl
+	local(0x21, e.scratch)
+	e.emit(0x02, 0x40) // block
+	local(0x20, e.scratch)
+	e.emit(0x50, 0x0d, 0x00, 0x03, 0x40) // i64.eqz; br_if 0; loop
+	local(0x20, e.scratch)
+	e.iconst(16)
+	e.emit(0x7d) // i64.sub
+	local(0x21, e.scratch)
+	if red != "" {
+		local(0x20, acc)
+	} else if err := addr(inst.A); err != nil {
+		return err
+	}
+	switch kind {
+	case "fill":
+		err = operand("c")
+	case "copy":
+		err = operand("x")
+	default:
+		err = program()
+	}
+	if err != nil {
+		return err
 	}
 	wasmVecOp := map[string]uint32{"add": 0xce, "and": 0x4e, "or": 0x50, "xor": 0x51}
 	if red != "" {
 		simd(wasmVecOp[red])
-		e.emit(0x21) // local.set accumulator
-		e.body = append(e.body, acc...)
+		local(0x21, acc)
 	} else {
 		simd(0x0b)
 		e.emit(0x00, 0x00) // v128.store
 	}
-	e.emit(0x20)
-	e.body = append(e.body, idx...)
+	local(0x20, e.scratch)
 	e.emit(0x42, 0x00, 0x52, 0x0d, 0x00) // i64.const 0; i64.ne; br_if 0 (loop)
 	e.emit(0x0b, 0x0b)                   // end loop; end block
 	if red == "" {
@@ -1156,8 +1437,7 @@ func (e *wasmEncoder) vector(inst Inst) error {
 	}
 	// Combine the two lanes into the result.
 	for lane := range byte(2) {
-		e.emit(0x20)
-		e.body = append(e.body, acc...)
+		local(0x20, acc)
 		simd(0x1d) // i64x2.extract_lane
 		e.emit(lane)
 	}
@@ -1283,60 +1563,82 @@ func (e *wasmEncoder) argvBlock(inst Inst) error {
 		e.iconst(16)
 		e.emit(0x86) // i64.shl: bytes
 	}
-	// The block's base: the arena pointer, or the memory's end.
-	if e.heap {
-		e.emit(0x23, 0x00)
-	} else {
-		memSize()
-	}
-	if err := e.localSet(inst.Dst); err != nil {
-		return err
-	}
-	// missing pushes the bytes memory 0 lacks for the block (and, with
-	// the arena, the scratch space above its limit).
-	missing := func() error {
-		if err := base(); err != nil {
-			return err
-		}
+	if e.threads && e.heap {
+		// A chunk of the shared memory: the arena takes the block,
+		// moving to a fresh chunk when its own has no room.
+		e.emit(0x23, 0x01, 0x23, 0x00, 0x7d) // limit − pointer
 		total()
-		e.emit(0x7c)
-		if e.heap {
-			e.iconst(wasiScratch)
-			e.emit(0x7c)
-		}
-		memSize()
-		e.emit(0x7d) // i64.sub
-		return nil
-	}
-	if err := missing(); err != nil {
-		return err
-	}
-	e.iconst(0)
-	e.emit(0x55, 0x04, 0x40) // i64.gt_s; if
-	if err := missing(); err != nil {
-		return err
-	}
-	e.iconst(65535)
-	e.emit(0x7c)
-	e.iconst(16)
-	e.emit(0x88) // i64.shr_u: pages
-	if !e.memory64 {
-		e.emit(0xa7)
-	}
-	e.emit(0x40, 0x00) // memory.grow
-	exitUnlessGrown(e.memory64)
-	if e.heap {
-		memSize()
-		e.iconst(wasiScratch)
-		e.emit(0x7d, 0x24, 0x01) // i64.sub; global.set limit
-	}
-	e.emit(0x0b) // end
-	if e.heap {
-		if err := base(); err != nil {
+		e.emit(0x54, 0x04, 0x40) // i64.lt_u; if
+		total()
+		e.iconst(wasiScratch + 0xffff)
+		e.emit(0x7c) // i64.add
+		e.iconst(16)
+		e.emit(0x88) // i64.shr_u: the pages the block and the scratch space need
+		e.growShared()
+		e.emit(0x0b)       // end
+		e.emit(0x23, 0x00) // the block's base: the arena pointer
+		if err := e.localSet(inst.Dst); err != nil {
 			return err
 		}
+		e.emit(0x23, 0x00)
 		total()
 		e.emit(0x7c, 0x24, 0x00) // i64.add; global.set pointer
+	} else {
+		// The block's base: the arena pointer, or the memory's end.
+		if e.heap {
+			e.emit(0x23, 0x00)
+		} else {
+			memSize()
+		}
+		if err := e.localSet(inst.Dst); err != nil {
+			return err
+		}
+		// missing pushes the bytes memory 0 lacks for the block (and,
+		// with the arena, the scratch space above its limit).
+		missing := func() error {
+			if err := base(); err != nil {
+				return err
+			}
+			total()
+			e.emit(0x7c)
+			if e.heap {
+				e.iconst(wasiScratch)
+				e.emit(0x7c)
+			}
+			memSize()
+			e.emit(0x7d) // i64.sub
+			return nil
+		}
+		if err := missing(); err != nil {
+			return err
+		}
+		e.iconst(0)
+		e.emit(0x55, 0x04, 0x40) // i64.gt_s; if
+		if err := missing(); err != nil {
+			return err
+		}
+		e.iconst(65535)
+		e.emit(0x7c)
+		e.iconst(16)
+		e.emit(0x88) // i64.shr_u: pages
+		if !e.memory64 {
+			e.emit(0xa7)
+		}
+		e.emit(0x40, 0x00) // memory.grow
+		exitUnlessGrown(e.memory64)
+		if e.heap {
+			memSize()
+			e.iconst(wasiScratch)
+			e.emit(0x7d, 0x24, 0x01) // i64.sub; global.set limit
+		}
+		e.emit(0x0b) // end
+		if e.heap {
+			if err := base(); err != nil {
+				return err
+			}
+			total()
+			e.emit(0x7c, 0x24, 0x00) // i64.add; global.set pointer
+		}
 	}
 	if e.memory64 {
 		// The window holds the 32-bit pointers at wasiScratch and the

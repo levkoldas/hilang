@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-tier line=6 message="slow: latency 50000µs exceeds the budget 10µs"
 module reject::tier_budget where
   effect Tier { tier : String -> Int -> Int -> Int -> Int; object : String -> Int -> Int; access : String -> String -> Int -> Int; budget : Int -> Int -> Int }
 

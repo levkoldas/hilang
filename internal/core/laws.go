@@ -45,8 +45,7 @@ type Law struct {
 	LHS, RHS *LawExpr
 }
 
-// Laws extracts the module's laws — `law` declarations and theorems
-// marked @[law] — and checks that each is usable by the optimizer: an
+// Laws extracts the module's laws — the theorems marked @[law] — and checks that each is usable by the optimizer: an
 // unconditional equation over integer parameters built from +, - and *
 // (identities of ℤ under these operations hold in every quotient ring
 // ℤ/2ⁿ, so a law proved over ℤ is sound for wrapping machine arithmetic),
@@ -70,20 +69,9 @@ func Laws(md ModuleData) ([]Law, error) {
 	return out, nil
 }
 
-func isLaw(d *Decl) bool {
-	if d.Kind == "law" {
-		return true
-	}
-	if d.Kind != "theorem" && d.Kind != "lemma" {
-		return false
-	}
-	for _, a := range d.Attributes {
-		if a == "law" {
-			return true
-		}
-	}
-	return false
-}
+// isLaw reports an @[law] theorem or lemma (the registry admits the
+// attribute on nothing else).
+func isLaw(d *Decl) bool { return d.HasAttr("law") }
 
 // integerLaw reports a law over Int parameters only: an algebraic
 // identity the backend applies to machine arithmetic. Any other law is a
@@ -98,9 +86,8 @@ func integerLaw(d *Decl) bool {
 }
 
 func lawOf(d *Decl) (Law, error) {
-	if d.Proof == nil {
-		return Law{}, fmt.Errorf("has no proof")
-	}
+	// The kernel admitted the theorem with its proof; the module the
+	// backend reads may have had its proofs erased since.
 	for _, c := range d.Contracts {
 		if c.Kind == "requires" {
 			return Law{}, fmt.Errorf("is conditional; optimizer laws must hold unconditionally")
@@ -266,6 +253,12 @@ func formulaExpr(f *syntax.Formula) (*syntax.Expr, error) {
 		return &syntax.Expr{Kind: syntax.ExprIdent, Name: f.Name, Span: f.Span}, nil
 	case syntax.FormulaInt:
 		return &syntax.Expr{Kind: syntax.ExprLit, Lit: syntax.LitInt, Text: f.Name, Span: f.Span}, nil
+	case syntax.FormulaFloat:
+		return &syntax.Expr{Kind: syntax.ExprLit, Lit: syntax.LitFloat, Text: f.Name, Span: f.Span}, nil
+	case syntax.FormulaString:
+		return &syntax.Expr{Kind: syntax.ExprLit, Lit: syntax.LitString, Text: f.Name, Span: f.Span}, nil
+	case syntax.FormulaChar:
+		return &syntax.Expr{Kind: syntax.ExprLit, Lit: syntax.LitChar, Text: f.Name, Span: f.Span}, nil
 	case syntax.FormulaApp:
 		args := make([]*syntax.Expr, len(f.Args))
 		for i, a := range f.Args {
@@ -305,13 +298,18 @@ func (e *elaborator) elabLawSides(d *Decl, k *kenv, f *syntax.Formula) error {
 // function, every parameter on the right occurs on the left, each called
 // function is total and pure (so evaluating one side for the other
 // changes nothing but the result's computation), and the sides denote the
-// atoms of the statement goal.
+// atoms of the statement goal. A law polymorphic in its erased type
+// parameters holds at every type: the mid-end matches them as it matches
+// the others (matchLaw) and instantiates the types of the right side.
 func (env *proofEnv) checkLawSides(d *Decl, goal *Formula) error {
-	params := map[string]bool{}
+	params, types := map[string]bool{}, map[string]bool{}
 	bind := map[string]*LinExpr{}
 	for _, b := range d.Params {
 		params[b.Name] = true
 		bind[b.Name] = linAtom(b.Name)
+		if b.Mult == ir.Erased {
+			types[b.Name] = true
+		}
 	}
 	if d.LawLHS.Kind != KApp || len(d.LawLHS.Args) == 0 || d.LawLHS.Args[0].Kind != KVar || params[d.LawLHS.Args[0].Name] {
 		return fmt.Errorf("core: law %s: the left side is not a call of a function", d.Name)
@@ -321,7 +319,7 @@ func (env *proofEnv) checkLawSides(d *Decl, goal *Formula) error {
 		t    *Term
 		vars map[string]bool
 	}{{d.LawLHS, lhsVars}, {d.LawRHS, rhsVars}} {
-		if err := env.lawTerm(side.t, params, side.vars); err != nil {
+		if err := env.lawTerm(side.t, params, types, side.vars); err != nil {
 			return fmt.Errorf("core: law %s: %v", d.Name, err)
 		}
 	}
@@ -354,18 +352,19 @@ func (env *proofEnv) checkLawSides(d *Decl, goal *Formula) error {
 
 // lawTerm checks one side of a law: calls of total pure functions,
 // constructors and the parameters, applied to such terms, literals and
-// (in erased positions) types. vars collects the parameters it uses.
-func (env *proofEnv) lawTerm(t *Term, params, vars map[string]bool) error {
+// (in erased positions) types: a type parameter of the law, or a closed
+// type. vars collects the parameters it uses.
+func (env *proofEnv) lawTerm(t *Term, params, types, vars map[string]bool) error {
 	switch t.Kind {
 	case KVar:
 		if params[t.Name] {
 			vars[t.Name] = true
 			return nil
 		}
-		if _, ctor := env.k.ctors[t.Name]; ctor {
+		if _, ctor := env.k.ctors.Get(t.Name); ctor {
 			return nil
 		}
-		d := env.decls[t.Name]
+		d := env.decls.At(t.Name)
 		if d == nil || d.Kind != "fn" || d.isPartial() || len(d.Effect.Labels) != 0 || d.Effect.Tail != "" {
 			return fmt.Errorf("%s is not a total pure function", t.Name)
 		}
@@ -377,7 +376,7 @@ func (env *proofEnv) lawTerm(t *Term, params, vars map[string]bool) error {
 			return fmt.Errorf("%s is an empty application", t)
 		}
 		head, args := t.Args[0], t.Args[1:]
-		if err := env.lawTerm(head, params, vars); err != nil {
+		if err := env.lawTerm(head, params, types, vars); err != nil {
 			return err
 		}
 		var erased []bool
@@ -386,13 +385,15 @@ func (env *proofEnv) lawTerm(t *Term, params, vars map[string]bool) error {
 		}
 		for i, a := range args {
 			if i < len(erased) && erased[i] {
-				// A type argument: closed, matched exactly.
-				if termMentionsAny(a, params) {
-					return fmt.Errorf("type argument %s depends on a parameter", a)
+				switch {
+				case a.Kind == KVar && types[a.Name]:
+					vars[a.Name] = true // matched as a parameter
+				case termMentionsAny(a, params):
+					return fmt.Errorf("type argument %s depends on a parameter and is not one", a)
 				}
 				continue
 			}
-			if err := env.lawTerm(a, params, vars); err != nil {
+			if err := env.lawTerm(a, params, types, vars); err != nil {
 				return err
 			}
 		}
@@ -532,21 +533,57 @@ func matchLaw(p, t *Term, params map[string]bool, sub map[string]*Term) bool {
 }
 
 // instantiateLaw is a law side with its parameters replaced, all at once,
-// by the matched terms; the new nodes take the rewritten call's span.
+// by the matched terms, in the terms and in their types (a polymorphic
+// law's type parameters by the types matched); the new nodes take the
+// rewritten call's span.
 func instantiateLaw(t *Term, sub map[string]*Term, span ir.Span) *Term {
 	if t.Kind == KVar {
 		if b, ok := sub[t.Name]; ok {
 			return b
 		}
 	}
+	ty := substAtOnce(t.Type, sub)
 	if t.Kind != KApp {
-		return t
+		if ty == t.Type {
+			return t
+		}
+		c := *t
+		c.Type = ty
+		return &c
 	}
 	c := *t
-	c.Span = span
+	c.Span, c.Type = span, ty
 	c.Args = make([]*Term, len(t.Args))
 	for i, a := range t.Args {
 		c.Args[i] = instantiateLaw(a, sub, span)
 	}
 	return &c
+}
+
+// substAtOnce replaces the free names of t that sub maps simultaneously
+// (each first by a name no term spells, so a replacement mentioning
+// another mapped name is left alone); t itself when it mentions none.
+func substAtOnce(t *Term, sub map[string]*Term) *Term {
+	if t == nil || len(sub) == 0 {
+		return t
+	}
+	free := map[string]bool{}
+	freeNames(t, free)
+	var names []string
+	for n := range sub {
+		if free[n] {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return t
+	}
+	slices.Sort(names)
+	fresh, back := make(map[string]*Term, len(names)), make(map[string]*Term, len(names))
+	for i, n := range names {
+		f := "\x00law" + strconv.Itoa(i)
+		fresh[n] = &Term{Kind: KVar, Name: f}
+		back[f] = sub[n]
+	}
+	return subst(subst(t, fresh), back)
 }

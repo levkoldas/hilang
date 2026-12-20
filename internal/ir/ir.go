@@ -1,7 +1,7 @@
 // Package ir holds the vocabulary shared by every layer of the pipeline:
 // the IR layer a module is in, the content-addressed module handed between
 // passes, source spans, multiplicities and grade operators. The layers'
-// data structures live with their implementations (IMPLEMENTABLE-SPEC.md
+// data structures live with their implementations (specification.md
 // §4.2): SURF is syntax.File, CORE and ELAB are core.ModuleData and
 // core.Term, MIR and LIR are backend.Module and backend.Function, and OBJ
 // is the ELF or Wasm image codegen emits.

@@ -8,7 +8,7 @@ import (
 	"hilang/internal/syntax"
 )
 
-// Interrupt handlers (IMPLEMENTABLE-SPEC §5.5). The hardware performs the
+// Interrupt handlers (specification.md §5.5). The hardware performs the
 // built-in effect interrupt<n> — the operation `fire` of vector n —
 // asynchronously, between any two instructions; a declaration
 //
@@ -48,14 +48,13 @@ var interruptRow = []string{"sbi"}
 // InterruptVector reports the vector of an interrupt handler's function
 // declaration (its interrupt(n) attribute).
 func InterruptVector(d *Decl) (int, bool) {
-	for _, a := range d.Attributes {
-		if arg, ok := strings.CutPrefix(a, interruptAttr+"("); ok {
-			if n, err := strconv.Atoi(strings.TrimSuffix(arg, ")")); err == nil {
-				return n, true
-			}
-		}
+	args, ok := d.Attr(interruptAttr)
+	if !ok {
+		return 0, false
 	}
-	return 0, false
+	// The elaborator writes the vector, a 16-bit natural number.
+	n, _ := strconv.Atoi(args[0])
+	return n, true
 }
 
 // isInterruptHandler reports whether sd declares an interrupt handler.
@@ -101,6 +100,6 @@ func (e *elaborator) elabInterruptHandler(d *Decl, sd *syntax.Decl, k *kenv) err
 	d.Result = unitType()
 	d.Effect = body.Effect
 	d.Body = body
-	d.Attributes = append(d.Attributes, interruptAttr+"("+strconv.FormatUint(n, 10)+")")
+	d.Attributes = append(d.Attributes, FormatAttr(interruptAttr, strconv.FormatUint(n, 10)))
 	return nil
 }

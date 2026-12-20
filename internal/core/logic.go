@@ -9,15 +9,17 @@ import (
 	"strings"
 )
 
-// The refinement logic is quantifier-free integer arithmetic over atoms.
-// An atom is a variable (`x`), an uninterpreted application (`f(1 + x,y)`,
-// whose arguments are canonical polynomials) or a monomial: a product of
-// two or more variables or applications joined by `*` in sorted order
-// (`n*x`, `fact(-1 + n)*n`). A LinExpr maps atoms to integer coefficients,
-// so it is a polynomial whose nonlinear monomials the linear decision
-// procedures treat as opaque variables — a relaxation, so a refutation of
-// the relaxation refutes the original. Every operation on coefficients is
-// checked: an int64 overflow is an error, never a wrapped value.
+// The refinement logic is integer arithmetic over atoms, closed under the
+// connectives and bounded or unbounded quantifiers over the integers
+// (quantifier.go). An atom is a variable (`x`), an uninterpreted
+// application (`f(1 + x,y)`, whose arguments are canonical polynomials) or
+// a monomial: a product of two or more variables or applications joined by
+// `*` in sorted order (`n*x`, `fact(-1 + n)*n`). A LinExpr maps atoms to
+// integer coefficients, so it is a polynomial whose nonlinear monomials the
+// linear decision procedures treat as opaque variables — a relaxation, so a
+// refutation of the relaxation refutes the original. Every operation on
+// coefficients is checked: an int64 overflow is an error, never a wrapped
+// value.
 
 var errOverflow = errors.New("core: integer overflow in a refinement formula")
 
@@ -213,6 +215,19 @@ func splitApp(key string) (head string, args []string, ok bool) {
 	return head, append(args, inner[start:]), true
 }
 
+// linArgs parses an application's argument texts (splitApp).
+func linArgs(texts []string) ([]*LinExpr, error) {
+	args := make([]*LinExpr, len(texts))
+	for i, t := range texts {
+		l, err := parseLinText(t)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = l
+	}
+	return args, nil
+}
+
 func appKey(head string, args []*LinExpr) string {
 	parts := make([]string, len(args))
 	for i, a := range args {
@@ -242,7 +257,9 @@ func atomVars(key string, out map[string]bool) {
 		}
 		return
 	}
-	out[key] = true
+	if !isBoundName(key) && !isStringAtom(key) {
+		out[key] = true
+	}
 }
 
 // formulaVars collects the variables of a formula.
@@ -265,8 +282,9 @@ func formulaVars(f *Formula, out map[string]bool) {
 	}
 }
 
-// formulaAtoms collects every atom key of a formula, including the atoms
-// nested in application arguments and monomial factors.
+// formulaAtoms collects every ground atom key of a formula, including the
+// atoms nested in application arguments and monomial factors; an atom that
+// mentions a quantified variable is not ground, but its ground parts are.
 func formulaAtoms(f *Formula, out map[string]bool) {
 	if f == nil {
 		return
@@ -276,7 +294,9 @@ func formulaAtoms(f *Formula, out map[string]bool) {
 		if out[key] {
 			return
 		}
-		out[key] = true
+		if !mentionsBound(key) {
+			out[key] = true
+		}
 		if fs := monomialFactors(key); len(fs) > 1 {
 			for _, x := range fs {
 				visit(x)
@@ -348,6 +368,9 @@ func substKey(key string, sub map[string]*LinExpr) (*LinExpr, error) {
 		if r, ok := sub[nk]; ok {
 			return cloneLin(r), nil
 		}
+		if isFloatHead(head) {
+			return floatApp(head, ls...), nil
+		}
 		return linAtom(nk), nil
 	}
 	return linAtom(key), nil
@@ -372,7 +395,9 @@ func substLin(l *LinExpr, sub map[string]*LinExpr) (*LinExpr, error) {
 }
 
 // substFormula substitutes atoms throughout a formula. The result carries
-// no source text, so it renders canonically.
+// no source text, so it renders canonically. Inside a quantifier the
+// substitution leaves its variable alone: an entry whose atom or value
+// mentions the variable is not applied there.
 func substFormula(f *Formula, sub map[string]*LinExpr) (*Formula, error) {
 	if f == nil {
 		return nil, nil
@@ -399,13 +424,34 @@ func substFormula(f *Formula, sub map[string]*LinExpr) (*Formula, error) {
 			}
 			c.Args[i] = g
 		}
+	case FormForall, FormExists:
+		if len(f.Args) != 1 {
+			return nil, errors.New("core: malformed quantifier")
+		}
+		c.Var = f.Var
+		var err error
+		if f.Left != nil {
+			if c.Left, err = substLin(f.Left, sub); err != nil {
+				return nil, err
+			}
+		}
+		if f.Right != nil {
+			if c.Right, err = substLin(f.Right, sub); err != nil {
+				return nil, err
+			}
+		}
+		body, err := substFormula(f.Args[0], shadow(sub, f.Var))
+		if err != nil {
+			return nil, err
+		}
+		c.Args = []*Formula{body}
 	}
 	return c, nil
 }
 
-// canonFormula drops source spellings so that a formula renders the same
-// way wherever it is derived.
-func canonFormula(f *Formula) (*Formula, error) { return substFormula(f, nil) }
+// canonFormula drops source spellings and names each quantified variable
+// by its depth, so a formula renders the same way wherever it is derived.
+func canonFormula(f *Formula) (*Formula, error) { return canonAt(f, 0, nil) }
 
 // canonText renders a formula canonically.
 func canonText(f *Formula) (string, error) {
@@ -456,8 +502,20 @@ func incConst(c int64) (int64, error) {
 }
 
 // formulaKey is a canonical key: formulas with equal keys are the same
-// proposition up to arithmetic normalization of their atoms.
+// proposition up to arithmetic normalization of their atoms and the names
+// of their quantified variables.
 func formulaKey(f *Formula) string {
+	if hasQuantifier(f) {
+		c, err := canonFormula(f)
+		if err != nil {
+			return "!" + f.String()
+		}
+		f = c
+	}
+	return keyOf(f)
+}
+
+func keyOf(f *Formula) string {
 	if f == nil {
 		return "⊤"
 	}
@@ -468,7 +526,7 @@ func formulaKey(f *Formula) string {
 		return "⊥"
 	case FormNot:
 		if len(f.Args) == 1 {
-			return "¬(" + formulaKey(f.Args[0]) + ")"
+			return "¬(" + keyOf(f.Args[0]) + ")"
 		}
 	case FormAnd, FormOr:
 		op := "∧("
@@ -477,9 +535,23 @@ func formulaKey(f *Formula) string {
 		}
 		parts := make([]string, len(f.Args))
 		for i, a := range f.Args {
-			parts[i] = formulaKey(a)
+			parts[i] = keyOf(a)
 		}
 		return op + strings.Join(parts, ";") + ")"
+	case FormForall, FormExists:
+		if len(f.Args) == 1 {
+			q, lo, hi := "∀", "-∞", "∞"
+			if f.Kind == FormExists {
+				q = "∃"
+			}
+			if f.Left != nil {
+				lo = f.Left.String()
+			}
+			if f.Right != nil {
+				hi = f.Right.String()
+			}
+			return q + f.Var + "[" + lo + "," + hi + "](" + keyOf(f.Args[0]) + ")"
+		}
 	case FormAtom:
 		d, comp, err := atomDiff(f)
 		if err != nil {
@@ -546,6 +618,18 @@ func formulaValue(f *Formula) (value, known bool) {
 		}
 		v, k := formulaValue(f.Args[0])
 		return !v, k
+	case FormForall, FormExists:
+		if len(f.Args) != 1 {
+			return false, false
+		}
+		forall := f.Kind == FormForall
+		if v, k := formulaValue(f.Args[0]); k && v == forall {
+			return v, true // a body true everywhere (∀) or nowhere (∃)
+		}
+		if f.Left != nil && f.Right != nil && isConstLin(f.Left) && isConstLin(f.Right) && f.Left.Const > f.Right.Const {
+			return forall, true // an empty range
+		}
+		return false, false
 	case FormAnd, FormOr:
 		and := f.Kind == FormAnd
 		allKnown := true

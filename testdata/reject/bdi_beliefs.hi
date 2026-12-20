@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-bdi line=8 message="courier: the belief base is inconsistent"
 module example::bdi_beliefs where
   @[open] import std::bdi
 

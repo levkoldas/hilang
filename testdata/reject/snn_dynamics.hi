@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-snn line=12 message="run: neuron 1: dynamics charge(0) = 1 does not decay toward rest"
 module example::snn_dynamics where
   @[open] import std::snn
 

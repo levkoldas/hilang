@@ -1,0 +1,9 @@
+module kernel::sprop_irrelevance where
+  // Any two proofs of an SProp are definitionally equal, so a value
+  // indexed by one proof has the type indexed by any other.
+  data Sq : SProp where
+    SqI : Sq
+  data Tagged (h : Sq) : Type where
+    Tag : Int -> Tagged h
+
+  total fn coerce (h1 : Sq) (h2 : Sq) (t : Tagged h1) : Tagged h2 = t

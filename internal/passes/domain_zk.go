@@ -99,8 +99,8 @@ func fieldStrings(xs []uint64) []string {
 }
 
 // ivcLower builds each recurrence's folded proof chain: the record is the
-// step circuit's size, the steps, the final state and the folded error
-// vector's digest; --emit ivc writes the chain.
+// step circuit's size, the steps, the final state and the commitments to
+// the folded witness and error vectors; --emit ivc writes the chain.
 func ivcLower(v *domains.View) (domainOutcome, bool, error) {
 	cs, rs, err := ivcRun(v)
 	if err != nil || len(cs) == 0 {
@@ -110,7 +110,7 @@ func ivcLower(v *domains.View) (domainOutcome, bool, error) {
 	for i, c := range cs {
 		record[i] = map[string]any{"decl": c.Name, "result": map[string]any{
 			"constraints": len(rs[i].R1CS.Cons), "steps": c.Steps, "final": fieldStrings(rs[i].Final),
-			"folded_error_digest": rs[i].ErrorDigest(),
+			"witness_commitment": rs[i].Witness.String(), "error_commitment": rs[i].Error.String(),
 		}}
 	}
 	return domainOutcome{artifact: record}, true, nil
@@ -139,7 +139,8 @@ func emitIVC(v *domains.View) ([]byte, error) {
 	return json.MarshalIndent(map[string]any{
 		"step": json.RawMessage(step), "state_in": cs[0].StepIn, "state_out": cs[0].StepOut, "steps": cs[0].Steps,
 		"initial": init, "final": fieldStrings(rs[0].Final),
-		"folded": map[string]any{"u": strconv.FormatUint(f.U, 10), "E": fieldStrings(f.E), "z": fieldStrings(f.Z)},
+		"folded": map[string]any{"u": strconv.FormatUint(f.U, 10), "E": fieldStrings(f.E), "z": fieldStrings(f.Z),
+			"z_commitment": rs[0].Witness.String(), "E_commitment": rs[0].Error.String()},
 	}, "", " ")
 }
 

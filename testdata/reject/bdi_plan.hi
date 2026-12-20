@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-bdi line=8 message="courier: no plan for at_door is applicable under the beliefs"
 module example::bdi_plan where
   @[open] import std::bdi
 

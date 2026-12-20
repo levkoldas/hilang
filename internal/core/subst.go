@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"hilang/internal/hash"
 )
@@ -16,6 +17,8 @@ func freeNames(t *Term, out map[string]bool) {
 type freeNameScan struct {
 	out   map[string]bool
 	bound map[string]int // depth counts preserve shadowing and repeated pattern names
+	// term, when set, sees every term with the names bound around it.
+	term func(t *Term, bound map[string]int)
 }
 
 func (s *freeNameScan) add(name string) {
@@ -47,6 +50,9 @@ func (s *freeNameScan) pattern(p *Pattern, delta int) {
 func (s *freeNameScan) walk(t *Term) {
 	if t == nil {
 		return
+	}
+	if s.term != nil {
+		s.term(t, s.bound)
 	}
 	switch t.Kind {
 	case KVar:
@@ -210,6 +216,11 @@ func (s *termSubstitution) term(t *Term, name string) *Term {
 	if len(t.Args) != 0 {
 		cloned.Args = make([]*Term, len(t.Args))
 		for i, a := range t.Args {
+			if t.Kind == KLet && i == 0 {
+				// A let's value is outside its binder's scope.
+				cloned.Args[i] = s.term(a, name)
+				continue
+			}
 			v := s.term(a, substName)
 			for old, nw := range renames {
 				v = substFreeName(v, old, nw)
@@ -220,59 +231,124 @@ func (s *termSubstitution) term(t *Term, name string) *Term {
 	if len(t.Cases) != 0 {
 		cloned.Cases = make([]*Case, len(t.Cases))
 		for i, c := range t.Cases {
-			nc := &Case{Pattern: clonePattern(c.Pattern), Span: c.Span}
-			if patternBinds(c.Pattern, name) {
-				nc.Body = cloneTerm(c.Body)
+			pat, body := c.Pattern, c.Body
+			if patternBinds(pat, name) {
+				body = cloneTerm(body)
 			} else {
-				nc.Body = s.term(c.Body, name)
+				// A pattern variable the argument mentions is renamed
+				// apart, or it would capture the argument's.
+				if !s.freeReady {
+					freeNames(s.arg, s.free)
+					s.freeReady = true
+				}
+				for v := range patternNames(pat) {
+					if s.free[v] {
+						nw := freshName(v, s.free, nil)
+						pat, body = renamePatVar(pat, v, nw), substFreeName(body, v, nw)
+					}
+				}
+				body = s.term(body, name)
 			}
 			for old, nw := range renames {
-				nc.Body = substFreeName(nc.Body, old, nw)
+				body = substFreeName(body, old, nw)
 			}
-			cloned.Cases[i] = nc
+			cloned.Cases[i] = &Case{Pattern: clonePattern(pat), Body: body, Span: c.Span}
 		}
 	}
 	if t.Pattern != nil {
 		cloned.Pattern = clonePattern(t.Pattern)
 	}
 	if t.Formula != nil {
-		cloned.Formula = s.formula(t.Formula, name)
+		f, fname := t.Formula, name
+		if t.Kind == KRefine && t.Name != "" {
+			// A refinement binds its value's name in its formula: it
+			// shadows name, and is renamed apart from the argument's.
+			if !s.freeReady {
+				freeNames(s.arg, s.free)
+				s.freeReady = true
+			}
+			switch {
+			case t.Name == name:
+				fname = "\x00shadowed"
+			case s.free[t.Name]:
+				nw := freshName(t.Name, s.free, nil)
+				f = renameFormula(f, map[string]string{t.Name: nw}, nil)
+				cloned.Name = nw
+			}
+		}
+		cloned.Formula = s.formula(f, fname)
 	}
 	return &cloned
 }
 
+// substFreeName renames the free variable old of t to nw, which t does
+// not mention. A binder that rebinds old ends its scope; a let's value is
+// outside its binder's.
 func substFreeName(t *Term, old, nw string) *Term {
 	if t == nil {
 		return nil
 	}
+	c := *t
 	if t.Kind == KVar {
 		if t.Name == old {
-			c := *t
 			c.Name = nw
-			return &c
 		}
-		return cloneTerm(t)
+		return &c
 	}
-	c := *t
-	c.Args = nil
-	c.Binds = nil
+	ren := map[string]string{old: nw}
 	c.Type = substFreeName(t.Type, old, nw)
-	name := old
-	if len(t.Binds) != 0 {
+	if t.Formula != nil && !(t.Kind == KRefine && t.Name == old) {
+		c.Formula = renameFormula(t.Formula, ren, nil)
+	}
+	c.Proof = renameProof(t.Proof, ren, nil)
+	shadowed := false
+	if len(t.Binds) > 0 {
 		c.Binds = make([]*Binding, len(t.Binds))
 		for i, b := range t.Binds {
-			if b.Name == old {
-				name = "\x00shadowed"
-			}
 			nb := *b
-			nb.Type = substFreeName(b.Type, old, nw)
+			if !shadowed {
+				nb.Type = substFreeName(b.Type, old, nw)
+			}
 			c.Binds[i] = &nb
+			shadowed = shadowed || b.Name == old
 		}
 	}
-	if len(t.Args) != 0 {
+	if len(t.Args) > 0 {
 		c.Args = make([]*Term, len(t.Args))
 		for i, a := range t.Args {
-			c.Args[i] = substFreeName(a, name, nw)
+			if shadowed && !(t.Kind == KLet && i == 0) {
+				c.Args[i] = a
+				continue
+			}
+			c.Args[i] = substFreeName(a, old, nw)
+		}
+	}
+	if len(t.Cases) > 0 {
+		c.Cases = make([]*Case, len(t.Cases))
+		for i, cs := range t.Cases {
+			nc := *cs
+			if !shadowed && !patternBinds(cs.Pattern, old) {
+				nc.Body = substFreeName(cs.Body, old, nw)
+			}
+			c.Cases[i] = &nc
+		}
+	}
+	return &c
+}
+
+// renamePatVar renames the pattern variable old of p to nw.
+func renamePatVar(p *Pattern, old, nw string) *Pattern {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	if p.Kind == PatVar && p.Name == old {
+		c.Name = nw
+	}
+	if len(p.Args) > 0 {
+		c.Args = make([]*Pattern, len(p.Args))
+		for i, a := range p.Args {
+			c.Args[i] = renamePatVar(a, old, nw)
 		}
 	}
 	return &c
@@ -312,16 +388,19 @@ func (s *termSubstitution) formula(f *Formula, name string) *Formula {
 	return &c
 }
 
+// linear substitutes the argument for name in l: as an atom and inside the
+// application atoms that mention it (string_len(t) at t := u is
+// string_len(u)).
 func (s *termSubstitution) linear(l *LinExpr, name string) *LinExpr {
 	if l == nil {
 		return nil
 	}
 	c := &LinExpr{Const: l.Const, Coeff: make(map[string]int64, len(l.Coeff))}
 	for k, v := range l.Coeff {
-		c.Coeff[k] = v
-	}
-	if coeff, ok := c.Coeff[name]; ok {
-		delete(c.Coeff, name)
+		if k != name && !atomMentions(k, name) {
+			c.Coeff[k] += v
+			continue
+		}
 		if s.value == nil {
 			// An argument outside the arithmetic fragment is an
 			// uninterpreted atom named after its content.
@@ -330,10 +409,14 @@ func (s *termSubstitution) linear(l *LinExpr, name string) *LinExpr {
 				s.value = linAtom("$arg" + hex.EncodeToString(h[:6]))
 			}
 		}
-		if addLinChecked(c, s.value, coeff) != nil {
+		r, err := substKey(k, map[string]*LinExpr{name: s.value})
+		if err == nil {
+			err = addLinChecked(c, r, v)
+		}
+		if err != nil {
 			// Out of range: keep an uninterpreted stand-in instead.
-			h := hash.Bytes([]byte(s.arg.String()))
-			c.Coeff["$big"+hex.EncodeToString(h[:6])] = 1
+			h := hash.Bytes([]byte(s.arg.String() + "\x00" + k))
+			c.Coeff["$big"+hex.EncodeToString(h[:6])] += v
 		}
 	}
 	if len(l.Terms) != 0 {
@@ -343,6 +426,17 @@ func (s *termSubstitution) linear(l *LinExpr, name string) *LinExpr {
 		}
 	}
 	return c
+}
+
+// atomMentions reports whether the variable name occurs in the atom key
+// (in a monomial factor or an application's arguments).
+func atomMentions(key, name string) bool {
+	if !strings.Contains(key, name) {
+		return false
+	}
+	vars := map[string]bool{}
+	atomVars(key, vars)
+	return vars[name]
 }
 
 func cloneTerm(t *Term) *Term {

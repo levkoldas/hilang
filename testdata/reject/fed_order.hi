@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-federated line=10 message="train is out of protocol order (broadcast, train, clipUpdates, addNoise, upload,"
 module example::fed_order where
   @[open] import std::federated
 

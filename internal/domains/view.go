@@ -91,7 +91,10 @@ type Event struct {
 	Values    []Value
 	Type      *core.Term
 	Span      ir.Span
-	Guards    []Guard // enclosing conditional arms, outermost first
+	// Term is the perform term itself, for Transform passes that rewrite
+	// the operation in place (domains.Replace).
+	Term   *core.Term
+	Guards []Guard // enclosing conditional arms, outermost first
 }
 
 // Trace is the event sequence of one declaration.
@@ -116,6 +119,23 @@ type View struct {
 	Data   *core.ModuleData
 	Traces []Trace
 	tables *tables
+	// refused, when set (TallyRefused), counts the backend optimization
+	// changes refused by the native compilations domain passes run on
+	// the module (NoteRefused).
+	refused *int
+}
+
+// TallyRefused makes NoteRefused add to *n.
+func (v *View) TallyRefused(n *int) { v.refused = n }
+
+// NoteRefused records the optimization changes the backend refused
+// (backend.Report.ChangesRefused) while a domain pass compiled the module
+// natively for its check or artifact: strict mode forbids them as it does
+// the native artifact's.
+func (v *View) NoteRefused(n int) {
+	if v.refused != nil {
+		*v.refused += n
+	}
 }
 
 type tables struct {
@@ -178,39 +198,13 @@ func (v *View) EffectPath(effect string) string {
 	return v.Module + "::" + effect
 }
 
-// Attributed returns the declarations carrying attribute name, written
-// `@[name]` or `@[name(args)]`, in module order.
+// Attributed returns the declarations carrying the registered attribute
+// name, written `@[name]` or `@[name(args)]`, in module order.
 func (v *View) Attributed(name string) []*core.Decl {
 	var out []*core.Decl
 	for i := range v.Data.Decls {
-		d := &v.Data.Decls[i]
-		if slices.ContainsFunc(d.Attributes, func(a string) bool { return AttributeName(a) == name }) {
+		if d := &v.Data.Decls[i]; d.HasAttr(name) {
 			out = append(out, d)
-		}
-	}
-	return out
-}
-
-// AttributeName is the name of an attribute as CORE records it (`repr(packed, 16)` → repr).
-func AttributeName(attr string) string {
-	if i := strings.IndexByte(attr, '('); i >= 0 {
-		return strings.TrimSpace(attr[:i])
-	}
-	return strings.TrimSpace(attr)
-}
-
-// AttributeArgs is the comma-separated arguments of an attribute
-// (`repr(packed, 16)` → [packed 16]); none without parentheses.
-func AttributeArgs(attr string) []string {
-	i := strings.IndexByte(attr, '(')
-	j := strings.LastIndexByte(attr, ')')
-	if i < 0 || j < i {
-		return nil
-	}
-	var out []string
-	for a := range strings.SplitSeq(attr[i+1:j], ",") {
-		if a = strings.TrimSpace(a); a != "" {
-			out = append(out, a)
 		}
 	}
 	return out
@@ -431,7 +425,7 @@ func (x *extractor) walk(t *core.Term) int {
 	case core.KPerform:
 		ev := Event{
 			Effect: core.OperationEffect(t.Name), Op: core.OperationName(t.Name), Label: t.Name,
-			Instance: t.Binds, Type: t.Type, Span: t.Span, Guards: slices.Clone(x.guards),
+			Instance: t.Binds, Type: t.Type, Span: t.Span, Guards: slices.Clone(x.guards), Term: t,
 		}
 		if d := x.tables.decls[ev.Effect]; d != nil && d.Kind == "effect" {
 			for _, op := range d.Ops {
@@ -606,6 +600,54 @@ type evaluator struct {
 	globals map[string]globalValue // memoized parameterless globals
 	active  map[string]bool        // globals being evaluated
 	fuel    int
+	// handler answers the operations of the effects in handles; without
+	// one only effect-free functions evaluate.
+	handler Handler
+	handles map[string]bool
+}
+
+// Perform is an operation a handled evaluation performs.
+type Perform struct {
+	Effect, Op string
+	Args       []Value
+	Span       ir.Span
+}
+
+// Handler answers a performed operation with its result; ok false stops
+// the evaluation.
+type Handler func(Perform) (Value, bool)
+
+// HandlingEvaluator returns an evaluator that also runs functions
+// performing the given effects, answering each operation with h (an
+// environment: the tools, the model and the user of an agent).
+// Parameterless effectful globals are evaluated afresh at every use.
+func (v *View) HandlingEvaluator(effects []string, h Handler) *Evaluator {
+	handles := make(map[string]bool, len(effects))
+	for _, e := range effects {
+		handles[e] = true
+	}
+	return &Evaluator{&evaluator{tables: v.tables, globals: map[string]globalValue{}, handler: h, handles: handles}}
+}
+
+// handled reports whether every label of the row is a handled effect.
+func (e *evaluator) handled(r core.Row) bool {
+	if e.handler == nil || r.Tail != "" {
+		return false
+	}
+	for _, l := range r.Labels {
+		// Rows list operations (`Agent.call`) or whole effects.
+		base := core.OperationEffect(l)
+		if base == "" {
+			base = l
+		}
+		if i := strings.IndexByte(base, '<'); i >= 0 {
+			base = base[:i]
+		}
+		if !e.handles[base] && !e.handles[base[strings.LastIndex(base, ":")+1:]] {
+			return false
+		}
+	}
+	return true
 }
 
 // closed evaluates t with the let-bound constants in scope.
@@ -724,6 +766,20 @@ func (e *evaluator) eval(t *core.Term, env map[string]Value) (Value, bool) {
 		return e.prim(t, env)
 	case core.KLam:
 		return Value{Kind: VTerm, Term: t, Type: t.Type, Span: t.Span, closure: env}, true
+	case core.KPerform:
+		eff := core.OperationEffect(t.Name)
+		if e.handler == nil || !e.handles[eff] && !e.handles[eff[strings.LastIndex(eff, ":")+1:]] {
+			return Value{}, false
+		}
+		p := Perform{Effect: eff, Op: core.OperationName(t.Name), Span: t.Span}
+		for _, a := range t.Args {
+			v, ok := e.eval(a, env)
+			if !ok {
+				return Value{}, false
+			}
+			p.Args = append(p.Args, v)
+		}
+		return e.handler(p)
 	}
 	return Value{}, false
 }
@@ -822,6 +878,10 @@ func (e *evaluator) global(name string) (Value, bool) {
 	if !e.pureTotal(d) || len(d.Params) != 0 || e.active[name] {
 		return Value{}, false
 	}
+	if len(d.Effect.Labels) != 0 {
+		// An effectful global performs its operations at every use.
+		return e.eval(d.Body, nil)
+	}
 	if e.active == nil {
 		e.active = map[string]bool{}
 	}
@@ -844,7 +904,10 @@ func (e *evaluator) global(name string) (Value, bool) {
 // methods (resolved at compile time and effect-free; the evaluator's fuel
 // bounds them like any call).
 func (e *evaluator) pureTotal(d *core.Decl) bool {
-	if d == nil || d.Kind != "fn" || d.Body == nil || len(d.Effect.Labels) != 0 || d.Effect.Tail != "" {
+	if d == nil || d.Kind != "fn" || d.Body == nil {
+		return false
+	}
+	if (len(d.Effect.Labels) != 0 || d.Effect.Tail != "") && !e.handled(d.Effect) {
 		return false
 	}
 	if slices.Contains(d.Modifiers, "total") || slices.Contains(d.Modifiers, "instance") {

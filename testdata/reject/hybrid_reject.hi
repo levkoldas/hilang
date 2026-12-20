@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-ams line=13 message="run: transition 0→2 between undeclared modes"
 module example::hybrid_reject where
   @[open] import std::analog
 

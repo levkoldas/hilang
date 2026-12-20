@@ -51,7 +51,7 @@ func Extract(v *domains.View) (*Program, bool, error) {
 	if len(decls) == 0 {
 		return nil, false, nil
 	}
-	rs, err := native.Regions(v.Data, 4)
+	rs, err := native.Regions(v, 4)
 	if err != nil {
 		return nil, true, domains.Diagnostic(DiagCode, decls[0].Span, "the scheduling passes compile the module: %v", err)
 	}

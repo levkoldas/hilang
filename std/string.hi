@@ -1,5 +1,18 @@
-/// UTF-8 byte strings.
+/// UTF-8 strings: bytes, Unicode scalar values (decoding, validation,
+/// iteration), search, splitting, trimming, integer parsing and
+/// formatting, and a string builder.
+///
+/// A `String` is a sequence of bytes, normally UTF-8. Decoding is strict
+/// (RFC 3629: no overlong forms, no surrogates, nothing above U+10FFFF);
+/// where a function decodes text it may not trust, each byte that does not
+/// start a well-formed sequence reads as U+FFFD.
 module std::string where
+  @[open] import std::option
+  @[open] import std::list
+  @[open] import std::eq
+  @[open] import std::ord
+  import std::char as chr
+
   /// The length in bytes.
   total fn byteLength (s : String) : Int = string_len s
 
@@ -17,3 +30,499 @@ module std::string where
 
   /// Whether s is empty.
   total fn isEmpty (s : String) : Bool = string_len s = 0
+
+  // ---- Decoding ----
+
+  /// A decoded scalar value and the byte index after its encoding.
+  data DecodeStep where
+    Decoded : Char -> Nat -> DecodeStep
+
+  /// Byte i of s when it is a continuation byte (0x80–0xBF): its low six
+  /// bits; −1 otherwise or past the end.
+  total fn cont (s : String) (i : Int) : Int
+    = if i < 0 then -1 else if i ≥ string_len s then -1
+      else (let b = string_byte s i in if b < 128 then -1 else if b > 191 then -1 else b - 128)
+
+  /// The scalar value encoded at byte i of s, if a well-formed UTF-8
+  /// sequence starts there.
+  total fn decodeAt (s : String) (i : Nat) : Option DecodeStep
+    = if i ≥ string_len s then None
+      else (let b = string_byte s i in
+            if b < 128 then Some (Decoded (char_of_code b) (i + 1))
+            else if b < 194 then None
+            else if b < 224 then decode2 s i (b - 192)
+            else if b < 240 then decode3 s i (b - 224)
+            else if b < 245 then decode4 s i (b - 240)
+            else None)
+
+  total fn decode2 (s : String) (i : Nat) (lead : Int) : Option DecodeStep
+    = let c1 = cont s (i + 1) in
+      if c1 < 0 then None else Some (Decoded (char_of_code (lead * 64 + c1)) (i + 2))
+
+  total fn decode3 (s : String) (i : Nat) (lead : Int) : Option DecodeStep
+    = let c1 = cont s (i + 1) in
+      let c2 = cont s (i + 2) in
+      if c1 < 0 then None else if c2 < 0 then None
+      else (let n = lead * 4096 + c1 * 64 + c2 in
+            if n < 2048 then None else if chr::isScalar n then Some (Decoded (char_of_code n) (i + 3)) else None)
+
+  total fn decode4 (s : String) (i : Nat) (lead : Int) : Option DecodeStep
+    = let c1 = cont s (i + 1) in
+      let c2 = cont s (i + 2) in
+      let c3 = cont s (i + 3) in
+      if c1 < 0 then None else if c2 < 0 then None else if c3 < 0 then None
+      else (let n = lead * 262144 + c1 * 4096 + c2 * 64 + c3 in
+            if n < 65536 then None else if n > 1114111 then None else Some (Decoded (char_of_code n) (i + 4)))
+
+  /// The scalar value at byte i and the index after it; an ill-formed
+  /// byte reads as U+FFFD and advances one byte.
+  total fn decodeLossy (s : String) (i : Nat) : DecodeStep
+    = match decodeAt s i with
+      | Some d => d
+      | None => Decoded (char_of_code 65533) (i + 1)
+
+  /// Whether the bytes of s from i on are well-formed UTF-8.
+  total fn validFrom (s : String) (i : Nat) : Bool
+    decreases string_len s - i
+    = if i ≥ string_len s then true
+      else (match decodeAt s i with
+            | None => false
+            | Some d => (match d with
+                         | Decoded c j => if j > i then validFrom s j else false))
+
+  /// Whether s is well-formed UTF-8.
+  total fn isValidUtf8 (s : String) : Bool = validFrom s 0
+
+  /// Left fold over the scalar values of s from byte i on (lossy).
+  partial fn foldCharsFrom (f : b -> Char -> b) (z : b) (s : String) (i : Nat) : b
+    = if i ≥ string_len s then z
+      else (match decodeLossy s i with
+            | Decoded c j => foldCharsFrom f (f z c) s j)
+
+  /// Left fold over the scalar values of s: f (… (f z c₁) …) cₙ.
+  partial fn foldChars (f : b -> Char -> b) (z : b) (s : String) : b = foldCharsFrom f z s 0
+
+  total fn snocChar (acc : List Char) (c : Char) : List Char = Cons c acc
+  total fn countOne (n : Int) (c : Char) : Int = n + 1
+
+  /// The scalar values of s, in order.
+  partial fn chars (s : String) : List Char = reverse (foldChars snocChar Nil s)
+
+  /// The number of scalar values of s.
+  partial fn charCount (s : String) : Int = foldChars countOne 0 s
+
+  // ---- Builder ----
+
+  /// A string under construction: its bytes, one per element of a buffer
+  /// with spare room at the end (doubling when full, so appending is
+  /// amortized O(1) per byte). Use it linearly: every update writes the
+  /// buffer in place.
+  data Builder where
+    Buf : (1 bytes : Array Int) -> Nat -> Builder
+
+  /// An empty builder.
+  total fn builder : Builder ! {alloc} = Buf (array_new 16 0) 0
+
+  /// The buffer size once n bytes fill it: doubled (and 16 more), at most
+  /// the largest Int.
+  total fn grownSize (n : Nat) : Nat = if n ≤ 4611686018427387895 then 2 * n + 16 else 9223372036854775807
+
+  /// b with byte x (0–255) added.
+  total fn addByte (1 b : Builder) (x : Int) : Builder ! {alloc}
+    = match b with
+      | Buf buf n => if n < array_len buf then Buf (array_set buf n x) (n + 1)
+          else Buf (array_set (array_resize buf (grownSize n) 0) n x) (n + 1)
+
+  /// b with the bytes of s from i on added.
+  total fn addFrom (1 b : Builder) (s : String) (i : Nat) : Builder ! {alloc}
+    decreases string_len s - i
+    = if i ≥ string_len s then b else addFrom (addByte b (string_byte s i)) s (i + 1)
+
+  /// b with s added.
+  total fn addString (1 b : Builder) (s : String) : Builder ! {alloc} = addFrom b s 0
+
+  /// b with the UTF-8 encoding of c added.
+  total fn addChar (1 b : Builder) (c : Char) : Builder ! {alloc}
+    = let n = char_code c in
+      if n < 128 then addByte b n
+      else if n < 2048 then addByte (addByte b (192 + (n >> 6))) (128 + (n & 63))
+      else if n < 65536 then addByte (addByte (addByte b (224 + (n >> 12))) (128 + ((n >> 6) & 63))) (128 + (n & 63))
+      else addByte (addByte (addByte (addByte b (240 + (n >> 18))) (128 + ((n >> 12) & 63))) (128 + ((n >> 6) & 63))) (128 + (n & 63))
+
+  /// The decimal digits of the non-positive q, most significant first.
+  total fn addDigits (1 b : Builder) (q : Int) : Builder ! {alloc}
+    decreases 0 - q
+    = if q > -10 then addByte b (48 - q) else addByte (addDigits b (q / 10)) (48 - q % 10)
+
+  /// b with the decimal form of n added ("-" first when negative).
+  total fn addInt (1 b : Builder) (n : Int) : Builder ! {alloc}
+    = if n < 0 then addDigits (addByte b 45) n else addDigits b (0 - n)
+
+  /// The number of bytes added so far.
+  total fn builtLength (b : Builder) : Nat
+    = match b with
+      | Buf buf n => n
+
+  /// The string built.
+  total fn build (1 b : Builder) : String ! {alloc}
+    = match b with
+      | Buf buf n => string_of_bytes buf 0 (if n ≤ array_len buf then n else array_len buf)
+
+  /// The UTF-8 encoding of c.
+  total fn fromChar (c : Char) : String ! {alloc} = build (addChar builder c)
+
+  total fn addChars (1 b : Builder) (cs : List Char) : Builder ! {alloc}
+    = match cs with
+      | Nil => b
+      | Cons c rest => addChars (addChar b c) rest
+
+  /// The string of the scalar values cs.
+  total fn fromChars (cs : List Char) : String ! {alloc} = build (addChars builder cs)
+
+  // ---- Integers ----
+
+  /// The decimal form of n.
+  total fn showInt (n : Int) : String ! {alloc} = build (addInt builder n)
+
+  /// The value of the decimal digits of s from i on, onto acc (≤ 0, the
+  /// negated value so far, which reaches −2⁶³); None at a non-digit or
+  /// when the value leaves Int (below −922337203685477580 there is no
+  /// room for another digit, at it only for 0–8).
+  total fn digitsFrom (s : String) (i : Nat) (acc : Int) : Option Int
+    decreases string_len s - i
+    = if i ≥ string_len s then Some acc
+      else (let d = string_byte s i - 48 in
+            if d < 0 then None else if d > 9 then None
+            else if acc < (-922337203685477580) then None
+            else if (if acc = (-922337203685477580) then d > 8 else false) then None
+            else digitsFrom s (i + 1) (acc * 10 - d))
+
+  /// The integer s denotes: an optional sign ('+' or '-') and at least one
+  /// decimal digit, nothing else; None for other text or a value outside
+  /// Int.
+  total fn parseInt (s : String) : Option Int
+    = let n = string_len s in
+      if n = 0 then None
+      else (let c = string_byte s 0 in
+            if c = 45 then (if n = 1 then None else digitsFrom s 1 0)
+            else (let start = (if c = 43 then 1 else 0) in
+                  if start ≥ n then None
+                  else (match digitsFrom s start 0 with
+                        | None => None
+                        | Some v => if v < (-9223372036854775807) then None else Some (0 - v))))
+
+  // ---- Comparison and search ----
+
+  /// Whether t's bytes equal s's from byte at on.
+  total fn matchesAt (s : String) (t : String) (at : Int) (k : Nat) : Bool
+    decreases string_len t - k
+    = if k ≥ string_len t then true
+      else if at + k ≥ string_len s then false
+      else if at + k < 0 then false
+      else if string_byte s (at + k) = string_byte t k then matchesAt s t at (k + 1)
+      else false
+
+  /// Whether s starts with prefix.
+  total fn startsWith (prefix : String) (s : String) : Bool = matchesAt s prefix 0 0
+
+  /// Whether s ends with suffix.
+  total fn endsWith (suffix : String) (s : String) : Bool
+    = if string_len suffix > string_len s then false else matchesAt s suffix (string_len s - string_len suffix) 0
+
+  /// The first byte index from i on where needle occurs in s
+  /// (Rabin–Karp: a rolling hash of the window, the bytes compared only
+  /// where the hashes agree, so expected O(|s| + |needle|)).
+  total fn rollHash (s : String) (lo : Nat) (hi : Nat) (h : Int) : Int
+    decreases hi - lo
+    = if lo ≥ hi then h else if lo ≥ string_len s then h else rollHash s (lo + 1) hi (h *% 257 +% string_byte s lo)
+
+  /// 257^k modulo 2⁶⁴.
+  total fn powMod (k : Nat) (acc : Int) : Int
+    decreases k
+    = if k = 0 then acc else powMod (k - 1) (acc *% 257)
+
+  /// The first i ≥ lo where t occurs in s, by the rolling hash h of the
+  /// window at i.
+  total fn searchFrom (s : String) (t : String) (lo : Nat) (i : {k : Nat | k ≥ lo}) (h : Int) (goal : Int) (top : Int) : Option ({j : Nat | lo ≤ j ∧ j + string_len t ≤ string_len s ∧ matchesAt s t j 0 = true})
+    decreases string_len s - i
+    = let m = string_len t in
+      if i ≥ string_len s then None
+      else if i + m > string_len s then None
+      else if (if h = goal then matchesAt s t i 0 else false) then Some @({j : Nat | lo ≤ j ∧ j + string_len t ≤ string_len s ∧ matchesAt s t j 0 = true}) i
+      else if i + m ≥ string_len s then None
+      else searchFrom s t lo (i + 1) ((h -% string_byte s i *% top) *% 257 +% string_byte s (i + m)) goal top
+
+  /// The byte index of the first occurrence of needle in s at or after
+  /// byte i: needle's bytes are there, within s.
+  total fn indexFrom (needle : String) (s : String) (i : Nat) : Option ({j : Nat | i ≤ j ∧ j + string_len needle ≤ string_len s ∧ matchesAt s needle j 0 = true})
+    = let m = string_len needle in
+      if i + m > string_len s then None
+      else searchFrom s needle i i (rollHash s i (i + m) 0) (rollHash needle 0 m 0) (powMod (if m = 0 then 0 else m - 1) 1)
+
+  /// The byte index of the first occurrence of needle in s.
+  total fn indexOf (needle : String) (s : String) : Option Nat
+    = match indexFrom needle s 0 with
+      | None => None
+      | Some j => Some @Nat j
+
+  /// Whether needle occurs in s.
+  total fn contains (needle : String) (s : String) : Bool = isSome (indexOf needle s)
+
+  /// The pieces of s from byte start on, separated by sep.
+  total fn splitFrom (sep : {t : String | string_len t > 0}) (s : String) (start : Nat) : List String ! {alloc}
+    decreases string_len s - start
+    = match indexFrom sep s start with
+      | None => Cons (string_slice s start (string_len s)) Nil
+      | Some j => Cons (string_slice s start j) (splitFrom sep s (j + string_len sep))
+
+  /// The pieces of s between occurrences of sep, in order; s alone when
+  /// sep is empty.
+  total fn split (sep : String) (s : String) : List String ! {alloc}
+    = if string_len sep = 0 then Cons s Nil else splitFrom sep s 0
+
+  /// s without one final "\r".
+  total fn chompCr (s : String) : String ! {alloc}
+    = let n = string_len s in
+      if n = 0 then s else if string_byte s (n - 1) = 13 then string_slice s 0 (n - 1) else s
+
+  total fn chompAll (xs : List String) : List String ! {alloc}
+    = match xs with
+      | Nil => Nil
+      | Cons x rest => Cons (chompCr x) (chompAll rest)
+
+  /// The lines of s: split at "\n", a final "\r" removed from each, and
+  /// no empty last line after a final newline.
+  total fn lines (s : String) : List String ! {alloc}
+    = if string_len s = 0 then Nil
+      else (let body = (if string_byte s (string_len s - 1) = 10 then string_slice s 0 (string_len s - 1) else s) in
+            chompAll (split "\n" body))
+
+  /// The byte index where the leading white space of s ends.
+  partial fn whiteEnd (s : String) (i : Nat) : Nat
+    = if i ≥ string_len s then i
+      else (match decodeLossy s i with
+            | Decoded c j => if chr::isWhitespace c then whiteEnd s j else i)
+
+  /// The byte index where s's text before byte i ends when the white
+  /// space before i is dropped.
+  partial fn whiteStart (s : String) (i : Nat) : Nat
+    = if i = 0 then 0
+      else (let k = charStart s (i - 1) in
+            match decodeLossy s k with
+            | Decoded c j => if chr::isWhitespace c then whiteStart s k else i)
+
+  /// The start of the encoding that byte i of s belongs to.
+  total fn charStart (s : String) (i : Nat) : Nat
+    decreases i
+    = if i = 0 then 0
+      else (let b = string_byte s i in if b < 128 then i else if b > 191 then i else charStart s (i - 1))
+
+  /// s without leading white space (Unicode White_Space).
+  partial fn trimStart (s : String) : String = string_slice s (whiteEnd s 0) (string_len s)
+
+  /// s without trailing white space.
+  partial fn trimEnd (s : String) : String = string_slice s 0 (whiteStart s (string_len s))
+
+  /// s without leading and trailing white space.
+  partial fn trim (s : String) : String = trimEnd (trimStart s)
+
+  /// b with the pieces of xs added, sep between consecutive ones.
+  total fn addJoined (1 b : Builder) (sep : String) (xs : List String) : Builder ! {alloc}
+    = match xs with
+      | Nil => b
+      | Cons x rest => addSeparated (addString b x) sep rest
+
+  /// b with sep and then x added for each piece x of xs.
+  total fn addSeparated (1 b : Builder) (sep : String) (xs : List String) : Builder ! {alloc}
+    = match xs with
+      | Nil => b
+      | Cons x rest => addSeparated (addString (addString b sep) x) sep rest
+
+  /// xs joined with sep between consecutive pieces.
+  total fn join (sep : String) (xs : List String) : String ! {alloc} = build (addJoined builder sep xs)
+
+  /// −1, 0 or 1 as s orders before, equal to or after t byte-wise (code
+  /// point order for UTF-8).
+  total fn compareFrom (s : String) (t : String) (i : Nat) : Int
+    decreases string_len s - i
+    = if i ≥ string_len s then (if i ≥ string_len t then 0 else -1)
+      else if i ≥ string_len t then 1
+      else if string_byte s i < string_byte t i then -1
+      else if string_byte s i > string_byte t i then 1
+      else compareFrom s t (i + 1)
+
+  total fn compare (s : String) (t : String) : Int = compareFrom s t 0
+
+  // compareFrom from byte i = string_len s − n on, by induction on n (a
+  // bound of its measure): it is antisymmetric and transitive, and 0 only
+  // where the rest of the strings agree.
+  theorem compareFrom_flip (n : Nat) (s : String) (t : String) (h : {p : Prop | n ≤ string_len s}) : compareFrom s t (string_len s - n) + compareFrom t s (string_len s - n) = 0 := by { induction n; unfold (compareFrom s t (string_len s - n - 1)) (compareFrom t s (string_len s - n - 1)) }
+  theorem compareFrom_trans (n : Nat) (s : String) (t : String) (u : String) (h : {p : Prop | n ≤ string_len s}) (h1 : {p : Prop | compareFrom s t (string_len s - n) ≤ 0}) (h2 : {p : Prop | compareFrom t u (string_len s - n) ≤ 0}) : compareFrom s u (string_len s - n) ≤ 0 := by { induction n; unfold (compareFrom s t (string_len s - n - 1)) (compareFrom t u (string_len s - n - 1)) (compareFrom s u (string_len s - n - 1)) }
+  theorem compareFrom_bytes (n : Nat) (s : String) (t : String) (h : {p : Prop | n ≤ string_len s}) (h2 : {p : Prop | string_len s - n ≤ string_len t}) (e : {p : Prop | compareFrom s t (string_len s - n) = 0}) : string_len s = string_len t ∧ (∀ k < string_len s, k ≥ string_len s - n ⇒ string_byte s k = string_byte t k) := by { induction n; unfold (compareFrom s t (string_len s - n - 1)) }
+
+  // compare is a total order whose ties are the equal strings (string_ext:
+  // strings with the same bytes are equal).
+  theorem compare_flip (s : String) (t : String) : compare s t + compare t s = 0 := by { have (compareFrom_flip (string_len s) s t) }
+  theorem compare_self (s : String) : compare s s = 0 := by { have (compare_flip s s) }
+  theorem compare_trans (s : String) (t : String) (u : String) (h1 : {p : Prop | compare s t ≤ 0}) (h2 : {p : Prop | compare t u ≤ 0}) : compare s u ≤ 0 := by { have (compareFrom_trans (string_len s) s t u) }
+  theorem compare_eq (s : String) (t : String) (h : {p : Prop | compare s t = 0}) : string_eq s t = true := by { unfold (compare s t); have (compareFrom_bytes (string_len s) s t); have (string_ext s t) }
+  theorem string_eq_same (s : String) (t : String) (h : {p : Prop | string_eq s t = true}) : s = t := by { unfold (string_eq s t) }
+  theorem compare_same (s : String) (t : String) (h : {p : Prop | string_eq s t = true}) : compare s t = 0 := by { have (string_eq_same s t); have (compare_self s) }
+
+  /// Strings in byte-wise (code point) order.
+  instance ordString : Ord String where
+    le x y = compare x y ≤ 0
+    lt x y = compare x y < 0
+    theorem le_total := by { have (compare_flip x y) }
+    theorem le_trans := by { have (compare_trans x y z) }
+    theorem le_antisymm := by { have (compare_flip x y); have (compare_eq x y) }
+    theorem lt_def := by { have (compare_same x y); have (compare_eq x y) }
+
+  // ---- Laws ----
+
+  // Bytes, concatenation and slicing, proved from the axioms of the
+  // string builtins; literals evaluate.
+  theorem byteLength_concat (s : String) (t : String) : byteLength (concat s t) = byteLength s + byteLength t := by { simp }
+  theorem concat_empty_left (s : String) : concat "" s = s := by { simp }
+  theorem concat_empty_right (s : String) : concat s "" = s := by { simp }
+  theorem concat_assoc (s : String) (t : String) (u : String) : concat (concat s t) u = concat s (concat t u) := by { simp }
+  theorem concat_literals : concat "ab" "cd" = "abcd" := by { simp }
+  theorem byteAt_concat_left (s : String) (t : String) (i : Int) : 0 ≤ i ∧ i < byteLength s ⇒ byteAt (concat s t) i = byteAt s i := by { simp }
+  theorem byteAt_concat_right (s : String) (t : String) (i : Int) : 0 ≤ i ∧ i < byteLength t ⇒ byteAt (concat s t) (byteLength s + i) = byteAt t i := by { simp }
+  theorem byteLength_slice (s : String) (lo : Int) (hi : Int) : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ byteLength s ⇒ byteLength (slice s lo hi) = hi - lo := by { simp }
+  theorem byteAt_slice (s : String) (lo : Int) (hi : Int) (i : Int) : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ byteLength s ∧ 0 ≤ i ∧ i < hi - lo ⇒ byteAt (slice s lo hi) i = byteAt s (lo + i) := by { simp }
+  theorem slice_whole (s : String) : slice s 0 (byteLength s) = s := by { simp }
+  theorem slice_literal : slice "hello" 1 3 = "el" := by { simp }
+  theorem byteLength_literal : byteLength "héllo" = 6 := by { simp }
+  theorem byteAt_literal : byteAt "abc" 1 = 98 := by { simp }
+  theorem equals_self (s : String) : equals s s = true := by { simp }
+  theorem equals_literals : equals "a" "b" = false := by { simp }
+  theorem isEmpty_empty : isEmpty "" = true := by { simp }
+  theorem startsWith_empty (s : String) : startsWith "" s = true := by { simp }
+  theorem startsWith_literals : startsWith "ab" "abc" = true := by { simp }
+  theorem endsWith_literals : endsWith "bc" "abc" = true := by { simp }
+  theorem compare_literals : compare "ab" "b" = -1 := by { simp }
+  theorem parseInt_empty : parseInt "" = None := by { simp }
+  theorem parseInt_literal : parseInt "-42" = Some (0 - 42) := by { simp }
+  theorem parseInt_rejects : parseInt "4x" = None := by { simp }
+  theorem showInt_literal : showInt (0 - 305) = "-305" := by { simp }
+  theorem parseInt_showInt_literal : parseInt (showInt 1234) = Some 1234 := by { simp }
+  theorem builtLength_addByte (b : Builder) (x : Int) : builtLength (addByte b x) = builtLength b + 1 := by { cases b }
+
+  // ---- What a builder builds ----
+
+  /// Whether elements 0 to n − 1 of buf are bytes (0–255).
+  total fn allBytes (buf : Array Int) (n : Nat) : Bool
+    decreases n
+    = if n = 0 then true
+      else if array_get buf (n - 1) < 0 then false
+      else if array_get buf (n - 1) > 255 then false
+      else allBytes buf (n - 1)
+
+  /// Whether b holds its bytes: as many as its length counts, each a
+  /// byte, in a buffer whose size is an Int.
+  total fn wellFormed (b : Builder) : Bool
+    = match b with
+      | Buf buf n => if n ≤ array_len buf then (if array_len buf ≤ 9223372036854775807 then allBytes buf n else false) else false
+
+  /// The string of the one byte x.
+  total fn byteString (x : Int) : String ! {alloc} = string_of_bytes (array_new 1 x) 0 1
+
+  /// sep before each piece of xs, all concatenated.
+  total fn separated (sep : String) (xs : List String) : String ! {alloc}
+    = match xs with
+      | Nil => ""
+      | Cons x rest => string_concat (string_concat sep x) (separated sep rest)
+
+  /// The pieces of xs concatenated with sep between consecutive ones.
+  total fn joined (sep : String) (xs : List String) : String ! {alloc}
+    = match xs with
+      | Nil => ""
+      | Cons x rest => string_concat x (separated sep rest)
+
+  // A well-formed builder (wellFormed) builds the concatenation of the
+  // bytes added to it, while its length leaves room: build_addByte for
+  // a byte, addString_build for a string, addJoined_build for pieces
+  // joined by a separator.
+  theorem allBytes_at (buf : Array Int) (n : Nat) (k : Int) (h : {p : Prop | allBytes buf n = true}) (hk : {p : Prop | 0 ≤ k ∧ k < n}) : 0 ≤ array_get buf k ∧ array_get buf k ≤ 255 := by { induction n; unfold (allBytes buf (n + 1)) }
+  theorem allBytes_set (buf : Array Int) (n : Nat) (j : Int) (x : Int) (h : {p : Prop | n ≤ j ∧ j < array_len buf}) : allBytes (array_set buf j x) n = allBytes buf n := by { induction n; unfold (allBytes (array_set buf j x) (n + 1)) (allBytes buf (n + 1)) (array_get (array_set buf j x) n) }
+  theorem allBytes_grow (buf : Array Int) (n : Nat) (j : Int) (x : Int) (h : {p : Prop | n ≤ j ∧ n ≤ array_len buf}) : ∀ m > j, allBytes (array_set (array_resize buf m 0) j x) n = allBytes buf n := by { induction n; intro m; unfold (allBytes (array_set (array_resize buf m 0) j x) (n + 1)) (allBytes buf (n + 1)) (array_get (array_set (array_resize buf m 0) j x) n) (array_get (array_resize buf m 0) n) }
+  theorem grownSize_range (n : Nat) (h : {p : Prop | n < 9223372036854775807}) : n < grownSize n ∧ grownSize n ≤ 9223372036854775807 := by { unfold (grownSize n) }
+  theorem wellFormed_builder : wellFormed builder = true := by { simp }
+  theorem wellFormed_set (buf : Array Int) (n : Nat) (x : Int) (h : {p : Prop | n < array_len buf ∧ allBytes buf n = true ∧ 0 ≤ x ∧ x ≤ 255}) : wellFormed (Buf (array_set buf n x) (n + 1)) = true := by { have (allBytes_set buf n n x); unfold (wellFormed (Buf (array_set buf n x) (n + 1))) (allBytes (array_set buf n x) (n + 1)) }
+  theorem wellFormed_grow (buf : Array Int) (n : Nat) (x : Int) (h : {p : Prop | n ≤ array_len buf ∧ allBytes buf n = true ∧ 0 ≤ x ∧ x ≤ 255}) : ∀ m > n, m ≤ 9223372036854775807 ⇒ wellFormed (Buf (array_set (array_resize buf m 0) n x) (n + 1)) = true := by { intro m; have (allBytes_grow buf n n x); unfold (wellFormed (Buf (array_set (array_resize buf m 0) n x) (n + 1))) (allBytes (array_set (array_resize buf m 0) n x) (n + 1)) (array_get (array_set (array_resize buf m 0) n x) n) (array_len (array_set (array_resize buf m 0) n x)) }
+  theorem wellFormed_addByte (b : Builder) (x : Int) (h : {p : Prop | wellFormed b = true ∧ builtLength b < 9223372036854775807}) (hx : {p : Prop | 0 ≤ x ∧ x ≤ 255}) : wellFormed (addByte b x) = true := by { cases b; unfold (wellFormed (Buf b.1 b.2)) (builtLength (Buf b.1 b.2)); have (wellFormed_set b.1 b.2 x); have (wellFormed_grow b.1 b.2 x); have (grownSize_range b.2); unfold addByte }
+  theorem build_len (buf : Array Int) (n : Nat) (h : {p : Prop | wellFormed (Buf buf n) = true}) : string_len (build (Buf buf n)) = n := by { unfold (wellFormed (Buf buf n)) (build (Buf buf n)); have (string_of_bytes_bytes buf 0 n) }
+  theorem build_byte (buf : Array Int) (n : Nat) (h : {p : Prop | wellFormed (Buf buf n) = true}) : ∀ k < n, k ≥ 0 ⇒ string_byte (build (Buf buf n)) k = array_get buf k := by { intro k; unfold (wellFormed (Buf buf n)); have (allBytes_at buf n k); have (string_of_bytes_bytes buf 0 n); unfold (build (Buf buf n)) }
+  theorem byteString_bytes (x : Int) (h : {p : Prop | 0 ≤ x ∧ x ≤ 255}) : string_len (byteString x) = 1 ∧ string_byte (byteString x) 0 = x := by { unfold (byteString x); have (string_of_bytes_bytes (array_new 1 x) 0 1) }
+  theorem build_snoc (buf : Array Int) (c : Array Int) (n : Nat) (x : Int) (h1 : {p : Prop | wellFormed (Buf buf n) = true ∧ wellFormed (Buf c (n + 1)) = true ∧ n < 9223372036854775807}) (hx : {p : Prop | 0 ≤ x ∧ x ≤ 255 ∧ array_get c n = x}) (h4 : {p : Prop | ∀ k < n, k ≥ 0 ⇒ array_get c k = array_get buf k}) : build (Buf c (n + 1)) = string_concat (build (Buf buf n)) (byteString x) := by { have (build_byte buf n); have (build_byte c (n + 1)); have (build_len buf n); have (build_len c (n + 1)); have (byteString_bytes x); have (string_concat_bytes (build (Buf buf n)) (byteString x)); have (string_ext (build (Buf c (n + 1))) (string_concat (build (Buf buf n)) (byteString x))); unfold (string_eq (build (Buf c (n + 1))) (string_concat (build (Buf buf n)) (byteString x))) }
+  theorem wellFormed_parts (buf : Array Int) (n : Nat) (h : {p : Prop | wellFormed (Buf buf n) = true}) : n ≤ array_len buf ∧ allBytes buf n = true ∧ array_len buf ≤ 9223372036854775807 := by { unfold (wellFormed (Buf buf n)) }
+  theorem array_set_below (buf : Array Int) (n : Int) (x : Int) (h : {p : Prop | 0 ≤ n ∧ n < array_len buf}) : ∀ k < n, k ≥ 0 ⇒ array_get (array_set buf n x) k = array_get buf k := by { intro k; unfold (array_get (array_set buf n x) k) }
+  theorem array_grow_below (buf : Array Int) (n : Nat) (m : Int) (x : Int) (h : {p : Prop | n ≤ array_len buf ∧ n < m}) : ∀ k < n, k ≥ 0 ⇒ array_get (array_set (array_resize buf m 0) n x) k = array_get buf k := by { intro k; unfold (array_get (array_set (array_resize buf m 0) n x) k) (array_get (array_resize buf m 0) k) }
+  theorem build_set (buf : Array Int) (n : Nat) (x : Int) (h : {p : Prop | wellFormed (Buf buf n) = true ∧ n < array_len buf ∧ 0 ≤ x ∧ x ≤ 255}) : build (Buf (array_set buf n x) (n + 1)) = string_concat (build (Buf buf n)) (byteString x) := by { unfold (wellFormed (Buf buf n)); have (wellFormed_set buf n x); have (array_set_below buf n x); have (build_snoc buf (array_set buf n x) n x); unfold (array_get (array_set buf n x) n) }
+  theorem array_grow_facts (buf : Array Int) (n : Nat) (m : Int) (x : Int) (h : {p : Prop | n ≤ array_len buf ∧ n < m}) : array_len (array_set (array_resize buf m 0) n x) = m ∧ array_get (array_set (array_resize buf m 0) n x) n = x := by { unfold (array_get (array_set (array_resize buf m 0) n x) n) (array_len (array_set (array_resize buf m 0) n x)) }
+  theorem build_grow (buf : Array Int) (n : Nat) (m : Int) (x : Int) (h : {p : Prop | wellFormed (Buf buf n) = true ∧ n < m ∧ m ≤ 9223372036854775807 ∧ 0 ≤ x ∧ x ≤ 255}) : build (Buf (array_set (array_resize buf m 0) n x) (n + 1)) = string_concat (build (Buf buf n)) (byteString x) := by { have (wellFormed_parts buf n); have (array_grow_facts buf n m x); have (wellFormed_grow buf n x); have (array_grow_below buf n m x); have (build_snoc buf (array_set (array_resize buf m 0) n x) n x) }
+  theorem build_addByte (b : Builder) (x : Int) (h : {p : Prop | wellFormed b = true ∧ builtLength b < 9223372036854775807}) (hx : {p : Prop | 0 ≤ x ∧ x ≤ 255}) : build (addByte b x) = string_concat (build b) (byteString x) := by { cases b; have (build_set b.1 b.2 x); have (build_grow b.1 b.2 (grownSize b.2) x); have (grownSize_range b.2); unfold (builtLength (Buf b.1 b.2)) (addByte (Buf b.1 b.2) x) }
+  theorem build_length (b : Builder) (h : {p : Prop | wellFormed b = true}) : string_len (build b) = builtLength b := by { cases b; have (wellFormed_parts b.1 b.2); have (build_len b.1 b.2); unfold (builtLength (Buf b.1 b.2)) }
+  theorem slice_cons (s : String) (i : Int) (j : Int) (h : {p : Prop | 0 ≤ i ∧ i < j ∧ j ≤ string_len s}) : string_concat (byteString (string_byte s i)) (string_slice s (i + 1) j) = string_slice s i j := by { have (byteString_bytes (string_byte s i)); have (string_concat_bytes (byteString (string_byte s i)) (string_slice s (i + 1) j)); have (string_slice_bytes s (i + 1) j); have (string_slice_bytes s i j); have (string_ext (string_concat (byteString (string_byte s i)) (string_slice s (i + 1) j)) (string_slice s i j)); unfold (string_eq (string_concat (byteString (string_byte s i)) (string_slice s (i + 1) j)) (string_slice s i j)) }
+  theorem concat_empty_slice (t : String) (s : String) (i : Int) (h : {p : Prop | 0 ≤ i ∧ i ≤ string_len s}) : string_concat t (string_slice s i i) = t := by { have (string_slice_bytes s i i); have (string_concat_bytes t (string_slice s i i)); have (string_ext (string_concat t (string_slice s i i)) t); unfold (string_eq (string_concat t (string_slice s i i)) t) }
+  theorem addFrom_build (n : Nat) (s : String) (b : Builder) (h : {p : Prop | n ≤ string_len s ∧ wellFormed b = true ∧ builtLength b + n ≤ 9223372036854775807}) : wellFormed (addFrom b s (string_len s - n)) = true ∧ builtLength (addFrom b s (string_len s - n)) = builtLength b + n ∧ build (addFrom b s (string_len s - n)) = string_concat (build b) (string_slice s (string_len s - n) (string_len s)) := by { induction n b; unfold (addFrom b s (string_len s)); have (concat_empty_slice (build b) s (string_len s)); have (build_length b); have (wellFormed_addByte b (string_byte s (string_len s - n - 1))); have (builtLength_addByte b (string_byte s (string_len s - n - 1))); have (build_addByte b (string_byte s (string_len s - n - 1))); have (ih (addByte b (string_byte s (string_len s - n - 1)))); have (slice_cons s (string_len s - n - 1) (string_len s)); have (string_concat_assoc (build b) (byteString (string_byte s (string_len s - n - 1))) (string_slice s (string_len s - n) (string_len s))); unfold (addFrom b s (string_len s - n - 1)) }
+  theorem string_slice_whole (s : String) : string_slice s 0 (string_len s) = s := by { simp }
+  theorem addString_build (s : String) (b : Builder) (h : {p : Prop | wellFormed b = true ∧ builtLength b + string_len s ≤ 9223372036854775807}) : wellFormed (addString b s) = true ∧ builtLength (addString b s) = builtLength b + string_len s ∧ build (addString b s) = string_concat (build b) s := by { have (addFrom_build (string_len s) s b); have (string_slice_whole s); unfold (addString b s) }
+
+  theorem addSeparated_build (xs : List String) (sep : String) (b : Builder) (h : {p : Prop | wellFormed b = true ∧ builtLength b + string_len (separated sep xs) ≤ 9223372036854775807}) : wellFormed (addSeparated b sep xs) = true ∧ builtLength (addSeparated b sep xs) = builtLength b + string_len (separated sep xs) ∧ build (addSeparated b sep xs) = string_concat (build b) (separated sep xs) := by { induction xs b; have (addString_build sep b); have (addString_build xs.1 (addString b sep)); have (ih (addString (addString b sep) xs.1)); have (string_concat_bytes sep (string_concat xs.1 (separated sep xs.2))); have (string_concat_bytes xs.1 (separated sep xs.2)); have (string_concat_assoc (string_concat (build b) sep) xs.1 (separated sep xs.2)); have (string_concat_assoc (build b) sep (string_concat xs.1 (separated sep xs.2))); have (string_concat_assoc sep xs.1 (separated sep xs.2)); unfold (addSeparated b sep (Cons xs.1 xs.2)) (separated sep (Cons xs.1 xs.2)) (addSeparated b sep Nil) (separated sep Nil) }
+  theorem concat_len (s : String) (t : String) : string_len (string_concat s t) = string_len s + string_len t := by { simp }
+  theorem addJoined_cons (x : String) (r : List String) (sep : String) (b : Builder) (h : {p : Prop | wellFormed b = true ∧ builtLength b + string_len x + string_len (separated sep r) ≤ 9223372036854775807}) : wellFormed (addJoined b sep (Cons x r)) = true ∧ builtLength (addJoined b sep (Cons x r)) = builtLength b + string_len x + string_len (separated sep r) ∧ build (addJoined b sep (Cons x r)) = string_concat (build b) (string_concat x (separated sep r)) := by { unfold (addJoined b sep (Cons x r)); have (addString_build x b); have (addSeparated_build r sep (addString b x)); have (string_concat_assoc (build b) x (separated sep r)) }
+  theorem addJoined_build (xs : List String) (sep : String) (b : Builder) (h : {p : Prop | wellFormed b = true ∧ builtLength b + string_len (joined sep xs) ≤ 9223372036854775807}) : wellFormed (addJoined b sep xs) = true ∧ builtLength (addJoined b sep xs) = builtLength b + string_len (joined sep xs) ∧ build (addJoined b sep xs) = string_concat (build b) (joined sep xs) := by { cases xs; unfold (joined sep (Cons xs.1 xs.2)) (joined sep Nil) (addJoined b sep Nil); have (concat_len xs.1 (separated sep xs.2)); have (addJoined_cons xs.1 xs.2 sep b) }
+
+  // join undoes split: the pieces split finds, joined by the separator
+  // it splits at, are the string again (join_split).
+  theorem matchesAt_bytes (n : Nat) (s : String) (t : String) (at : Int) (h : {p : Prop | n ≤ string_len t ∧ matchesAt s t at (string_len t - n) = true}) : ∀ k < string_len t, k ≥ string_len t - n ⇒ string_byte s (at + k) = string_byte t k := by { induction n; unfold (matchesAt s t at (string_len t - n - 1)) }
+  theorem slice_append (s : String) (a : Int) (b : Int) (c : Int) (h : {p : Prop | 0 ≤ a ∧ a ≤ b ∧ b ≤ c ∧ c ≤ string_len s}) : string_concat (string_slice s a b) (string_slice s b c) = string_slice s a c := by { have (string_slice_bytes s a b); have (string_slice_bytes s b c); have (string_slice_bytes s a c); have (string_concat_bytes (string_slice s a b) (string_slice s b c)); have (string_ext (string_concat (string_slice s a b) (string_slice s b c)) (string_slice s a c)); unfold (string_eq (string_concat (string_slice s a b) (string_slice s b c)) (string_slice s a c)) }
+  theorem match_concat (s : String) (t : String) (j : Int) (hi : Int) (h : {p : Prop | 0 ≤ j ∧ j + string_len t ≤ hi ∧ hi ≤ string_len s ∧ matchesAt s t j 0 = true}) : string_concat t (string_slice s (j + string_len t) hi) = string_slice s j hi := by { have (matchesAt_bytes (string_len t) s t j); have (string_slice_bytes s (j + string_len t) hi); have (string_slice_bytes s j hi); have (string_concat_bytes t (string_slice s (j + string_len t) hi)); have (string_ext (string_concat t (string_slice s (j + string_len t) hi)) (string_slice s j hi)); unfold (string_eq (string_concat t (string_slice s (j + string_len t) hi)) (string_slice s j hi)) }
+  theorem splitFrom_joined (n : Nat) (sep : String) (s : String) (start : Nat) (o : Option ({j : Nat | start ≤ j ∧ j + string_len sep ≤ string_len s ∧ matchesAt s sep j 0 = true})) (h : {p : Prop | string_len sep > 0 ∧ start ≤ string_len s ∧ string_len s - start ≤ n ∧ indexFrom sep s start = o}) : joined sep (splitFrom sep s start) = string_slice s start (string_len s) ∧ separated sep (splitFrom sep s start) = string_concat sep (string_slice s start (string_len s)) ∧ string_len (joined sep (splitFrom sep s start)) = string_len s - start := by { induction n start o; cases o; unfold (splitFrom sep s start); have (string_slice_bytes s start (string_len s)); have (ih (o.1 + string_len sep) (indexFrom sep s (o.1 + string_len sep))); have (match_concat s sep o.1 (string_len s)); have (slice_append s start o.1 (string_len s)) }
+  theorem build_builder (t : String) : string_concat (build builder) t = t := by { unfold (build builder); have (string_of_bytes_bytes (array_new 16 0) 0 0); have (string_concat_bytes (build builder) t); have (string_ext (string_concat (build builder) t) t); unfold (string_eq (string_concat (build builder) t) t) }
+  theorem join_joined (sep : String) (xs : List String) (h : {p : Prop | string_len (joined sep xs) ≤ 9223372036854775807}) : join sep xs = joined sep xs := by { have wellFormed_builder; have (addJoined_build xs sep builder); have (build_builder (joined sep xs)); unfold (builtLength builder) (join sep xs) }
+  theorem join_split (sep : String) (s : String) (h : {p : Prop | string_len sep > 0}) : join sep (split sep s) = s := by { unfold (split sep s); have (splitFrom_joined (string_len s) sep s 0 (indexFrom sep s 0)); have (string_slice_whole s); have (join_joined sep (splitFrom sep s 0)) }
+
+  /// The decimal digits of the non-positive q, most significant first:
+  /// what addDigits adds.
+  total fn digitsOf (q : Int) : String ! {alloc}
+    decreases 0 - q
+    = if q > -10 then byteString (48 - q) else string_concat (digitsOf (q / 10)) (byteString (48 - q % 10))
+
+  // parseInt reads back what showInt writes (parseInt_showInt), by
+  // induction on the digits (digitsOf q is digitsOf (q / 10) and one more
+  // digit).
+  theorem digitsOf_facts (n : Nat) (q : Int) (h : {p : Prop | q ≤ 0 ∧ -1 - q ≤ n}) : 1 ≤ string_len (digitsOf q) ∧ string_len (digitsOf q) ≤ 1 + (0 - q) / 9 ∧ 48 ≤ string_byte (digitsOf q) 0 ∧ string_byte (digitsOf q) 0 ≤ 57 := by { induction n q; unfold (digitsOf q); have (byteString_bytes (48 - q)); have (byteString_bytes (48 - q % 10)); have (ih (q / 10)); have (string_concat_bytes (digitsOf (q / 10)) (byteString (48 - q % 10))) }
+  theorem digitsFrom_step (s : String) (i : Nat) (acc : Int) (d : Int) (h : {p : Prop | i < string_len s ∧ string_byte s i = 48 + d ∧ 0 ≤ d ∧ d ≤ 9 ∧ acc ≥ -922337203685477580 ∧ (acc > -922337203685477580 ∨ d ≤ 8)}) : digitsFrom s i acc = digitsFrom s (i + 1) (acc * 10 - d) := by { unfold (digitsFrom s i acc) }
+  theorem digitsFrom_end (s : String) (i : Nat) (acc : Int) (h : {p : Prop | i ≥ string_len s}) : digitsFrom s i acc = Some acc := by { unfold (digitsFrom s i acc) }
+  theorem digitsOf_one (q : Int) (h : {p : Prop | q ≤ 0 ∧ q > -10}) : digitsOf q = byteString (48 - q) ∧ string_len (digitsOf q) = 1 ∧ string_byte (digitsOf q) 0 = 48 - q := by { have (byteString_bytes (48 - q)); unfold (digitsOf q) }
+  theorem digitsOf_split (q : Int) (h : {p : Prop | q ≤ -10}) : digitsOf q = string_concat (digitsOf (q / 10)) (byteString (48 - q % 10)) := by { unfold (digitsOf q) }
+  theorem concat3_byte (pre : String) (d : String) (r : String) (k : Int) (h : {p : Prop | 0 ≤ k ∧ k < string_len d}) : string_byte (string_concat pre (string_concat d r)) (string_len pre + k) = string_byte d k ∧ string_len (string_concat pre (string_concat d r)) = string_len pre + string_len d + string_len r := by { have (string_concat_bytes pre (string_concat d r)); have (string_concat_bytes d r) }
+  theorem concat4_byte (pre : String) (d : String) (b : String) (r : String) (h : {p : Prop | string_len b ≥ 1}) : string_byte (string_concat pre (string_concat d (string_concat b r))) (string_len pre + string_len d) = string_byte b 0 ∧ string_len (string_concat pre (string_concat d (string_concat b r))) = string_len pre + string_len d + string_len b + string_len r := by { have (string_concat_bytes pre (string_concat d (string_concat b r))); have (string_concat_bytes d (string_concat b r)); have (string_concat_bytes b r) }
+  theorem digits_base (q : Int) (pre : String) (r : String) (h : {p : Prop | q ≤ 0 ∧ q > -10 ∧ string_len pre + 1 + string_len r ≤ 9223372036854775807}) : digitsFrom (string_concat pre (string_concat (digitsOf q) r)) (string_len pre) 0 = digitsFrom (string_concat pre (string_concat (digitsOf q) r)) (string_len pre + string_len (digitsOf q)) q := by { have (digitsOf_one q); have (concat3_byte pre (digitsOf q) r 0); have (digitsFrom_step (string_concat pre (string_concat (digitsOf q) r)) (string_len pre) 0 (0 - q)) }
+  theorem digits_reassoc (q : Int) (pre : String) (r : String) (h : {p : Prop | q ≤ -10}) : string_concat pre (string_concat (digitsOf q) r) = string_concat pre (string_concat (digitsOf (q / 10)) (string_concat (byteString (48 - q % 10)) r)) ∧ string_len (digitsOf q) = string_len (digitsOf (q / 10)) + 1 := by { have (digitsOf_split q); have (byteString_bytes (48 - q % 10)); have (concat_len (digitsOf (q / 10)) (byteString (48 - q % 10))); have (string_concat_assoc (digitsOf (q / 10)) (byteString (48 - q % 10)) r) }
+  theorem digits_last (q : Int) (pre : String) (r : String) (h : {p : Prop | q ≤ -10 ∧ string_len pre + string_len (digitsOf (q / 10)) + 1 + string_len r ≤ 9223372036854775807}) : digitsFrom (string_concat pre (string_concat (digitsOf (q / 10)) (string_concat (byteString (48 - q % 10)) r))) (string_len pre + string_len (digitsOf (q / 10))) (q / 10) = digitsFrom (string_concat pre (string_concat (digitsOf (q / 10)) (string_concat (byteString (48 - q % 10)) r))) (string_len pre + string_len (digitsOf (q / 10)) + 1) q := by { have (byteString_bytes (48 - q % 10)); have (concat4_byte pre (digitsOf (q / 10)) (byteString (48 - q % 10)) r); have (digitsFrom_step (string_concat pre (string_concat (digitsOf (q / 10)) (string_concat (byteString (48 - q % 10)) r))) (string_len pre + string_len (digitsOf (q / 10))) (q / 10) (0 - q % 10)) }
+  theorem digitsFrom_digits (n : Nat) (q : Int) (pre : String) (r : String) (h : {p : Prop | q ≤ 0 ∧ -1 - q ≤ n ∧ string_len pre + string_len (digitsOf q) + string_len r ≤ 9223372036854775807}) : digitsFrom (string_concat pre (string_concat (digitsOf q) r)) (string_len pre) 0 = digitsFrom (string_concat pre (string_concat (digitsOf q) r)) (string_len pre + string_len (digitsOf q)) q := by { induction n q r; have (digitsOf_one q); have (digits_base q pre r); have (digits_reassoc q pre r); have (ih (q / 10) (string_concat (byteString (48 - q % 10)) r)); have (byteString_bytes (48 - q % 10)); have (concat_len (byteString (48 - q % 10)) r); have (digits_last q pre r) }
+  theorem addDigits_build (n : Nat) (q : Int) (b : Builder) (h : {p : Prop | q ≤ 0 ∧ -1 - q ≤ n ∧ wellFormed b = true ∧ builtLength b + string_len (digitsOf q) ≤ 9223372036854775807}) : wellFormed (addDigits b q) = true ∧ builtLength (addDigits b q) = builtLength b + string_len (digitsOf q) ∧ build (addDigits b q) = string_concat (build b) (digitsOf q) := by { induction n q b; unfold (addDigits b q) (digitsOf q); have (byteString_bytes (48 - q)); have (byteString_bytes (48 - q % 10)); have (wellFormed_addByte b (48 - q)); have (builtLength_addByte b (48 - q)); have (build_addByte b (48 - q)); have (ih (q / 10) b); have (string_concat_bytes (digitsOf (q / 10)) (byteString (48 - q % 10))); have (wellFormed_addByte (addDigits b (q / 10)) (48 - q % 10)); have (builtLength_addByte (addDigits b (q / 10)) (48 - q % 10)); have (build_addByte (addDigits b (q / 10)) (48 - q % 10)); have (string_concat_assoc (build b) (digitsOf (q / 10)) (byteString (48 - q % 10))) }
+  theorem concat_empty_around (pre : String) (d : String) : string_concat pre (string_concat d "") = string_concat pre d ∧ string_concat "" d = d ∧ string_len "" = 0 := by { simp }
+  theorem digits_at (q : Int) (s : String) (pre : String) (r : String) (h : {p : Prop | q ≤ 0 ∧ string_concat pre (string_concat (digitsOf q) r) = s ∧ string_len pre + string_len (digitsOf q) + string_len r ≤ 9223372036854775807}) : digitsFrom s (string_len pre) 0 = digitsFrom s (string_len pre + string_len (digitsOf q)) q := by { have (digitsFrom_digits (0 - 1 - q) q pre r); have (digitsFrom_digits 0 q pre r) }
+  theorem digits_parse (q : Int) (h : {p : Prop | q ≤ 0}) : digitsFrom (digitsOf q) 0 0 = Some q := by { have (digitsOf_facts (0 - 1 - q) q); have (digitsOf_facts 0 q); have (concat_empty_around "" (digitsOf q)); have (digits_at q (digitsOf q) "" ""); have (digitsFrom_end (digitsOf q) (string_len (digitsOf q)) q) }
+  theorem minus_build : wellFormed (addByte builder 45) = true ∧ builtLength (addByte builder 45) = 1 ∧ build (addByte builder 45) = byteString 45 := by { have wellFormed_builder; have (builtLength_addByte builder 45); have (wellFormed_addByte builder 45); have (build_addByte builder 45); have (build_builder (byteString 45)); unfold (builtLength builder) }
+  theorem showInt_unfold (n : Int) : (n < 0 ∧ showInt n = build (addDigits (addByte builder 45) n)) ∨ (n ≥ 0 ∧ showInt n = build (addDigits builder (0 - n))) := by { unfold (showInt n) (addInt builder n) }
+  theorem showInt_neg (n : Int) (h : {p : Prop | n < 0}) : showInt n = string_concat (byteString 45) (digitsOf n) := by { have minus_build; have (showInt_unfold n); have (digitsOf_facts (0 - 1 - n) n); have (addDigits_build (0 - 1 - n) n (addByte builder 45)) }
+  theorem empty_build : wellFormed builder = true ∧ builtLength builder = 0 := by { have wellFormed_builder; unfold (builtLength builder) }
+  theorem showInt_nonneg (n : Int) (h : {p : Prop | n ≥ 0}) : showInt n = digitsOf (0 - n) := by { have empty_build; have (showInt_unfold n); have (digitsOf_facts n (0 - n)); have (addDigits_build n (0 - n) builder); have (build_builder (digitsOf (0 - n))) }
+  theorem minus_facts (n : Int) (s : String) (h : {p : Prop | n < 0 ∧ string_concat (byteString 45) (digitsOf n) = s}) : string_len s = 1 + string_len (digitsOf n) ∧ string_byte s 0 = 45 ∧ string_len (digitsOf n) ≥ 1 ∧ string_len s ≤ 9223372036854775807 := by { have (byteString_bytes 45); have (digitsOf_facts (0 - 1 - n) n); have (string_concat_bytes (byteString 45) (digitsOf n)) }
+  theorem parse_neg (n : Int) (s : String) (h : {p : Prop | n < 0 ∧ string_concat (byteString 45) (digitsOf n) = s}) : parseInt s = Some n := by { have (minus_facts n s); have (byteString_bytes 45); have (concat_empty_around (byteString 45) (digitsOf n)); have (digits_at n s (byteString 45) ""); have (digitsFrom_end s (1 + string_len (digitsOf n)) n); unfold (parseInt s) }
+  theorem digits_parse_at (q : Int) (s : String) (h : {p : Prop | q ≤ 0 ∧ digitsOf q = s}) : digitsFrom s 0 0 = Some q := by { have (digits_parse q) }
+  theorem parse_unsigned (n : Int) (s : String) (h : {p : Prop | n ≥ 0 ∧ 1 ≤ string_len s ∧ 48 ≤ string_byte s 0 ∧ string_byte s 0 ≤ 57 ∧ digitsFrom s 0 0 = Some (0 - n)}) : parseInt s = Some n := by { unfold (parseInt s) }
+  theorem nonneg_facts (n : Int) (s : String) (h : {p : Prop | n ≥ 0 ∧ digitsOf (0 - n) = s}) : 1 ≤ string_len s ∧ 48 ≤ string_byte s 0 ∧ string_byte s 0 ≤ 57 := by { have (digitsOf_facts n (0 - n)) }
+  theorem parse_nonneg (n : Int) (s : String) (h : {p : Prop | n ≥ 0 ∧ digitsOf (0 - n) = s}) : parseInt s = Some n := by { have (nonneg_facts n s); have (digits_parse_at (0 - n) s); have (parse_unsigned n s) }
+  theorem minus_len (n : Int) (h : {p : Prop | n < 0}) : string_len (string_concat (byteString 45) (digitsOf n)) ≤ 9223372036854775807 := by { have (byteString_bytes 45); have (digitsOf_facts (0 - 1 - n) n); have (string_concat_bytes (byteString 45) (digitsOf n)) }
+  theorem parse_shown_neg (n : Int) (h : {p : Prop | n < 0}) : parseInt (showInt n) = Some n := by { have (showInt_neg n); have (minus_len n); have (parse_neg n (showInt n)) }
+  theorem parse_shown_nonneg (n : Int) (h : {p : Prop | n ≥ 0}) : parseInt (showInt n) = Some n := by { have (showInt_nonneg n); have (digitsOf_facts n (0 - n)); have (parse_nonneg n (showInt n)) }
+
+  /// parseInt reads back the decimal form of every Int.
+  theorem parseInt_showInt (n : Int) : parseInt (showInt n) = Some n := by { have (parse_shown_neg n); have (parse_shown_nonneg n) }

@@ -35,23 +35,28 @@ func TestListSchedulePreservesPriorityAndSourceOrder(t *testing.T) {
 	}
 }
 
-// Random dataflow graphs, scheduled under resource limits with multi-cycle
-// units and bound to shared registers, produce Verilog whose simulation
-// matches the dataflow.
+// Random dataflow graphs over every operation (arithmetic, logic, signed
+// comparisons, multiplexers), scheduled under resource limits with
+// multi-cycle units and bound to shared registers, produce Verilog whose
+// simulation matches the dataflow.
 func TestVerilogSimulatesLikeTheDataflow(t *testing.T) {
 	r := rand.New(rand.NewPCG(11, 12))
-	classes := []string{"add", "sub", "mul", "and", "or", "xor"}
+	ops := []string{"add", "sub", "mul", "and", "or", "xor", "lt", "le", "gt", "ge", "eq", "ne", "mux"}
 	for iter := range 200 {
 		d := Design{Decl: fmt.Sprint("d", iter), Units: map[string]Unit{}, index: map[string]int{}}
-		for _, c := range classes {
-			d.Units[c] = Unit{Count: 1 + r.IntN(2), Latency: 1 + r.IntN(3)}
+		for _, op := range ops {
+			d.Units[unitOf[op]] = Unit{Count: 1 + r.IntN(2), Latency: 1 + r.IntN(3)}
 		}
 		values := []string{"a", "b", "c"}
 		for k := range 2 + r.IntN(8) {
 			name := fmt.Sprint("n", k)
+			op := ops[r.IntN(len(ops))]
+			args := make([]string, arity(op))
+			for i := range args {
+				args[i] = values[r.IntN(len(values))]
+			}
 			d.index[name] = len(d.Nodes)
-			d.Nodes = append(d.Nodes, Node{Name: name, Class: classes[r.IntN(len(classes))],
-				Args: []string{values[r.IntN(len(values))], values[r.IntN(len(values))]}})
+			d.Nodes = append(d.Nodes, Node{Name: name, Op: op, Args: args})
 			values = append(values, name)
 		}
 		d.Outputs = []string{values[len(values)-1], values[3+r.IntN(len(values)-3)]}

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-quantum line=14 message="syndrome element 1 of decode is not a measured bit"
 module example::qec_decoder where
   @[open] import std::quantum
 

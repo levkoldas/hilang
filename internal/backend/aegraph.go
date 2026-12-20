@@ -403,6 +403,50 @@ func (g *egraph) memberSet(c int32) (egNode, bool) {
 	return out, found
 }
 
+// lowBitsRemainder finds in class c a remainder x % ±2^j (j ≥ 1) and its
+// division-free form x − ((x + bias) & −2^j) (ruleModMagic), which it
+// makes the class's witness, so that the claim of a test of the
+// remainder against zero unfolds to bit-vector operations. It returns x
+// and the mask 2^j − 1, or false before the division-free form exists.
+func (g *egraph) lowBitsRemainder(c int32) (int32, uint64, bool) {
+	c = g.find(c)
+	var x int32
+	var mask uint64
+	found := false
+	g.members(c, func(m int32) bool {
+		n := &g.nodes[m]
+		if n.kind != egOp || n.op != OpMod {
+			return true
+		}
+		d, ok := g.constOf(n.kids[1])
+		if !ok {
+			return true
+		}
+		if int64(d) < 0 {
+			d = -d
+		}
+		if d < 2 || !isPowerOfTwo(d) {
+			return true
+		}
+		x, mask, found = n.kids[0], d-1, true
+		return false
+	})
+	if !found {
+		return 0, 0, false
+	}
+	expanded := false
+	g.members(c, func(m int32) bool {
+		n := &g.nodes[m]
+		if n.kind == egOp && n.op == OpSub && g.find(n.kids[0]) == g.find(x) {
+			g.witness[c] = m
+			expanded = true
+			return false
+		}
+		return true
+	})
+	return x, mask, expanded
+}
+
 func (g *egraph) memberOp(c int32, op Opcode) (egNode, bool) {
 	var out egNode
 	found := false
@@ -543,6 +587,11 @@ func (g *egraph) rewriteBuiltin(id int32) {
 		}
 	case OpAnd, OpOr, OpXor:
 		g.rewriteBitwise(id, n.op, a, b, cb, bConst, same)
+	case OpCtz:
+		// The lowest set bit of x | c with c odd is bit 0.
+		if _, c1, ok := g.memberOpConst(a, OpOr); ok && c1&1 == 1 {
+			eq(ruleCtzOdd, k(0))
+		}
 	case OpShl, OpSar:
 		switch {
 		case aConst && ca == 0:
@@ -618,6 +667,12 @@ func (g *egraph) rewriteBuiltin(id int32) {
 			}
 			if diff, ok := g.memberOp(a, OpSub); ok {
 				eq(ruleSetOfDiff, op(n.op, diff.kids[0], diff.kids[1]))
+			}
+			// A remainder by ±2^j is zero exactly when the low j bits
+			// of the dividend are: x % 2^j = 0 is (x & (2^j − 1)) = 0,
+			// a single bit test.
+			if x, mask, ok := g.lowBitsRemainder(a); ok {
+				eq(ruleModTest, op(n.op, op(OpAnd, x, k(mask)), k(0)))
 			}
 		}
 		if cb == 1 && g.boolean(a) {

@@ -21,8 +21,9 @@ import (
 //
 // The solver applies the optimality-preserving reductions R0 (degree 0), RI
 // (degree 1) and RII (degree 2) whenever possible and falls back to the RN
-// heuristic, which fixes the node whose spilling is cheapest relative to its
-// degree to its locally best option. Decisions are back-propagated in reverse
+// heuristic, which removes the node whose spilling is cheapest relative to
+// its degree and leaves its option to back-propagation, where its
+// neighbors have chosen. Decisions are back-propagated in reverse
 // elimination order. Interference and copy edges start as implicit
 // diagonals; only RII needs to materialize dense matrices.
 
@@ -36,27 +37,28 @@ type pbqpEdge struct {
 var pbqpZeroEdge = &pbqpEdge{}
 
 type pbqpSolver struct {
-	a                 *allocator
-	opts              []int // option index -> color; index len(opts) is spill
-	m                 int
-	cost              [][]float64
-	adj               []map[int]*pbqpEdge // missing: no edge; nil: pure interference
-	alive             []bool
-	degree            []int
-	stack             []pbqpStep
-	choice            []int
-	delta             []float64 // scratch matrix for RII
-	row               []float64 // scratch row for dense RII
-	ready             []int     // RN neighbors whose reduced degree permits R0/RI/RII
-	implicitCostsOnly bool      // no edge has had a cost other than zero or interference
+	a      *allocator
+	opts   []int // option index -> color; index len(opts) is spill
+	m      int
+	cost   [][]float64
+	adj    []map[int]*pbqpEdge // missing: no edge; nil: pure interference
+	alive  []bool
+	degree []int
+	stack  []pbqpStep
+	choice []int
+	delta  []float64 // scratch matrix for RII
+	row    []float64 // scratch row for dense RII
+	ready  []int     // RN neighbors whose reduced degree permits R0/RI/RII
 }
 
 type pbqpStep struct {
 	node      int
-	degree    int // 0..2 for an exact reduction; -1 for a fixed RN decision
-	fixed     int
+	degree    int // 0..2 for an exact reduction; -1 for an RN reduction
 	neighbors [2]int
 	edges     [2]*pbqpEdge // the neighbor owns each matrix's rows
+	// An RN reduction's neighbors, ascending, and their edges.
+	rn      []int
+	rnEdges []*pbqpEdge
 }
 
 func (s *pbqpSolver) spill() int { return s.m - 1 }
@@ -82,7 +84,6 @@ func (s *pbqpSolver) edgePair(u, v int) (*pbqpEdge, *pbqpEdge) {
 	if old != nil && old != pbqpZeroEdge {
 		return old, s.adj[v][u]
 	}
-	s.implicitCostsOnly = false
 	pair := new([2]pbqpEdge)
 	uv, vu := &pair[0], &pair[1]
 	switch {
@@ -126,7 +127,7 @@ func (s *pbqpSolver) addToEdge(u, v int, delta []float64) {
 }
 
 func (a *allocator) assignPBQP() {
-	s := &pbqpSolver{a: a, implicitCostsOnly: true}
+	s := &pbqpSolver{a: a}
 	for _, c := range a.rf.order {
 		if a.rf.avail&(1<<uint(c)) != 0 {
 			s.opts = append(s.opts, c)
@@ -459,96 +460,46 @@ func (s *pbqpSolver) pickRN() int {
 	return best
 }
 
-func (s *pbqpSolver) rowMin(e *pbqpEdge, i int) float64 {
-	if e.dense == nil {
-		if i != s.spill() && e.bias < 0 {
-			return e.bias
-		}
-		return 0
-	}
-	best := math.Inf(1)
-	for _, x := range e.dense[i*s.m : (i+1)*s.m] {
-		if x < best {
-			best = x
-		}
-	}
-	return best
-}
-
+// reduceRN removes n, which no exact reduction applies to, leaving its
+// option to back-propagation (as Briggs' optimistic coloring and LLVM's
+// PBQP solver do): its neighbors, removed after it, choose first, and n
+// then takes its best option against their choices. Removing the node of
+// least spill cost per degree first lets the expensive nodes still in the
+// graph choose before it, so a node in an inner loop keeps a register
+// that a cheap one would otherwise have fixed first.
 func (s *pbqpSolver) reduceRN(n int) {
-	bestOpt, bestVal := s.spill(), math.Inf(1)
-	// Every row of a pure interference matrix has minimum zero:
-	// the neighbor can always spill.
-	var only *pbqpEdge
-	many := false
-	if !s.implicitCostsOnly {
-		for _, e := range s.adj[n] {
-			if e != nil {
-				if only != nil {
-					many = true
-					break
-				}
-				only = e
-			}
-		}
-	}
-	for i, val := range s.cost[n] {
-		switch {
-		case many:
-			for _, e := range s.adj[n] {
-				if e != nil {
-					val += s.rowMin(e, i)
-				}
-			}
-		case only != nil:
-			val += s.rowMin(only, i)
-		}
-		if val < bestVal {
-			bestOpt, bestVal = i, val
-		}
-	}
+	step := pbqpStep{node: n, degree: -1}
 	s.ready = s.ready[:0]
-	for v, e := range s.adj[n] {
+	for v := range s.adj[n] {
+		step.rn = append(step.rn, v)
+	}
+	// Back-propagation sums in node order: equal inputs choose the same
+	// option in every compilation.
+	sort.Ints(step.rn)
+	for _, v := range step.rn {
+		step.rnEdges = append(step.rnEdges, s.adj[v][n])
 		delete(s.adj[v], n)
 		s.degree[v]--
 		if s.degree[v] <= 2 {
 			s.ready = append(s.ready, v)
 		}
-		if e == nil {
-			if bestOpt != s.spill() {
-				s.cost[v][bestOpt] += math.Inf(1)
-			}
-			continue
-		}
-		if e.dense == nil {
-			if bestOpt != s.spill() {
-				s.cost[v][bestOpt] += e.bias
-			}
-			continue
-		}
-		for j, x := range e.dense[bestOpt*s.m : (bestOpt+1)*s.m] {
-			s.cost[v][j] += x
-		}
 	}
-	// Preserve the original enqueue order, sorting only the neighbors
-	// eligible for the next reduction rather than the whole adjacency.
-	sort.Ints(s.ready)
 	s.retire(n)
-	s.stack = append(s.stack, pbqpStep{node: n, degree: -1, fixed: bestOpt})
+	s.stack = append(s.stack, step)
 }
 
 func (s *pbqpSolver) backPropagate() {
 	for k := len(s.stack) - 1; k >= 0; k-- {
 		step := &s.stack[k]
+		neighbors, edges := step.neighbors[:max(step.degree, 0)], step.edges[:max(step.degree, 0)]
 		if step.degree < 0 {
-			s.choice[step.node] = step.fixed
-			continue
+			neighbors, edges = step.rn, step.rnEdges
 		}
 		best, bestVal := s.spill(), math.Inf(1)
 		for i := range s.m {
 			val := s.cost[step.node][i]
-			for t, v := range step.neighbors[:step.degree] {
-				val += s.entry(step.edges[t], s.choice[v], i)
+			for t, v := range neighbors {
+				val += s.entry(edges[t], s.choice[v], i)
 			}
 			if val < bestVal {
 				best, bestVal = i, val

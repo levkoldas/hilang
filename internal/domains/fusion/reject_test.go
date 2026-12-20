@@ -44,14 +44,16 @@ func TestADLowerRejections(t *testing.T) {
 
   total fn main (n : Int) : Int = int_of_float (perform jvp(cube, 2.0, 1.0))
 `, Differentiate, "perform jvp(cube, 2.0, 1.0)")
-	// A recursive derivative would need its function's termination measure.
+	// A recursive derivative would need its function's termination
+	// measure. The functions are partial: a total pair over Float alone
+	// has no measure, so the kernel rejects it before ad-lower runs.
 	rejects(t, `module example::r where
   @[grad]
-  total fn even (x : Float) : Float = odd x * 2.0
+  partial fn even (x : Float) : Float = odd x * 2.0
 
   @[grad]
-  total fn odd (x : Float) : Float = even x
-`, Differentiate, "@[grad]\n  total fn even…")
+  partial fn odd (x : Float) : Float = even x
+`, Differentiate, "@[grad]\n  partial fn even…")
 }
 
 func TestSFILowerRejections(t *testing.T) {

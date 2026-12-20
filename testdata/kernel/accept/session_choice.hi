@@ -1,0 +1,20 @@
+module kernel::session_choice where
+  // A recursive stream protocol: the producer selects More and sends, or
+  // selects Done; the consumer matches the selection with one arm per
+  // label. Each arm continues in its branch's state and the recursive call
+  // hands the endpoint on at the start of its role.
+  effect Chan { send : Int -> Int; recv : Int -> Int; choose : Cmd -> Int; branch : Cmd }
+  data Cmd where
+    More : Cmd
+    Done : Cmd
+  protocol Feed { producer : μX.⊕{More: !Int.X, Done: end}; consumer : μX.&{More: ?Int.X, Done: end} }
+
+  total fn produce (c : sess producer) (n : Int) : Int ! {Chan}
+    decreases n
+    = if n ≤ 0 then perform choose(c, Done)
+      else let a = perform choose(c, More) in let b = perform send(c, n) in produce c (n - 1)
+
+  partial fn drain (c : sess consumer) (acc : Int) : Int ! {Chan}
+    = match perform branch(c) with
+      | More => let v = perform recv(c) in drain c (acc + v)
+      | Done => acc

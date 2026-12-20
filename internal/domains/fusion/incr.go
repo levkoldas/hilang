@@ -169,7 +169,7 @@ func memoize(out *core.ModuleData, d *core.Decl, keys []string) (Memoized, error
 	// The memoizing body: d's parameters, then the table.
 	memo := *d
 	memo.Name = base
-	memo.Attributes = slices.DeleteFunc(slices.Clone(d.Attributes), func(a string) bool { return domains.AttributeName(a) == "incr" })
+	memo.Attributes = slices.DeleteFunc(slices.Clone(d.Attributes), func(a string) bool { return core.AttrName(a) == "incr" })
 	memo.Params = append(slices.Clone(d.Params), &core.Binding{Name: sName, Mult: ir.Unrestricted, Type: sharedT, Span: span})
 	memo.Effect = domains.UnionRow(d.Effect, domains.UnionRow(get.Effect, putD.Effect))
 	memoRef := domains.FnRef(&memo, span)

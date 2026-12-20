@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,11 +33,22 @@ const (
 	stageInline   = "inline"
 	stageSuperopt = "superopt"
 	stageAndNot   = "andnot"
-	stageOverflow = "overflow"
-	stageRegions  = "regions"
-	stageLower    = "lower"
-	stageRegalloc = "regalloc"
-	stageSchedule = "schedule"
+	// stageTestBranch fuses an and into the branch testing it (testbranch.go).
+	stageTestBranch = "test-branch"
+	stageOverflow   = "overflow"
+	// stageTailCalls gives every call in tail position a return of its
+	// own, at every optimization level (tailcalls.go).
+	stageTailCalls = "tail-calls"
+	// stageBPFStack places an eBPF module's allocations in stack frames
+	// (bpf_stack.go).
+	stageBPFStack = "bpf-stack"
+	// stageCallSummary checks every function against the call summary
+	// the provers model its calls by (callsummary.go).
+	stageCallSummary = "call-summary"
+	stageRegions     = "regions"
+	stageLower       = "lower"
+	stageRegalloc    = "regalloc"
+	stageSchedule    = "schedule"
 	// stageEncode validates the machine code of each function against
 	// its allocated MIR (mcvalidate.go, mclift.go).
 	stageEncode = "encode"
@@ -47,17 +60,17 @@ const (
 	stageCT        = "ct"
 	stageCFProtect = "cf-protect"
 	stageFlow      = "flow"
-	stageNoAlloc = "noalloc"
-	stageSize    = "size"
-	stageTypes   = "types"
-	stageSSA     = "ssa"
-	stageLIR     = "lir"
+	stageNoAlloc   = "noalloc"
+	stageSize      = "size"
+	stageTypes     = "types"
+	stageSSA       = "ssa"
+	stageLIR       = "lir"
 )
 
 // Claim relations of validation records beyond the rule relations.
 const (
-	relChecked    = "checked"
-	relTensorRule = "tensor-rule"
+	relChecked     = "checked"
+	relTensorEqual = "tensor-equal"
 	// relValueGraph: a value-graph translation validation proof; the
 	// payload is the encoded shared graph and the two outcome roots.
 	relValueGraph = "value-graph"
@@ -72,6 +85,10 @@ const (
 	// blocks permuted, the entry block first in both; the payload is the
 	// two texts separated by a NUL byte.
 	relBlockOrder = "block-order"
+	// relCallSummary: a function does no more than its call summary, its
+	// callees doing what theirs say; the payload is the summaries and the
+	// function's text (callSummaryPayload).
+	relCallSummary = "call-summary"
 )
 
 // blockOrderProof proves a reordering of before's blocks equivalent: MIR
@@ -141,17 +158,18 @@ func checkBlockOrder(before, after *Function) error {
 }
 
 // valueGraphProof proves after equivalent to before by value-graph
-// translation validation (internal/vg) and returns the claim.
-func valueGraphProof(before, after *Function) (ruleClaim, bool) {
+// translation validation (internal/vg), calls modelled by calls, and
+// returns the claim.
+func valueGraphProof(before, after *Function, calls callSummaries) (ruleClaim, bool) {
 	if !before.Signature().Equal(after.Signature()) {
 		return ruleClaim{}, false
 	}
 	g := &vg.Graph{}
-	ra, ok := valueGraph(g, before)
+	ra, ok := valueGraph(g, before, calls)
 	if !ok {
 		return ruleClaim{}, false
 	}
-	rb, ok := valueGraph(g, after)
+	rb, ok := valueGraph(g, after, calls)
 	if !ok || !vg.Prove(g, ra, rb, vgBudget) {
 		return ruleClaim{}, false
 	}
@@ -171,17 +189,21 @@ func instCount(fn *Function) int {
 // PassValidation records one stage's effect on one function: the
 // canonical text hashes before and after, and the claims that justify the
 // change. Proofs holds the payload of each claim (nil when the claim has
-// none); Claims[i].Proof is its content address. Unverified is set, with
-// the reason, on the record of a lowering stage no prover proves: such a
-// stage cannot be undone, its claims (if any) prove parts of it only, and
-// no certificate covers it — the compiler reports the pass unverified.
+// none); Claims[i].Proof is its content address. The payloads are not part
+// of the report's encoding: a manifest embeds each distinct payload once
+// (Validation.Payloads) and the records address them through their claims,
+// so a payload shared by many records is not repeated in every one.
+// Unverified is set, with the reason, on the record of a lowering stage no
+// prover proves: such a stage cannot be undone, its claims (if any) prove
+// parts of it only, and no certificate covers it — the compiler reports
+// the pass unverified.
 type PassValidation struct {
 	Pass       string
 	Function   string
 	Before     hash.Hash
 	After      hash.Hash
 	Claims     []cert.Claim
-	Proofs     [][]byte
+	Proofs     [][]byte `cbor:"-"`
 	Unverified string
 }
 
@@ -192,11 +214,18 @@ func claimOf(relation string, hs [4]hash.Hash) cert.Claim {
 }
 
 func (v *PassValidation) claim(relation string, payload []byte) {
-	c := cert.Claim{Relation: relation, Before: v.Before, After: v.After}
+	var digest hash.Hash
 	if payload != nil {
-		c.Proof = hash.Bytes(payload)
+		digest = hash.Bytes(payload)
 	}
-	v.Claims = append(v.Claims, c)
+	v.claimDigest(relation, payload, digest)
+}
+
+// claimDigest is claim of a payload whose digest the caller computed
+// (hash.Bytes(payload), or zero for none): a payload many records share
+// is hashed once.
+func (v *PassValidation) claimDigest(relation string, payload []byte, digest hash.Hash) {
+	v.Claims = append(v.Claims, cert.Claim{Relation: relation, Before: v.Before, After: v.After, Proof: digest})
 	v.Proofs = append(v.Proofs, payload)
 }
 
@@ -344,36 +373,62 @@ func disproofArgs(args []uint64, run int, x *uint64) {
 	}
 }
 
+// disproofRunsFor is the number of argument vectors a disproof tries for
+// a function of params parameters: every vector of a function without
+// parameters is the empty one.
+func disproofRunsFor(params int) int {
+	if params == 0 {
+		return 1
+	}
+	return disproofRuns
+}
+
 // interpretedDisproof searches for a counterexample to a change no prover
 // proved: it runs before and after in m (each calling itself
 // recursively, the other functions as they are) on small and splitmix64
 // argument vectors seeded by seed, which are also the command-line
-// arguments, and returns a vector on which their outcomes (how they
-// ended, the value, the system calls) differ. Runs out of fuel decide
-// nothing. A search only refutes: finding nothing proves nothing.
-func interpretedDisproof(m *Module, before, after *Function, seed hash.Hash) ([]uint64, bool) {
+// arguments, and — when they read the command line (the entry wrapper)
+// — with no arguments on each of m's argvProbes; it returns the input on
+// which their outcomes (how they ended, the value, the system calls)
+// differ. Runs out of fuel decide nothing. A search only refutes: finding
+// nothing proves nothing.
+func interpretedDisproof(m *Module, before, after *Function, seed hash.Hash) (string, bool) {
 	if m == nil {
-		return nil, false
+		return "", false
 	}
-	outcomeOf := func(fn *Function, args []uint64) (outcome, bool) {
-		in := newInterpreter(m, args)
-		in.replacement = fn
+	outcomeOf := func(fn *Function, args []uint64, argv []string) (outcome, bool) {
+		in := newInterpreter(m, nil)
+		in.argv, in.replacement = argv, fn
 		in.indexFunctions()
 		in.resetRun(disproofFuel)
 		o, err := in.callOutcome(fn, args)
 		return o, err == nil && o.kind != outFuel
 	}
+	differ := func(args []uint64, argv []string) bool {
+		ob, okb := outcomeOf(before, args, argv)
+		if !okb {
+			return false // this input decides nothing: after need not run
+		}
+		oa, oka := outcomeOf(after, args, argv)
+		return oka && !ob.equal(oa)
+	}
 	x := binary.LittleEndian.Uint64(seed[:8])
-	for run := range disproofRuns {
+	for run := range disproofRunsFor(len(before.Params)) {
 		args := make([]uint64, len(before.Params))
 		disproofArgs(args, run, &x)
-		ob, okb := outcomeOf(before, args)
-		oa, oka := outcomeOf(after, args)
-		if okb && oka && !ob.equal(oa) {
-			return args, true
+		if differ(args, decimalArgv(args)) {
+			return fmt.Sprint(args), true
 		}
 	}
-	return nil, false
+	if usesOp(before, OpArgv) || usesOp(after, OpArgv) {
+		args := make([]uint64, len(before.Params))
+		for _, argv := range m.argvProbes {
+			if differ(args, argv) {
+				return fmt.Sprintf("the command line %q", argv), true
+			}
+		}
+	}
+	return "", false
 }
 
 // refuted searches for a counterexample to a change before any prover
@@ -386,8 +441,9 @@ func interpretedDisproof(m *Module, before, after *Function, seed hash.Hash) ([]
 // system calls, refute the change: the provers are sound for this
 // semantics (loads read any address, calls are uninterpreted), so none
 // of them would prove it. settled reports that every run of both
-// returned or exited, alike: then interpretedDisproof over a module
-// without constants finds nothing either (agreed).
+// returned or exited, alike, and that neither reads the command line
+// (whose probes are the module's): then interpretedDisproof over a
+// module without constants finds nothing either (agreed).
 func refuted(before, after *Function, seed hash.Hash) (refutes, settled bool) {
 	if !runsAlone(before) || !runsAlone(after) {
 		return false, false
@@ -398,15 +454,15 @@ func refuted(before, after *Function, seed hash.Hash) (refutes, settled bool) {
 	ib.indexFunctions()
 	ia.indexFunctions()
 	outcomeOf := func(in *irInterpreter, fn *Function, args []uint64) (outcome, bool) {
-		in.args = args
+		in.argv = decimalArgv(args)
 		in.resetRun(refutationFuel)
 		o, err := in.callOutcome(fn, args)
 		return o, err == nil && (o.kind == outReturned || o.kind == outExited)
 	}
 	x := binary.LittleEndian.Uint64(seed[:8])
 	args := make([]uint64, len(before.Params))
-	settled = true
-	for run := range disproofRuns {
+	settled = !usesOp(before, OpArgv) && !usesOp(after, OpArgv)
+	for run := range disproofRunsFor(len(before.Params)) {
 		disproofArgs(args, run, &x)
 		ob, okb := outcomeOf(ib, before, args)
 		if !okb {
@@ -446,20 +502,35 @@ func runsAlone(fn *Function) bool {
 // other code by value-graph translation validation; a symbolic
 // counterexample is an error. An optimization the provers do not prove
 // (inline, superopt) is refused: fn is restored to before. The pipeline
-// record is left out when not proved as a whole, because each of its
-// passes was proved or refused on its own (stageRecorder.record) and
-// their records chain from before to fn. A lowering stage cannot be
+// record is left out when not proved as a whole but the proved records
+// of its passes (stageRecorder.record) chain from before to fn (chained);
+// otherwise the pipeline is refused too. A lowering stage cannot be
 // undone: unproved, its record is Unverified. Unchanged text records
 // nothing.
 func validateChange(stage string, m *Module, before, fn *Function, beforeHash hash.Hash, rfBefore, rfAfter *regFile, rep *Report) error {
 	claims := rep.ruleClaims
 	rep.ruleClaims = nil
+	log := fn.takeWitness()
 	after := fn.Hash()
 	if after == beforeHash {
 		return nil
 	}
 	v := PassValidation{Pass: stage, Function: fn.Name, Before: beforeHash, After: after}
 	var proved []ruleClaim
+	// The pass's witness (for inlining, the calls it expanded), checked
+	// locally; the provers remain for a change it does not prove. Loop-free
+	// integer code goes to the symbolic provers first, which decide it.
+	witness := func() []ruleClaim {
+		if log == nil || !witnessStages[stage] || rfBefore != nil || rfAfter != nil {
+			return nil
+		}
+		if bt := before.appendText(nil); hash.Bytes(bt) == beforeHash {
+			if c, ok := witnessProof(before, fn, bt, fn.appendText(nil), log, rep.calls, m); ok && !witnessRefuted(before, fn, beforeHash) {
+				return []ruleClaim{c}
+			}
+		}
+		return nil
+	}
 	if stage == stageLayout {
 		if c, ok := blockOrderProof(before, fn); ok {
 			proved = []ruleClaim{c}
@@ -468,6 +539,11 @@ func validateChange(stage string, m *Module, before, fn *Function, beforeHash ha
 	if stage == stageOverflow && m != nil {
 		flush := m.flushesOutput() && !isRuntimeFunction(fn.Name)
 		if c, ok := overflowProof(before, fn, targetHasMulHi(m.Target), flush); ok {
+			proved = []ruleClaim{c}
+		}
+	}
+	if stage == stageBPFStack {
+		if c, ok := bpfStackProof(m, before, fn); ok {
 			proved = []ruleClaim{c}
 		}
 	}
@@ -485,6 +561,9 @@ func validateChange(stage string, m *Module, before, fn *Function, beforeHash ha
 			}
 		}
 		if proved == nil {
+			proved = witness()
+		}
+		if proved == nil {
 			// The calls' meaning is the callees' current bodies,
 			// expanded on both sides alike.
 			xb, okb := expandCalls(before, m)
@@ -499,11 +578,16 @@ func validateChange(stage string, m *Module, before, fn *Function, beforeHash ha
 			}
 		}
 	default:
-		r := proveChange(before, fn, beforeHash, after, rep)
-		if r.counter != nil {
-			return fmt.Errorf("backend: %s: pass %s changed behaviour of %s on %v", before.Name, stage, before.Name, r.counter)
+		if !rep.symbolicOf(before, beforeHash).ok || !rep.symbolicOf(fn, after).ok {
+			proved = witness()
 		}
-		proved = r.claims
+		if proved == nil {
+			r := proveChange(before, fn, beforeHash, after, rep)
+			if r.counter != nil {
+				return fmt.Errorf("backend: %s: pass %s changed behaviour of %s on %v", before.Name, stage, before.Name, r.counter)
+			}
+			proved = r.claims
+		}
 	}
 	_, settled := agreed.Load([2]hash.Hash{beforeHash, after})
 	settled = settled && (m == nil || m.rodata == nil || len(m.rodata.bytes) == 0)
@@ -513,10 +597,11 @@ func validateChange(stage string, m *Module, before, fn *Function, beforeHash ha
 		}
 	}
 	if proved == nil && len(claims) == 0 {
-		switch stage {
-		case stagePipeline:
+		if stage == stagePipeline && rep.chained(fn.Name, beforeHash, after) {
 			return nil
-		case stageInline, stageSuperopt, stageSchedule:
+		}
+		switch stage {
+		case stagePipeline, stageInline, stageSuperopt, stageSchedule:
 			*fn = *before
 			rep.ChangesRefused++
 			return nil
@@ -555,10 +640,16 @@ const proofMemoBytes = 256 << 20
 
 // proveChange proves after equivalent to before (whose texts hash to
 // beforeHash and afterHash): symbolically for the pure loop-free integer
-// subset, otherwise by value graphs. When both symbolic outcomes exist
-// and differ on a sampled input, counter is that input.
+// subset, otherwise by value graphs, calls modelled by rep.calls. When
+// both symbolic outcomes exist and differ on a sampled input, counter is
+// that input. The memo key names the summaries of the callees too.
 func proveChange(before, after *Function, beforeHash, afterHash hash.Hash, rep *Report) changeProof {
-	return memoProof([2]hash.Hash{beforeHash, afterHash}, func() changeProof {
+	key := beforeHash
+	if rep.calls != nil {
+		d := rep.calls.digest(before, after)
+		key = hash.BytesParts(beforeHash[:], d[:])
+	}
+	return memoProof([2]hash.Hash{key, afterHash}, func() changeProof {
 		return proveOnce(before, after, beforeHash, afterHash, rep)
 	})
 }
@@ -609,13 +700,42 @@ func proveOnce(before, after *Function, beforeHash, afterHash hash.Hash, rep *Re
 				agreed.Store([2]hash.Hash{beforeHash, afterHash}, true)
 			}
 			if !refutes {
-				if c, proved := valueGraphProof(before, after); proved {
+				if c, proved := valueGraphProof(before, after, rep.calls); proved {
 					r.claims = []ruleClaim{c}
 				}
 			}
 		}
 	}
 	return r
+}
+
+// chained reports whether the proved records of function name in rep
+// link text from to text to: a sequence of changes, each proved (with a
+// claim, not Unverified), from the one to the other.
+func (rep *Report) chained(name string, from, to hash.Hash) bool {
+	next := map[hash.Hash][]hash.Hash{}
+	for i := range rep.Validation {
+		v := &rep.Validation[i]
+		if v.Function == name && v.Unverified == "" && len(v.Claims) > 0 && v.Before != v.After {
+			next[v.Before] = append(next[v.Before], v.After)
+		}
+	}
+	reached := map[hash.Hash]bool{from: true}
+	queue := []hash.Hash{from}
+	for len(queue) > 0 {
+		h := queue[0]
+		queue = queue[1:]
+		if h == to {
+			return true
+		}
+		for _, a := range next[h] {
+			if !reached[a] {
+				reached[a] = true
+				queue = append(queue, a)
+			}
+		}
+	}
+	return false
 }
 
 type stageRecorder struct {
@@ -642,7 +762,9 @@ func (s *stageRecorder) record(stage string, fn *Function, rep *Report, pass fun
 	s.before = s.body.capture(fn, true)
 	rep.ruleClaims = nil
 	counts := *rep
+	fn.startWitness()
 	changed := pass()
+	log := fn.takeWitness()
 	claims := rep.ruleClaims
 	rep.ruleClaims = nil
 	if !changed {
@@ -650,13 +772,25 @@ func (s *stageRecorder) record(stage string, fn *Function, rep *Report, pass fun
 	}
 	*s.text = s.before.appendBody(*s.text)
 	beforeHash := hash.Bytes(*s.text)
+	beforeText := slices.Clone(*s.text)
 	*s.text = fn.appendText((*s.text)[:0])
 	after := hash.Bytes(*s.text)
 	if after == beforeHash {
 		return true
 	}
 	v := PassValidation{Pass: stage, Function: fn.Name, Before: beforeHash, After: after}
-	r := proveChange(&s.before, fn, beforeHash, after, rep)
+	// The pass's witness, checked locally, proves the change without the
+	// provers' search; they remain for a change it does not prove.
+	// Loop-free integer code goes to the symbolic provers, which decide it.
+	var r changeProof
+	if witnessStages[stage] && (!rep.symbolicOf(&s.before, beforeHash).ok || !rep.symbolicOf(fn, after).ok) {
+		if c, ok := witnessProof(&s.before, fn, beforeText, *s.text, log, rep.calls, nil); ok && !witnessRefuted(&s.before, fn, beforeHash) {
+			r.claims = []ruleClaim{c}
+		}
+	}
+	if r.claims == nil {
+		r = proveChange(&s.before, fn, beforeHash, after, rep)
+	}
 	if r.counter != nil {
 		fn.Blocks = cloneFunction(&s.before).Blocks
 		counts.ChangesRefused = rep.ChangesRefused + 1
@@ -687,8 +821,11 @@ func runStage(stage string, fn *Function, m *Module, rep *Report, pass func() bo
 	before := cloneFunction(fn)
 	beforeHash := fn.Hash()
 	rep.ruleClaims = nil
+	// The witness the pass records stays on fn for validateChange.
+	fn.startWitness()
 	changed := pass()
 	if !changed {
+		fn.takeWitness()
 		rep.ruleClaims = nil
 		return false, nil
 	}
@@ -708,8 +845,16 @@ func runModuleStage(stage string, m *Module, rep *Report, rfAfter *regFile, pass
 	if err := pass(); err != nil {
 		return err
 	}
-	if len(m.Functions) != len(before) {
+	// A stage may append clones of functions, each validated against the
+	// function it was made from (clonedFrom).
+	if len(m.Functions) != len(before)+len(m.clonedFrom) {
 		return fmt.Errorf("backend: %s changed the function list", stage)
+	}
+	origin := func(i int) int {
+		if i < len(before) {
+			return i
+		}
+		return m.clonedFrom[i-len(before)]
 	}
 	for i := range m.Functions {
 		pruneBindings(&m.Functions[i])
@@ -733,7 +878,7 @@ func runModuleStage(stage string, m *Module, rep *Report, rfAfter *regFile, pass
 			}
 			if after := fn.Hash(); after != hashes[i] {
 				g := &vg.Graph{}
-				ra, oka := valueGraph(g, before[i])
+				ra, oka := valueGraph(g, before[i], nil)
 				rb, okb := valueGraphAllocated(g, fn, rfAfter, m.Target)
 				if oka && okb && vg.Prove(g, ra, rb, vgBudget) {
 					v := PassValidation{Pass: stage, Function: fn.Name, Before: hashes[i], After: after}
@@ -744,7 +889,7 @@ func runModuleStage(stage string, m *Module, rep *Report, rfAfter *regFile, pass
 				}
 			}
 		}
-		if err := validateChange(stage, m, before[i], fn, hashes[i], nil, rfAfter, rep); err != nil {
+		if err := validateChange(stage, m, before[origin(i)], fn, hashes[origin(i)], nil, rfAfter, rep); err != nil {
 			return err
 		}
 	}
@@ -765,13 +910,22 @@ func recordChecks(stage string, m *Module, rep *Report) {
 // from in, whose CORE module hashes to core. A function proved equal to
 // its reference lowering (proveBuild) claims it; the claims share one
 // payload, the build inputs and the proved functions' texts. Any other
-// function's record is Unverified. A tensor rule the builder applied is
-// claimed (and checked) on its own.
-func recordBuild(m *Module, in buildInputs, core hash.Hash, rep *Report) {
+// function's record is Unverified, except an entry wrapper that behaves
+// otherwise than its reference on a command line (entryWrapperDisproof):
+// that is an error. A tensor rule the builder applied is claimed (and
+// checked) on its own.
+func recordBuild(m *Module, in buildInputs, core hash.Hash, rep *Report) error {
 	proved, unproved := proveBuild(m, in)
+	if _, ok := unproved[m.Entry]; ok && m.argvProbes != nil {
+		if err := entryWrapperDisproof(m, in); err != nil {
+			return err
+		}
+	}
 	var payload []byte
+	var digest hash.Hash
 	if len(proved) > 0 {
 		payload = encodeBuildPayload(in, proved)
+		digest = hash.Bytes(payload)
 	}
 	for i := range m.Functions {
 		fn := &m.Functions[i]
@@ -779,13 +933,65 @@ func recordBuild(m *Module, in buildInputs, core hash.Hash, rep *Report) {
 		if reason, ok := unproved[fn.Name]; ok {
 			v.Unverified = "lowers " + reason
 		} else {
-			v.claim(relReference, payload)
+			v.claimDigest(relReference, payload, digest)
 		}
-		for _, rule := range fn.tensorRules {
-			v.claim(relTensorRule, []byte(rule))
+		for _, payload := range fn.tensorClaims {
+			v.claim(relTensorEqual, []byte(payload))
 		}
 		rep.Validation = append(rep.Validation, v)
 	}
+	return nil
+}
+
+// entryWrapperDisproof searches for a command line on which the entry
+// wrapper of m, built from in and not proved equal to its reference
+// lowering, behaves otherwise than the reference wrapper: both run in the
+// reference module, calling its functions, on each of m's argvProbes, and
+// their outcomes (how they ended, the value, the bytes written to
+// standard output) are compared. Runs out of fuel, and a module the
+// reference lowering does not build, decide nothing.
+func entryWrapperDisproof(m *Module, in buildInputs) error {
+	ref, _, err := referenceModule(in)
+	if err != nil {
+		return nil // proveBuild records the wrapper Unverified for it
+	}
+	entryOf := func(md *Module) *Function {
+		for i := range md.Functions {
+			if md.Functions[i].Name == m.Entry {
+				return &md.Functions[i]
+			}
+		}
+		return nil
+	}
+	fn, refFn := entryOf(m), entryOf(ref)
+	if fn == nil || refFn == nil {
+		return nil
+	}
+	type observed struct {
+		kind   uint8
+		value  uint64
+		stdout []byte
+	}
+	run := func(f *Function, argv []string) (observed, bool) {
+		it := newInterpreter(ref, nil)
+		var o observed
+		it.argv, it.replacement, it.stdout = argv, f, &o.stdout
+		it.indexFunctions()
+		it.resetRun(disproofFuel)
+		out, err := it.callOutcome(f, nil)
+		o.kind, o.value = out.kind, out.value
+		return o, err == nil && out.kind != outFuel
+	}
+	for _, argv := range m.argvProbes {
+		want, ok := run(refFn, argv)
+		if !ok {
+			continue
+		}
+		if got, ok := run(fn, argv); ok && (got.kind != want.kind || got.value != want.value || !bytes.Equal(got.stdout, want.stdout)) {
+			return fmt.Errorf("backend: the entry wrapper of %s behaves otherwise than its reference lowering on the command line %q", m.Entry, argv)
+		}
+	}
+	return nil
 }
 
 // checkLIRTypes types the registers of allocated code: a forward dataflow

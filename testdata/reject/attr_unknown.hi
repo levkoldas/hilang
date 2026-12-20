@@ -1,0 +1,7 @@
+// expect-error: E.ELABORATE kernel-code=core-type line=6 message="unknown attribute @[bogus_attr]"
+module reject::attr_unknown where
+  /// An attribute no pass reads would be silently ignored: the elaborator
+  /// rejects every attribute the registry does not know, at its name.
+  @[poly]
+  @[bogus_attr]
+  total fn sum (n : Nat) : Nat = n

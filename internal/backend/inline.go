@@ -165,13 +165,15 @@ func (in *inliner) shouldInline(caller, callee *Function) bool {
 // replan plans the whole call graph again before processing caller: the
 // callees were optimized since the last plan, so their current sizes
 // replace the earlier ones, and the edges of processed callers stay kept.
+// The previous plan seeds the search's incumbent.
 func (in *inliner) replan(caller string, rep *Report) {
-	plan, exact, evals, budgetHits := planInliningWithStats(in.m, in.sccs, in.done)
+	plan, exact, nodes := planInliningWithStats(in.m, in.sccs, in.done, in.plan)
 	if exact {
 		rep.InlinePlansExact++
+	} else {
+		rep.InlineBudgetHits++
 	}
-	rep.InlineSearchEvals += evals
-	rep.InlineBudgetHits += budgetHits
+	rep.InlineSearchEvals += nodes
 	for e, d := range plan {
 		if !in.done[e[0]] {
 			in.plan[e] = d
@@ -180,9 +182,16 @@ func (in *inliner) replan(caller string, rep *Report) {
 	in.done[caller] = true
 }
 
-// inlineInto inlines every planned call in caller and reports how many.
+// inlineInto inlines every planned call in caller and reports how many. A
+// caller without a call it could inline consults no plan, so the whole
+// call graph is planned again only before a caller that can inline.
 func (in *inliner) inlineInto(callerIdx int, rep *Report) int {
-	in.replan(in.m.Functions[callerIdx].Name, rep)
+	caller := &in.m.Functions[callerIdx]
+	if !in.canInline(caller) {
+		in.done[caller.Name] = true
+		return 0
+	}
+	in.replan(caller.Name, rep)
 	count := 0
 	for {
 		caller := &in.m.Functions[callerIdx]
@@ -223,6 +232,29 @@ func (in *inliner) inlineInto(callerIdx int, rep *Report) int {
 	}
 }
 
+// canInline reports whether caller calls some function it may inline
+// (shouldInline without the plan and the size cap).
+func (in *inliner) canInline(caller *Function) bool {
+	for b := range caller.Blocks {
+		for i := range caller.Blocks[b].Insts {
+			inst := &caller.Blocks[b].Insts[i]
+			if inst.Op != OpCall {
+				continue
+			}
+			ci, ok := in.byName[inst.Target]
+			if !ok {
+				continue
+			}
+			callee := &in.m.Functions[ci]
+			if !in.recursive[callee.Name] && in.sccOf[callee.Name] != in.sccOf[caller.Name] &&
+				legalInline(in.m, caller, callee) && !callsItself(callee) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // splice replaces the call at caller.Blocks[bi].Insts[ii] by a copy of
 // callee's body. The block is split after the call; callee returns become
 // jumps to the continuation, whose phi collects the returned values.
@@ -248,6 +280,10 @@ func (in *inliner) splice(caller *Function, bi, ii int, callee *Function) {
 	}
 
 	offset := maxVReg(caller) + 1
+	if caller.witness != nil {
+		offset = max(offset, caller.witness.top+1)
+		caller.witness.top = offset + maxVReg(callee)
+	}
 	args := call.Args
 	paramValue := make(map[int]Value)
 	labels := make(map[string]string, len(callee.Blocks))
@@ -273,6 +309,26 @@ func (in *inliner) splice(caller *Function, bi, ii int, callee *Function) {
 			arg = args[idx]
 		}
 		paramValue[inst.Dst.ID] = arg
+	}
+	if caller.witness != nil {
+		// The witness: the call expanded under these names (spliceCall
+		// copies the parameters into their registers, which hold the
+		// arguments this splice substitutes).
+		s := inlineSite{block: site.Label, callee: callee.Name, base: offset, cont: contLabel}
+		for _, in := range site.Insts[:ii] {
+			if in.Op == OpCall {
+				s.ordinal++
+			}
+		}
+		for _, b := range callee.Blocks {
+			s.labels = append(s.labels, labels[b.Label])
+		}
+		caller.witnessSite(s)
+		params := substitution{}
+		for p, arg := range paramValue {
+			params[p+offset] = arg
+		}
+		caller.witnessSubst(params)
 	}
 	var returns []PhiArg
 	clones := make([]Block, 0, len(callee.Blocks))
@@ -425,7 +481,7 @@ func removeUnusedFunctions(m *Module, rep *Report) {
 		}
 		for _, b := range m.Functions[i].Blocks {
 			for _, inst := range b.Insts {
-				if (inst.Op == OpCall || inst.Op == OpSpawn) && !live[inst.Target] {
+				if (inst.Op == OpCall || inst.Op == OpSpawn || inst.Op == OpFuncAddr) && !live[inst.Target] {
 					live[inst.Target] = true
 					work = append(work, inst.Target)
 				}

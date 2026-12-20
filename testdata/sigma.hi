@@ -1,0 +1,31 @@
+module example::sigma where
+  // Dependent pairs: the type of the second component mentions the first.
+
+  data Vect (n : Nat) (a : Type) where
+    Nil : Vect 0 a
+    Cons : a -> Vect n a -> Vect (n+1) a
+
+  total fn vsum {n : Nat} (v : Vect n Int) : Int
+    = match v with
+      | Nil => 0
+      | Cons x rest => x + vsum rest
+
+  // A vector of a length known only at run time. The length is an erased
+  // witness (multiplicity 0): the pair is represented as the vector.
+  total fn upto (k : Int) : (0 n : Nat) ** Vect n Int
+    decreases k
+    = if k ≤ 0 then (0, Nil)
+      else match upto (k - 1) with
+        | (m, v) => (m + 1, Cons k v)
+
+  // The same with the length kept at run time.
+  total fn counted (k : Int) : (n : Nat) ** Vect n Int
+    decreases k
+    = if k ≤ 0 then (0, Nil)
+      else match counted (k - 1) with
+        | (m, v) => (m + 1, Cons k v)
+
+  total fn main : Int
+    = let c = counted 3 in
+      match upto 4 with
+        | (_, v) => vsum v + 10 * c.1 + vsum c.2

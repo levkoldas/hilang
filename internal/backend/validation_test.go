@@ -3,6 +3,9 @@ package backend
 import (
 	"strings"
 	"testing"
+
+	"hilang/internal/cert"
+	"hilang/internal/hash"
 )
 
 func TestRunStageCatchesWrongPass(t *testing.T) {
@@ -34,6 +37,48 @@ func TestRunStageCatchesWrongPass(t *testing.T) {
 		t.Fatalf("records %+v", rep.Validation)
 	}
 	verifyClaims(t, &rep)
+}
+
+// An unproved pipeline change stands only on proved records of its
+// passes chaining from before to after: a change no record links, which
+// differs from before on one input no search tries, is refused.
+func TestPipelineUnchainedChangeRefused(t *testing.T) {
+	const loop = `block "head":
+  phi v1 _ _ _ _ ["loop": #0, "body": v3]
+  phi v2 _ _ _ _ ["loop": #0, "body": v4]
+  if.lt v1 v0 "body" "done"
+block "body":
+  add v3 v1 #1 _ _
+  add v4 v2 v1 _ _
+  br "head"
+block "done":
+  ret v2
+`
+	before := witnessFunc(t, `func "f" (int) -> int`, "\nblock \"entry\":\n  param v0 _ #0 _ _\n  br \"loop\"\nblock \"loop\":\n  br \"head\"\n"+loop)
+	changed := witnessFunc(t, `func "f" (int) -> int`, "\nblock \"entry\":\n  param v0 _ #0 _ _\n  if.eq v0 #81985529216486895 \"odd\" \"loop\"\nblock \"odd\":\n  ret #7\nblock \"loop\":\n  br \"head\"\n"+loop)
+	beforeHash, afterHash := before.Hash(), changed.Hash()
+	m := &Module{Entry: "f", Functions: []Function{*cloneFunction(before)}}
+	var rep Report
+	fn := cloneFunction(changed)
+	if err := validateChange(stagePipeline, m, before, fn, beforeHash, nil, nil, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if fn.Hash() != beforeHash || rep.ChangesRefused != 1 || len(rep.Validation) != 0 {
+		t.Fatalf("unchained change kept: refused %d, records %+v", rep.ChangesRefused, rep.Validation)
+	}
+	// Records of passes linking before to the change keep it.
+	middle := hash.Bytes([]byte("middle"))
+	rep = Report{Validation: []PassValidation{
+		{Pass: stageDCE, Function: "f", Before: beforeHash, After: middle, Claims: []cert.Claim{{Relation: relValueGraph}}},
+		{Pass: stageSCCP, Function: "f", Before: middle, After: afterHash, Claims: []cert.Claim{{Relation: relValueGraph}}},
+	}}
+	fn = cloneFunction(changed)
+	if err := validateChange(stagePipeline, m, before, fn, beforeHash, nil, nil, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if fn.Hash() != afterHash || rep.ChangesRefused != 0 {
+		t.Fatalf("chained change refused: refused %d", rep.ChangesRefused)
+	}
 }
 
 func TestCloneFunctionKeepsOperandListsIndependent(t *testing.T) {

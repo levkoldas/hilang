@@ -22,6 +22,11 @@ type cborReader struct {
 	off   int
 	items []cborItem // nil when validating without building a tape
 	terms []Term     // current heap slab, owned by this decoded tree
+	// known holds the declarations a Decoder may reuse; reused maps the
+	// tape index of each declaration skipped as unchanged to its index
+	// in known.decls.
+	known  *Decoder
+	reused map[int]int
 }
 
 type wireValue struct {
@@ -52,6 +57,8 @@ func (r *cborReader) release() {
 	r.terms = nil
 	r.data = nil
 	r.items = r.items[:0]
+	r.known = nil
+	clear(r.reused)
 	cborReaders.Put(r)
 }
 
@@ -70,12 +77,83 @@ func (r *cborReader) document() (wireValue, error) {
 	if err := r.readValue(); err != nil {
 		return wireValue{}, err
 	}
+	return r.finish()
+}
+
+func (r *cborReader) finish() (wireValue, error) {
 	if r.off != len(r.data) {
 		return wireValue{}, errors.New("core: trailing bytes after CBOR payload")
 	}
 	// The sentinel gives the last scalar its end offset as well.
 	r.items = append(r.items, cborItem{offset: r.off})
 	return wireValue{reader: r}, nil
+}
+
+// moduleDocument is document for a Decoder: in a module's top-level
+// "decls" array, a declaration encoded exactly as one of known's is one
+// opaque tape item, recorded in r.reused, rather than validated again.
+func (r *cborReader) moduleDocument(known *Decoder) (wireValue, error) {
+	if len(r.data) == 0 || r.data[0]>>5 != 5 || len(known.decls) == 0 {
+		return r.document()
+	}
+	r.known = known
+	if r.reused == nil {
+		r.reused = make(map[int]int, len(known.decls))
+	}
+	r.items = append(r.items, cborItem{})
+	_, info, _ := r.head() // a map, checked above
+	n, err := r.count(info)
+	if err != nil {
+		return wireValue{}, err
+	}
+	for range n {
+		key, err := r.readKey()
+		if err != nil {
+			return wireValue{}, err
+		}
+		if string(key) == "decls" && r.off < len(r.data) && r.data[r.off]>>5 == 4 {
+			err = r.readDecls()
+		} else {
+			err = r.readValue()
+		}
+		if err != nil {
+			return wireValue{}, err
+		}
+	}
+	r.items[0].next = len(r.items)
+	return r.finish()
+}
+
+// readDecls is readValue for a module's array of declarations.
+func (r *cborReader) readDecls() error {
+	i := len(r.items)
+	r.items = append(r.items, cborItem{offset: r.off})
+	_, info, _ := r.head() // an array, checked by the caller
+	n, err := r.count(info)
+	if err != nil {
+		return err
+	}
+	cursor := 0
+	for pos := range n {
+		start, item := r.off, len(r.items)
+		k := r.known.knownDecl(r.data[start:], int(pos), cursor)
+		if k >= 0 {
+			r.items = append(r.items, cborItem{offset: start, next: item + 1})
+			r.off += len(r.known.decls[k].raw)
+		} else {
+			if err := r.readValue(); err != nil {
+				return err
+			}
+			// Validated here, but perhaps moved: still shared, not decoded.
+			if k = r.known.declWithRaw(r.data[start:r.off]); k < 0 {
+				continue
+			}
+		}
+		r.reused[item] = k
+		cursor = k + 1
+	}
+	r.items[i].next = len(r.items)
+	return nil
 }
 
 func (r *cborReader) head() (major, info byte, err error) {

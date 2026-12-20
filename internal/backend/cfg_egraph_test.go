@@ -23,7 +23,7 @@ func TestSaturateCFGCrossJumps(t *testing.T) {
 	if len(fn.Blocks) != 2 {
 		t.Fatalf("want entry and one tail:\n%s", fn)
 	}
-	if _, ok := valueGraphProof(before, fn); !ok {
+	if _, ok := valueGraphProof(before, fn, nil); !ok {
 		t.Fatalf("cross-jumping not proved:\n%s", fn)
 	}
 }

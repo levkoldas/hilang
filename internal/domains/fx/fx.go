@@ -1,7 +1,7 @@
 // Package fx implements the effect-handler passes of §37.3 over the
 // module's real handler declarations (core.Decl.Clauses) and the
 // continuations generalized evidence passing gives them
-// (core.LowerEffects, choices.md C8):
+// (core.LowerEffects, choices.md C17):
 //
 //   - the resume discipline of every clause (one-shot handlers resume at
 //     most once on every path; a multishot handler's continuation
@@ -221,9 +221,10 @@ type Lowering struct {
 	Module core.ModuleData
 }
 
-// Lower compiles the handlers away from entry (core.LowerEffects) and
-// checks every continuation is typed ("cont-type-check"): an operation
-// the entry performs that no handler handles has no continuation type
+// Lower compiles the handlers away from entry (core.LowerEffects; "" for
+// a library, from its exported functions) and checks every continuation
+// is typed ("cont-type-check"): an operation a root performs that no
+// handler handles has no continuation type
 // and is rejected at its perform; every Cont% constructor captures only
 // machine words, and the lowered module is re-admitted by the kernel.
 func (f Program) Lower(entry string) (Lowering, error) {

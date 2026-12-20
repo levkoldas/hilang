@@ -19,7 +19,7 @@ type evalCtx struct {
 }
 
 // cval is a compile-time value: a machine word, or a constructed object
-// (data constructor or array) by reference.
+// (data constructor, pair, injection or array) by reference.
 type cval struct {
 	n   uint64
 	obj *cobj
@@ -28,6 +28,27 @@ type cval struct {
 type cobj struct {
 	ctor   string // "" for an array
 	fields []cval
+}
+
+// The constructors of compile-time pairs and injections. No data
+// constructor can be named so: inl and inr are keywords, and "(,)" is not
+// an identifier.
+const (
+	pairObj = "(,)"
+	inlObj  = "inl"
+	inrObj  = "inr"
+)
+
+// structuralCtor is the constructor of a pair (KProd) or an injection
+// (KInl, KInr).
+func structuralCtor(k core.TermKind) string {
+	switch k {
+	case core.KInl:
+		return inlObj
+	case core.KInr:
+		return inrObj
+	}
+	return pairObj
 }
 
 // maxEvalSteps bounds compile-time evaluation; a longer computation is
@@ -46,13 +67,14 @@ func newEvalCtx(md core.ModuleData) *evalCtx {
 	return ctx
 }
 
-// lowerEffectsFor lowers md's effect handlers for its native entry.
+// lowerEffectsFor lowers md's effect handlers from its native roots: the
+// exported functions of a library (markSeparate), else the entry.
 func lowerEffectsFor(md core.ModuleData) (core.ModuleData, error) {
-	entry := backend.EntryOf(md)
-	if entry == nil {
+	root, ok := backend.EffectRoot(md)
+	if !ok {
 		return md, nil
 	}
-	lowered, _, err := core.LowerEffects(md, entry.Name)
+	lowered, _, err := core.LowerEffects(md, root)
 	return lowered, err
 }
 
@@ -175,10 +197,25 @@ func evalValue(t *core.Term, ctx *evalCtx, depth int) (cval, bool) {
 		}
 		n, ok := backend.EvalPrimitive(t.Name, a, b)
 		return word(n), ok
-	case core.KInl:
-		return word(0), true
-	case core.KInr:
-		return word(1), true
+	case core.KProd, core.KInl, core.KInr:
+		fields := make([]cval, len(t.Args))
+		for i, a := range t.Args {
+			v, ok := evalValue(a, ctx, depth+1)
+			if !ok {
+				return cval{}, false
+			}
+			fields[i] = v
+		}
+		return cval{obj: &cobj{ctor: structuralCtor(t.Kind), fields: fields}}, true
+	case core.KProj:
+		if len(t.Args) != 1 {
+			return cval{}, false
+		}
+		v, ok := evalValue(t.Args[0], ctx, depth+1)
+		if !ok || v.obj == nil || v.obj.ctor != pairObj || t.Value < 1 || t.Value > 2 {
+			return cval{}, false
+		}
+		return v.obj.fields[t.Value-1], true
 	}
 	return cval{}, false
 }
@@ -207,32 +244,54 @@ func matchConst(p *core.Pattern, v cval, ctx *evalCtx) (*evalCtx, bool, bool) {
 		}
 		return ctx.bind(p.Name, v), true, true
 	case core.PatLiteral:
-		n, err := strconv.ParseInt(p.Lit, 10, 64)
-		if err != nil || v.obj != nil {
-			return ctx, false, false
-		}
-		return ctx, v.n == uint64(n), true
-	case core.PatCtor:
-		if v.obj == nil || v.obj.ctor == "" {
-			return ctx, false, false
-		}
-		if v.obj.ctor != p.Name {
-			return ctx, false, true
-		}
-		args := p.Args[p.Implicit:]
-		if len(args) != len(v.obj.fields) {
-			return ctx, false, false
-		}
-		for i, a := range args {
-			next, matched, ok := matchConst(a, v.obj.fields[i], ctx)
-			if !ok || !matched {
-				return ctx, matched, ok
+		var want uint64
+		switch p.Lit {
+		case "true":
+			want = 1
+		case "false", "()":
+		default:
+			n, err := strconv.ParseInt(p.Lit, 0, 64)
+			if err != nil {
+				return ctx, false, false
 			}
-			ctx = next
+			want = uint64(n)
 		}
-		return ctx, true, true
+		if v.obj != nil {
+			return ctx, false, false
+		}
+		return ctx, v.n == want, true
+	case core.PatCtor:
+		return matchFieldsConst(p.Name, p.Args[p.Implicit:], v, ctx)
+	case core.PatTuple:
+		return matchFieldsConst(pairObj, p.Args, v, ctx)
+	case core.PatInl:
+		return matchFieldsConst(inlObj, p.Args, v, ctx)
+	case core.PatInr:
+		return matchFieldsConst(inrObj, p.Args, v, ctx)
 	}
 	return ctx, false, false
+}
+
+// matchFieldsConst matches v against the constructor ctor with field
+// patterns args.
+func matchFieldsConst(ctor string, args []*core.Pattern, v cval, ctx *evalCtx) (*evalCtx, bool, bool) {
+	if v.obj == nil || v.obj.ctor == "" {
+		return ctx, false, false
+	}
+	if v.obj.ctor != ctor {
+		return ctx, false, true
+	}
+	if len(args) != len(v.obj.fields) {
+		return ctx, false, false
+	}
+	for i, a := range args {
+		next, matched, ok := matchConst(a, v.obj.fields[i], ctx)
+		if !ok || !matched {
+			return ctx, matched, ok
+		}
+		ctx = next
+	}
+	return ctx, true, true
 }
 
 // evalApp evaluates a call of a declared function, a constructor, or an

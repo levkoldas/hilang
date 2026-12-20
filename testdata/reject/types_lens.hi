@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-types line=14 message="xLens breaks GetPut: put s (get s) = (mk -2 0) for s = (mk -2 -2)"
 module example::types_lens where
   @[open] import std::lens
 

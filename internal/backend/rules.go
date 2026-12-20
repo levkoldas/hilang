@@ -50,6 +50,8 @@ const (
 	ruleXorBool
 	ruleBitReassoc
 	ruleLaw
+	ruleModTest
+	ruleCtzOdd
 	ruleCount
 )
 
@@ -65,7 +67,8 @@ var ruleNames = [ruleCount]string{
 	ruleSetSelf: "set-self", ruleSetSwap: "set-swap", ruleSetOfSet: "set-of-set", ruleSetOfDiff: "set-of-diff",
 	ruleSetBoolOne: "set-bool-one", ruleBitIdempotent: "bit-idempotent", ruleBitAbsorb: "bit-absorb",
 	ruleBitIdentity: "bit-identity", ruleAndBool: "and-bool", ruleXorSelf: "xor-self", ruleXorBool: "xor-bool",
-	ruleBitReassoc: "bit-reassoc", ruleLaw: "law",
+	ruleBitReassoc: "bit-reassoc", ruleLaw: "law", ruleModTest: "mod-test",
+	ruleCtzOdd: "ctz-odd",
 }
 
 func (r ruleID) String() string { return ruleNames[r] }
@@ -94,7 +97,8 @@ type ruleClaim struct {
 // length-prefixed bv encodings; for magic-division a byte (0 division, 1
 // remainder), the varint triple and the length-prefixed rhs encoding.
 func (c ruleClaim) payload() []byte {
-	if c.relation == relFold || c.relation == relValueGraph || c.relation == relRanges || c.relation == relBlockOrder || c.relation == relOverflow {
+	if c.relation == relFold || c.relation == relValueGraph || c.relation == relRanges || c.relation == relBlockOrder || c.relation == relOverflow || c.relation == relBPFStack ||
+		c.relation == relConstResult || c.relation == relWitness {
 		return c.lhs
 	}
 	var b []byte
@@ -155,13 +159,20 @@ const (
 	// egProofDepth bounds how far a side is unfolded into a bv expression;
 	// deeper classes become variables.
 	egProofDepth = 16
+	// egShallowDepth is the unfolding depth of the second attempt at a
+	// rule instance the full unfolding did not prove: its operands' own
+	// operands become variables, so a rule that holds whatever they are
+	// (ctz(x | 1) = 0) is proved however large x's BDD would be.
+	egShallowDepth = 2
 	// egMagicDepth bounds the unfolding of a magic-division quotient, deep
 	// enough for the whole emitted template.
 	egMagicDepth = 16
 )
 
 // ruleUnion unions node id with class r when rule's instance is proved:
-// by bv.Equivalent over both sides unfolded to bv expressions, or, for
+// by bv.Equivalent over both sides unfolded to bv expressions (to
+// egProofDepth, then, if that fails, to egShallowDepth: an identity over
+// variables holds for every value of the classes they stand for), or, for
 // constant division and remainder, by the Granlund–Montgomery hypothesis
 // on the recorded triple together with the quotient's match against the
 // emitted template. An unproved union is refused.
@@ -178,9 +189,13 @@ func (g *egraph) ruleUnion(rule ruleID, id, r int32) {
 			relation, rhs = relMagic, rhsExpr.Encode()
 		}
 	} else {
-		lhsExpr, rhsExpr, vars := bv.Canonical(g.unfoldNode(id, 0), g.unfoldClass(r, 0))
-		lhs, rhs = lhsExpr.Encode(), rhsExpr.Encode()
-		relation, _ = proveRule(lhsExpr, rhsExpr, vars, string(lhs), string(rhs))
+		for _, start := range [...]int{0, egProofDepth - egShallowDepth} {
+			lhsExpr, rhsExpr, vars := bv.Canonical(g.unfoldNode(id, start), g.unfoldClass(r, start))
+			lhs, rhs = lhsExpr.Encode(), rhsExpr.Encode()
+			if relation, _ = proveRule(lhsExpr, rhsExpr, vars, string(lhs), string(rhs)); relation != "" {
+				break
+			}
+		}
 	}
 	if relation == "" {
 		g.refused++
@@ -256,10 +271,14 @@ func (g *egraph) unfoldClassDeep(c, stop int32, depth int) *bv.Expr {
 }
 
 // unfoldClass renders class c as a bv expression: the member a rule
-// matched or built if any (witness), else the class's first node.
+// matched or built if any (witness), else the class's first node; past
+// egProofDepth a constant class is its constant, any other a variable.
 func (g *egraph) unfoldClass(c int32, depth int) *bv.Expr {
 	root := g.find(c)
 	if depth >= egProofDepth {
+		if v, ok := g.constOf(root); ok {
+			return bv.Const(v)
+		}
 		return bv.Var(int(root))
 	}
 	n, ok := g.witness[root]
@@ -301,6 +320,8 @@ func (g *egraph) unfoldNode(n int32, depth int) *bv.Expr {
 		return bv.UMulHi(kid(0), kid(1))
 	case OpAndNot:
 		return bv.Bin("and", kid(0), bv.Not(kid(1)))
+	case OpCtz:
+		return bv.Ctz(kid(0))
 	case OpSelect:
 		return bv.Select(kid(0), kid(1), kid(2))
 	case OpSetEq, OpSetNe, OpSetLt, OpSetLe, OpSetGt, OpSetGe:

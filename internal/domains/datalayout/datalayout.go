@@ -16,19 +16,5 @@
 //	                        allocations) are placed on a NUMA node
 package datalayout
 
-import (
-	"hilang/internal/core"
-	"hilang/internal/domains"
-)
-
 // DiagCode is the diagnostic code of the data-layout passes.
 const DiagCode = "domain-layout"
-
-func attr(d *core.Decl, name string) ([]string, bool) {
-	for _, a := range d.Attributes {
-		if domains.AttributeName(a) == name {
-			return domains.AttributeArgs(a), true
-		}
-	}
-	return nil, false
-}

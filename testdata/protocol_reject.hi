@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-protocol line=7 message="n is declared twice (fresh and long-term names are distinct)"
 module example::protocol_reject where
   @[open] import std::protocol
 

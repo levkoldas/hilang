@@ -100,14 +100,16 @@ func TestConstantTimeConvertsLargeReturnBranches(t *testing.T) {
 	}
 }
 
-// Disconnected call-graph components of >20 total free edges must decompose cleanly
-// and finish exact without hitting the old 20->21 budget cliff.
-func TestInlinePlannerDecomposesComponentsBeyond20Edges(t *testing.T) {
+// 24 independent exported callers, each calling its own small leaf once: the
+// plan inlines every leaf and is proved optimal in a few search nodes.
+func TestInlinePlannerSolvesIndependentEdgesExactly(t *testing.T) {
 	m := &Module{Target: X86_64, Entry: "c0"}
-	// Create 12 independent pairs (caller_i -> callee_i) + 12 more pairs = 24 free edges.
 	for i := range 24 {
 		caller := fmt.Sprintf("c%d", i)
 		callee := fmt.Sprintf("f%d", i)
+		if i > 0 {
+			m.Exports = append(m.Exports, caller)
+		}
 		m.Functions = append(m.Functions,
 			Function{
 				Name:   caller,
@@ -137,15 +139,20 @@ func TestInlinePlannerDecomposesComponentsBeyond20Edges(t *testing.T) {
 			},
 		)
 	}
-	plan, exact, evals, budgetHits := planInliningWithStats(m, callGraphSCCs(m), nil)
-	if !exact || budgetHits != 0 {
-		t.Fatalf("expected exact plan across 24 independent edges, exact=%v budgetHits=%d evals=%d", exact, budgetHits, evals)
+	plan, exact, nodes := planInliningWithStats(m, callGraphSCCs(m), nil, nil)
+	if !exact {
+		t.Fatalf("plan not proved optimal after %d nodes", nodes)
 	}
 	if len(plan) != 24 {
 		t.Fatalf("expected 24 planned edges, got %d", len(plan))
 	}
-	if evals > 1000 {
-		t.Fatalf("component decomposition failed: expected tiny evals, got %d", evals)
+	for e, inline := range plan {
+		if !inline {
+			t.Fatalf("edge %v kept", e)
+		}
+	}
+	if nodes > 1000 {
+		t.Fatalf("expected a tiny search, got %d nodes", nodes)
 	}
 }
 

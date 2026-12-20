@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-types line=6 message="first: it does not respect sameDiff: two related arguments give different results"
 module example::types_quotient where
   total fn sameDiff (a : Int) (b : Int) (c : Int) (d : Int) : Bool = a + d = b + c
 

@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-lang line=9 message="reset: array_set writes generation table gens outside std::genref::genFree: a generation"
 module reject::genref_write where
   @[open] import std::genref
 

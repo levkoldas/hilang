@@ -12,7 +12,7 @@ func TestReprHints(t *testing.T) {
 		"@[repr(sentinel, 5)]": "does not exclude the sentinel 5",
 		"@[repr(packed, 8)]":   "does not bound",
 		"@[repr(unboxed)]":     "exactly one constructor",
-		"@[repr(bitfield, 3)]": "unknown representation",
+		"@[repr(bitfield, 3)]": `representation is one of sentinel, packed, unboxed, not "bitfield"`,
 	} {
 		err := checkSource("module t::r where\n  " + hint + "\n" + opt)
 		if want == "" && err != nil {

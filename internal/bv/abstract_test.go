@@ -27,6 +27,28 @@ func TestProductsAbstracted(t *testing.T) {
 	}
 }
 
+// Claims that relate their sides through shared operands are proved with
+// those operands abstracted, even when the operands' own BDDs (here a
+// magic-division quotient and a product by a dense constant) exceed the
+// budget; a claim false for some operand values is not.
+func TestSharedOperandsAbstracted(t *testing.T) {
+	x := Var(0)
+	q := Bin("sub", Shift("sar", MulHi(x, Const(4153837486827862103)), 51), Shift("sar", Shift("sar", MulHi(x, Const(4153837486827862103)), 51), 63))
+	p := Bin("mul", q, Const(10000000000000000))
+	if !ProveEqual(Set("eq", Bin("sub", x, p), Const(0)), Set("eq", x, p), 1<<16) {
+		t.Fatal("x − p = 0 not proved equal to x = p")
+	}
+	if !ProveEqual(Set("ne", Bin("sub", q, x), Const(0)), Set("ne", x, q), 1<<16) {
+		t.Fatal("q − x ≠ 0 not proved equal to x ≠ q")
+	}
+	if ProveEqual(Set("eq", Bin("sub", x, p), Const(0)), Set("eq", x, Bin("add", p, Const(1))), 1<<16) {
+		t.Fatal("x − p = 0 proved equal to x = p + 1")
+	}
+	if ProveEqual(Set("lt", Bin("sub", x, p), Const(0)), Set("lt", x, p), 1<<16) {
+		t.Fatal("x − p < 0 proved equal to x < p, which overflow breaks")
+	}
+}
+
 // A proof with abstracted products never claims a false equality.
 func TestAbstractedProofsSound(t *testing.T) {
 	r := rand.New(rand.NewPCG(11, 3))

@@ -26,25 +26,48 @@ func tokenAt(toks []lexeme, i int) *lexeme {
 	return &lookaheadEOF
 }
 
-// isBinderStart recognizes (x : T), {x : T} and [x : T] binder prefixes.
+// isBinderStart recognizes (x : T), {x : T} and [x : T] binder prefixes;
+// a parenthesized or implicit binder may lead with a multiplicity.
 func isBinderStart(toks []lexeme, i int) bool {
 	t := tokenAt(toks, i)
 	switch t.Text {
-	case "(":
+	case "(", "{":
+		if t.Text == "{" && isRefinementBrace(toks, i) {
+			return false
+		}
 		j := i + 1
 		if isMultText(tokenAt(toks, j).Text) {
 			j++
 		}
 		return isNameToken(tokenAt(toks, j)) && tokenAt(toks, j+1).Text == ":"
-	case "{":
-		if isRefinementBrace(toks, i) {
-			return false
-		}
-		return isNameToken(tokenAt(toks, i+1)) && tokenAt(toks, i+2).Text == ":"
 	case "[":
 		return isNameToken(tokenAt(toks, i+1)) && tokenAt(toks, i+2).Text == ":"
 	}
 	return false
+}
+
+// isAnonInstanceStart recognizes an anonymous instance binder `[C T…]`: a
+// class constraint whose instance the body uses only through resolution.
+func isAnonInstanceStart(toks []lexeme, i int) bool {
+	if tokenAt(toks, i).Text != "[" || !isNameToken(tokenAt(toks, i+1)) {
+		return false
+	}
+	next := tokenAt(toks, i+2).Text
+	return next != ":" && next != ","
+}
+
+// startsDeclBinder reports whether a declaration's binder starts at i:
+// a named binder or an anonymous instance binder.
+func startsDeclBinder(toks []lexeme, i int) bool {
+	return isBinderStart(toks, i) || isAnonInstanceStart(toks, i)
+}
+
+// atBinder reports whether a binder of a telescope follows — on the
+// current line or on a continuation line right of the layout column
+// (§1.1), so a signature may put each binder on its own line — and if so
+// moves to it.
+func (p *parser) atBinder() bool {
+	return startsDeclBinder(p.toks, p.nextSignificant()) && p.more()
 }
 
 // isRefinementBrace reports whether a brace opens {x : T | formula}.
@@ -72,12 +95,18 @@ func isRefinementBrace(toks []lexeme, i int) bool {
 	return false
 }
 
+// parseBinders reads a telescope: named binders and anonymous instance
+// binders, each on the current line or a continuation line.
 func (p *parser) parseBinders() ([]Binder, error) {
 	var out []Binder
-	for {
-		p.skipTrivia()
-		if !isBinderStart(p.toks, p.pos) {
-			break
+	for p.atBinder() {
+		if isAnonInstanceStart(p.toks, p.pos) {
+			b, err := p.parseAnonInstance()
+			if err != nil {
+				return out, err
+			}
+			out = append(out, b)
+			continue
 		}
 		group, err := p.parseBinderGroup(p.cur().Text)
 		if err != nil {
@@ -88,8 +117,28 @@ func (p *parser) parseBinders() ([]Binder, error) {
 	return out, nil
 }
 
+// parseAnonInstance reads `[C T…]`, an instance binder without a name.
+func (p *parser) parseAnonInstance() (Binder, error) {
+	start := p.pos
+	p.advance() // [
+	var ty *TypeExpr
+	err := p.nested(func() error {
+		var err error
+		ty, err = p.parseType()
+		return err
+	})
+	if err != nil {
+		return Binder{}, err
+	}
+	if err := p.expectText("]"); err != nil {
+		return Binder{}, err
+	}
+	return Binder{Kind: BinderInstance, Mult: Unrestricted, Type: ty, Span: p.spanFrom(start)}, nil
+}
+
 // parseBinderGroup parses one parenthesized, implicit, or instance binder
-// group, which may contain several comma-separated names.
+// group, which may contain several comma-separated names. Line breaks
+// inside the brackets are insignificant (§1.1).
 func (p *parser) parseBinderGroup(open string) ([]Binder, error) {
 	start := p.pos
 	p.advance()
@@ -102,106 +151,36 @@ func (p *parser) parseBinderGroup(open string) ([]Binder, error) {
 		kind, closer = BinderInstance, "]"
 	}
 	var out []Binder
-	for {
-		p.skipTrivia()
-		mult := Unrestricted
-		if kind == BinderExplicit && isMultText(p.cur().Text) {
-			mult = multFromText(p.advance().Text)
-		}
-		name, err := p.parseName()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.expectText(":"); err != nil {
-			return nil, err
-		}
-		ty, err := p.parseType()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, Binder{Kind: kind, Mult: mult, Name: name, Type: ty, Span: p.spanFrom(start)})
-		if p.atSym(",") {
+	err := p.nested(func() error {
+		for {
+			p.skipToExpr()
+			mult, given := Unrestricted, false
+			if kind != BinderInstance && isMultText(p.cur().Text) {
+				mult, given = multFromText(p.advance().Text), true
+			}
+			name, err := p.parseName()
+			if err != nil {
+				return err
+			}
+			if err := p.expectText(":"); err != nil {
+				return err
+			}
+			ty, err := p.parseType()
+			if err != nil {
+				return err
+			}
+			out = append(out, Binder{Kind: kind, Mult: mult, MultGiven: given, Name: name, Type: ty, Span: p.spanFrom(start)})
+			p.skipToExpr()
+			if !p.atSym(",") {
+				return nil
+			}
 			p.advance()
-			continue
 		}
-		break
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, p.expectText(closer)
-}
-
-func (p *parser) parseBinder() (Binder, error) {
-	start := p.pos
-	var b Binder
-	switch p.cur().Text {
-	case "(":
-		b.Kind = BinderExplicit
-		p.advance()
-		if isMultText(p.cur().Text) {
-			b.Mult = multFromText(p.advance().Text)
-		} else {
-			b.Mult = Unrestricted
-		}
-		name, err := p.parseName()
-		if err != nil {
-			return b, err
-		}
-		b.Name = name
-		if err := p.expectText(":"); err != nil {
-			return b, err
-		}
-		ty, err := p.parseType()
-		if err != nil {
-			return b, err
-		}
-		b.Type = ty
-		if err := p.expectText(")"); err != nil {
-			return b, err
-		}
-	case "{":
-		b.Kind = BinderImplicit
-		b.Mult = Unrestricted
-		p.advance()
-		name, err := p.parseName()
-		if err != nil {
-			return b, err
-		}
-		b.Name = name
-		if err := p.expectText(":"); err != nil {
-			return b, err
-		}
-		ty, err := p.parseType()
-		if err != nil {
-			return b, err
-		}
-		b.Type = ty
-		if err := p.expectText("}"); err != nil {
-			return b, err
-		}
-	case "[":
-		b.Kind = BinderInstance
-		b.Mult = Unrestricted
-		p.advance()
-		name, err := p.parseName()
-		if err != nil {
-			return b, err
-		}
-		b.Name = name
-		if err := p.expectText(":"); err != nil {
-			return b, err
-		}
-		ty, err := p.parseType()
-		if err != nil {
-			return b, err
-		}
-		b.Type = ty
-		if err := p.expectText("]"); err != nil {
-			return b, err
-		}
-	default:
-		return b, p.fail("binder")
-	}
-	b.Span = p.spanFrom(start)
-	return b, nil
 }
 
 var typeAtomKeywords = map[string]bool{
@@ -265,12 +244,12 @@ func (p *parser) parseTypePrec(min int) (*TypeExpr, error) {
 		}
 		p.skipTrivia()
 		if p.atSym("->") || p.atSym("→") || p.atSym("=>") {
-			p.advance()
+			arrow := arrowName(p.advance().Text)
 			res, err := p.parseTypePrec(2)
 			if err != nil {
 				return nil, err
 			}
-			return &TypeExpr{Kind: TypeArrow, Binders: bs, Result: res, Span: p.spanFrom(start)}, nil
+			return &TypeExpr{Kind: TypeArrow, Name: arrow, Binders: bs, Result: res, Span: p.spanFrom(start)}, nil
 		}
 		if p.atSym("**") {
 			p.advance()
@@ -317,12 +296,12 @@ func (p *parser) parseForall() (*TypeExpr, error) {
 			if err := p.expectText(")"); err != nil {
 				return nil, err
 			}
-			bs = append(bs, Binder{Kind: BinderImplicit, Mult: Erased, Name: name, Type: ty, Span: p.spanFrom(at)})
+			bs = append(bs, Binder{Kind: BinderImplicit, Mult: Erased, MultGiven: true, Name: name, Type: ty, Span: p.spanFrom(at)})
 			continue
 		case isNameToken(p.cur()):
 			name := p.advance().Text
 			span := p.spanFrom(at)
-			bs = append(bs, Binder{Kind: BinderImplicit, Mult: Erased, Name: name, Type: &TypeExpr{Kind: TypeUniverse, Span: span}, Span: span})
+			bs = append(bs, Binder{Kind: BinderImplicit, Mult: Erased, MultGiven: true, Name: name, Type: &TypeExpr{Kind: TypeUniverse, Span: span}, Span: span})
 			continue
 		}
 		break
@@ -369,12 +348,12 @@ func (p *parser) parseTypeInfix(start int, lhs *TypeExpr, min int) (*TypeExpr, e
 			}
 			lhs = &TypeExpr{Kind: TypeOp, Name: op, Left: lhs, Right: rhs, Span: p.spanFrom(start)}
 		case (p.atSym("->") || p.atSym("→") || p.atSym("=>")) && min <= 2:
-			p.advance()
+			arrow := arrowName(p.advance().Text)
 			rhs, err := p.parseTypePrec(2)
 			if err != nil {
 				return nil, err
 			}
-			lhs = &TypeExpr{Kind: TypeArrow, Left: lhs, Result: rhs, Span: p.spanFrom(start)}
+			lhs = &TypeExpr{Kind: TypeArrow, Name: arrow, Left: lhs, Result: rhs, Span: p.spanFrom(start)}
 		case p.atSym("**") && min <= 3:
 			p.advance()
 			rhs, err := p.parseTypePrec(3)
@@ -414,8 +393,23 @@ func (p *parser) parseTypePrimary() (*TypeExpr, error) {
 	if base.Kind != TypeName {
 		return base, nil
 	}
+	// Inside brackets (where the lexer emits no line breaks) an argument
+	// on a later line continues the application when it is right of the
+	// head's column — the offside rule — so `{ get : Nat⏎ put : … }`
+	// still separates its fields. Comments may sit between arguments.
 	var args []TypeExpr
-	for startsTypeArg(p.cur()) && (p.pos == 0 || p.cur().Line == p.toks[p.pos-1].Line) {
+	head := p.toks[start]
+	for {
+		j := p.pos
+		for j < len(p.toks) && isTrivia(p.toks[j].Kind) {
+			j++
+		}
+		next := tokenAt(p.toks, j)
+		last := tokenAt(p.toks, p.pos-1)
+		if !startsTypeArg(next) || p.pos > 0 && next.Line != last.Line && next.Column <= head.Column {
+			break
+		}
+		p.skipTo(j)
 		arg, err := p.parseTypeAtom()
 		if err != nil {
 			return nil, err
@@ -443,21 +437,6 @@ func (p *parser) parseTypeAtom() (*TypeExpr, error) {
 		first, err := p.parseType()
 		if err != nil {
 			return nil, err
-		}
-		if p.atSym(",") {
-			args := []TypeExpr{*first}
-			for p.atSym(",") {
-				p.advance()
-				next, err := p.parseType()
-				if err != nil {
-					return nil, err
-				}
-				args = append(args, *next)
-			}
-			if err := p.expectText(")"); err != nil {
-				return nil, err
-			}
-			return &TypeExpr{Kind: TypeApp, Name: "Tuple", Args: args, Span: p.spanFrom(start)}, nil
 		}
 		if err := p.expectText(")"); err != nil {
 			return nil, err
@@ -513,41 +492,14 @@ func (p *parser) parseTypeAtom() (*TypeExpr, error) {
 		p.advance()
 		return &TypeExpr{Kind: TypeSProp, Span: p.spanFrom(start)}, nil
 	case t.Text == "cap":
-		p.advance()
-		if err := p.expectText("<"); err != nil {
-			return nil, err
-		}
-		arg := ""
-		if isNameToken(p.cur()) || p.cur().Kind == TokInt || p.cur().Kind == TokString {
-			arg = p.advance().Text
-		} else {
-			return nil, p.fail("capability argument")
-		}
-		if err := p.expectText(">"); err != nil {
-			return nil, err
-		}
-		return &TypeExpr{Kind: TypeCap, Cap: arg, Span: p.spanFrom(start)}, nil
+		return p.parseCapType()
 	case t.Text == "sess":
 		p.advance()
-		name, err := p.parseName()
+		name, err := p.parseName("protocol role")
 		if err != nil {
 			return nil, err
 		}
-		ty := &TypeExpr{Kind: TypeName, Name: name, Span: p.toks[p.pos-1].span(p.file)}
-		if p.atSym("<") {
-			p.advance()
-			inner, err := p.parseType()
-			if err != nil {
-				return nil, err
-			}
-			ty.Args = []TypeExpr{*inner}
-			if err := p.expectText(">"); err != nil {
-				return nil, err
-			}
-		}
-		ty.Kind = TypeSess
-		ty.Span = p.spanFrom(start)
-		return ty, nil
+		return &TypeExpr{Kind: TypeSess, Name: name, Span: p.spanFrom(start)}, nil
 	case t.Text == "lens":
 		p.advance()
 		left, err := p.parseTypePrimary()
@@ -665,19 +617,11 @@ func (p *parser) parseLabelArgs(label *Label) error {
 		if p.atSym(">") {
 			break
 		}
-		if label.Name == "fairness" && len(label.Args) == 3 && label.Pred == nil {
-			pred, err := p.parseAngleFormula()
-			if err != nil {
-				return err
-			}
-			label.Pred = pred
-		} else {
-			arg, err := p.parseType()
-			if err != nil {
-				return err
-			}
-			label.Args = append(label.Args, *arg)
+		arg, err := p.parseType()
+		if err != nil {
+			return err
 		}
+		label.Args = append(label.Args, *arg)
 		if p.atSym(",") {
 			p.advance()
 			continue
@@ -685,19 +629,6 @@ func (p *parser) parseLabelArgs(label *Label) error {
 		break
 	}
 	return p.expectText(">")
-}
-
-// parseAngleFormula reads a formula argument inside `<…>`, where `>`
-// closes the argument list instead of comparing.
-func (p *parser) parseAngleFormula() (*Formula, error) {
-	var pred *Formula
-	err := p.nested(func() error {
-		p.inAngle = true
-		var err error
-		pred, err = p.parseFormula()
-		return err
-	})
-	return pred, err
 }
 
 func (p *parser) parseGrade() (*GradeExpr, error) { return p.parseGradePrec(0) }
@@ -714,6 +645,8 @@ func (p *parser) parseGradePrec(min int) (*GradeExpr, error) {
 		switch p.cur().Text {
 		case "+":
 			op, prec = "+", 1
+		case "-":
+			op, prec = "-", 1
 		case "*":
 			op, prec = "*", 2
 		}
@@ -726,8 +659,11 @@ func (p *parser) parseGradePrec(min int) (*GradeExpr, error) {
 			return nil, err
 		}
 		kind := GradeAdd
-		if op == "*" {
+		switch op {
+		case "*":
 			kind = GradeMul
+		case "-":
+			kind = GradeSub
 		}
 		lhs = &GradeExpr{Kind: kind, Args: []GradeExpr{*lhs, *rhs}, Span: p.spanFrom(start)}
 	}
@@ -815,7 +751,18 @@ func (p *parser) parseContract() (Contract, error) {
 		}
 		c.Term = e
 	case ContractDecreasingBy:
-		tactics, err := p.parseProofTactics()
+		// `decreasing_by omega`, `decreasing_by { simp; omega }` or
+		// `decreasing_by by { … }`.
+		if p.atKeyword("by") {
+			p.advance()
+		}
+		var tactics []Tactic
+		var err error
+		if p.atSym("{") {
+			tactics, err = p.parseProofTactics()
+		} else {
+			tactics, err = p.parseTacticLine()
+		}
 		if err != nil {
 			return c, err
 		}
@@ -837,24 +784,18 @@ func (p *parser) parseContract() (Contract, error) {
 		if err := p.expectText("}"); err != nil {
 			return c, err
 		}
-	case ContractConstantTime, ContractABI, ContractAlign:
+	case ContractConstantTime:
 		if err := p.expectText("("); err != nil {
 			return c, err
 		}
-		if c.Kind == ContractConstantTime {
-			err := p.nested(func() error {
-				e, err := p.parseExpr()
-				c.Term = e
-				p.skipToExpr()
-				return err
-			})
-			if err != nil {
-				return c, err
-			}
-		} else if p.cur().Kind == TokInt || isNameToken(p.cur()) {
-			c.Text = p.advance().Text
-		} else {
-			return c, p.fail("argument")
+		err := p.nested(func() error {
+			e, err := p.parseExpr()
+			c.Term = e
+			p.skipToExpr()
+			return err
+		})
+		if err != nil {
+			return c, err
 		}
 		if err := p.expectText(")"); err != nil {
 			return c, err
@@ -865,46 +806,6 @@ func (p *parser) parseContract() (Contract, error) {
 		} else {
 			return c, p.fail("argument")
 		}
-	case ContractHint:
-		if err := p.expectText("["); err != nil {
-			return c, err
-		}
-		for {
-			p.skipTrivia()
-			if p.atSym("]") {
-				break
-			}
-			name, err := p.parseName()
-			if err != nil {
-				return c, err
-			}
-			c.Values = append(c.Values, name)
-			if p.atSym(",") {
-				p.advance()
-			}
-		}
-		if err := p.expectText("]"); err != nil {
-			return c, err
-		}
-	case ContractTarget:
-		if err := p.expectText("("); err != nil {
-			return c, err
-		}
-		for {
-			name, err := p.parseName("QIDENT")
-			if err != nil {
-				return c, err
-			}
-			c.Values = append(c.Values, name)
-			if p.atSym("|") {
-				p.advance()
-				continue
-			}
-			break
-		}
-		if err := p.expectText(")"); err != nil {
-			return c, err
-		}
 	case ContractNoRace, ContractNoSyscall, ContractNoAlloc:
 		// flag contracts carry no operands
 	}
@@ -913,7 +814,7 @@ func (p *parser) parseContract() (Contract, error) {
 }
 
 func contractKind(name string) ContractKind {
-	for k := ContractKind(0); int(k) < 18; k++ {
+	for k := ContractKind(0); k < contractKinds; k++ {
 		if k.String() == name {
 			return k
 		}
@@ -948,34 +849,66 @@ func (p *parser) parseProofTactics() ([]Tactic, error) {
 		if p.atSym("}") || p.at(TokDedent, "") || p.at(TokEOF, "") {
 			break
 		}
-		start := p.pos
-		name, err := p.parseName()
+		t, err := p.parseTactic(false)
 		if err != nil {
 			return nil, err
 		}
-		t := Tactic{Name: name, Span: p.spanFrom(start)}
-		for {
-			p.skipTrivia()
-			switch {
-			case p.atSym("("):
-				p.advance()
-				e, err := p.parseExpr()
-				if err != nil {
-					return nil, err
-				}
-				t.Terms = append(t.Terms, *e)
-				if err := p.expectText(")"); err != nil {
-					return nil, err
-				}
-			case isNameToken(p.cur()) || p.cur().Kind == TokInt || p.cur().Kind == TokString:
-				t.Args = append(t.Args, p.advance().Text)
-			default:
-				goto nextTactic
-			}
-		}
-	nextTactic:
-		t.Span = p.spanFrom(start)
 		tactics = append(tactics, t)
 	}
 	return tactics, p.expectText("}")
+}
+
+// parseTacticLine reads tactics without braces, separated by `;`, up to
+// the end of a line-limited context (a contract).
+func (p *parser) parseTacticLine() ([]Tactic, error) {
+	var tactics []Tactic
+	for {
+		t, err := p.parseTactic(true)
+		if err != nil {
+			return nil, err
+		}
+		tactics = append(tactics, t)
+		if !p.more() || !p.atSym(";") {
+			return tactics, nil
+		}
+		p.advance()
+	}
+}
+
+// parseTactic reads one tactic and its arguments; on a line, the
+// arguments end with it.
+func (p *parser) parseTactic(line bool) (Tactic, error) {
+	start := p.pos
+	name, err := p.parseName()
+	if err != nil {
+		return Tactic{}, err
+	}
+	t := Tactic{Name: name}
+	for {
+		if line {
+			if !p.more() {
+				break
+			}
+		} else {
+			p.skipTrivia()
+		}
+		if p.atSym("(") {
+			p.advance()
+			e, err := p.parseExpr()
+			if err != nil {
+				return Tactic{}, err
+			}
+			t.Terms = append(t.Terms, *e)
+			if err := p.expectText(")"); err != nil {
+				return Tactic{}, err
+			}
+			continue
+		}
+		if !isNameToken(p.cur()) && p.cur().Kind != TokInt && p.cur().Kind != TokString {
+			break
+		}
+		t.Args = append(t.Args, p.advance().Text)
+	}
+	t.Span = p.spanFrom(start)
+	return t, nil
 }

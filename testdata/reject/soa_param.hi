@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-layout line=3 message="Pair: a structure with parameters has no fixed column layout"
 module reject::soa_param where
   @[layout(soa)]
   structure Pair (a : Type) where

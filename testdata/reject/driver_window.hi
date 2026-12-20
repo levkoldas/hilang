@@ -1,3 +1,4 @@
+// expect-error: E.PASS kernel-code=domain-driver line=10 message="send: register STATUS at 0x2000 lies outside the driver's window [0x1000, 0x1040)"
 /// Rejected by driver-verify: the STATUS register lies outside the
 /// driver's MMIO window, so its footprint would reach another device.
 module example::driver_window where
