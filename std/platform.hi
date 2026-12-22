@@ -44,3 +44,51 @@ module std::platform where
 
   /// The bit pattern of f.
   total fn floatBits (f : Float) : Int = float_bits f
+
+  // ---- Alignment, bit manipulation and IEEE-754 helpers ----
+
+  /// Round n up to the next multiple of align.
+  total fn alignUp (n : Nat) (align : {a : Nat | a > 0}) : Nat
+    = let r = n % align in
+      if r = 0 then n else if r < align then n + (align - r) else n
+
+  /// Round n down to the nearest multiple of align.
+  total fn alignDown (n : Nat) (align : {a : Nat | a > 0}) : Nat
+    = let r = n % align in
+      if r ≥ 0 then if r ≤ n then n - r else 0 else n
+
+  /// Whether n is a multiple of align.
+  total fn isAligned (n : Nat) (align : {a : Nat | a > 0}) : Bool
+    = n % align = 0
+
+  /// Single-bit mask (1 << k) for bit position k in [0, 62].
+  total fn bitMask (k : {n : Nat | n < 63}) : Int = 1 << k
+
+  /// Whether bit k (0..62) is set in x.
+  total fn hasBit (x : Int) (k : {n : Nat | n < 63}) : Bool = ((x >> k) & 1) ≠ 0
+
+  /// Set bit k (0..62) in x.
+  total fn setBit (x : Int) (k : {n : Nat | n < 63}) : Int = x | (1 << k)
+
+  /// Clear bit k (0..62) in x.
+  total fn clearBit (x : Int) (k : {n : Nat | n < 63}) : Int = x & ((0 - 1) ^ (1 << k))
+
+  /// Toggle bit k (0..62) in x.
+  total fn toggleBit (x : Int) (k : {n : Nat | n < 63}) : Int = x ^ (1 << k)
+
+  /// Whether f is a finite IEEE-754 binary64 value (neither NaN nor ±Inf).
+  total fn isFiniteFloat (f : Float) : Bool = ((float_bits f >> 52) & 0x7FF) ≠ 0x7FF
+
+  /// Whether f has a non-negative sign bit (0.0 or positive, not −0.0 or negative).
+  total fn floatNonNeg (f : Float) : Bool = float_bits f ≥ 0
+
+  // ---- Laws ----
+
+  theorem alignUp_ge (n : Nat) (align : {a : Nat | a > 0}) : alignUp n align ≥ n := by { unfold alignUp }
+  theorem alignDown_le (n : Nat) (align : {a : Nat | a > 0}) : alignDown n align ≤ n := by { unfold alignDown }
+  theorem isAligned_zero_8 : isAligned 0 8 = true := by { simp }
+  theorem alignUp_zero_8 : alignUp 0 8 = 0 := by { simp }
+  theorem alignUp_5_8 : alignUp 5 8 = 8 := by { simp }
+  theorem alignDown_13_8 : alignDown 13 8 = 8 := by { simp }
+  theorem isPowerOfTwo_zero : isPowerOfTwo 0 = false := by { simp }
+  theorem isPowerOfTwo_neg (x : Int) (h : {p : Prop | x ≤ 0}) : isPowerOfTwo x = false := by { unfold isPowerOfTwo }

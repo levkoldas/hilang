@@ -1,0 +1,28 @@
+[package]
+name = "hi-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+dashmap.workspace = true
+fixedbitset.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-bv.workspace = true
+hi-cert.workspace = true
+hi-core.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+hi-query.workspace = true
+hi-vg.workspace = true
+index_vec.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "hi-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# STRICT TRUSTED COMPUTING BASE (Axiom A7 / §8.1):
+# Zero dependency on hi-solver, hi-presburger, hi-bv, hi-syntax, or std::process!
+[dependencies]
+dashmap.workspace = true
+dashu-int.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-hash.workspace = true
+index_vec.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

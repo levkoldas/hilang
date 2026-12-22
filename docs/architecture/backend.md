@@ -1,23 +1,23 @@
-# Native backend (`internal/backend`)
+# Native backend (`crates/hi-mir`, `crates/hi-encode`, `crates/hi-codegen`)
 
-`backend.Emit` compiles CORE to machine code. The compiler generates code from the pass
+The native backend (`crates/hi-mir`, `crates/hi-encode`, `crates/hi-codegen`) compiles CORE to machine code. The compiler generates code from the pass
 registry's output module: the CORE passes (frontend checks and the mid-end below) run there through
-`core.RunPass`; passes implemented in this package decline on CORE ("runs in the native backend")
-and are certified after emission from the counters of the backend `Report`. `Build` first
-monomorphizes, then compiles closures and effect handlers away (`core.LowerEffects`, below): the
+`crates/hi-domains/src/registry.rs` and `crates/hi-core/src/midend.rs`; passes implemented in the backend decline on CORE ("runs in the native backend")
+and are certified after emission from the counters of the backend `Report`. `build` (`crates/hi-mir/src/build.rs`) first
+monomorphizes, then compiles closures and effect handlers away (`hi_core::lower_effects`, below): the
 code it lowers is first order and performs no handled operation. An operation the entry performs
 that no handler handles is an error (`E.UNHANDLED`, reported by the compiler before emission);
 session operations on endpoints and the built-in `throw` are the only operations left, and the
 backend lowers them natively.
 
 ```
-registry (core.RunPass) → Monomorphize → LowerEffects (Defunctionalize, evidence translation)
-→ Build (SSA with phis) → expandBitCounts → Optimize (opt ≥ 1) → contract checks → formAndNot
-→ sinkPhiUpdates → destroySSA → layoutBlocks → Allocate → size budgets → ValidateModule → Encode
-→ codegen static ELF
+registry (hi-domains) → monomorphize → lower_effects (defunctionalize, evidence translation)
+→ build (SSA with phis) → expand_bit_counts → optimize (opt ≥ 1) → contract checks → form_and_not
+→ sink_phi_updates → destroy_ssa → layout_blocks → allocate → size budgets → validate_module → encode (hi-encode)
+→ codegen static ELF (hi-codegen)
 ```
 
-## Target CPU (`cpu.go`)
+## Target CPU (`crates/hi-mir/src/cpu.rs`)
 
 A build is for one exact machine: the triple and the CPU's instruction-set extensions
 (`docs/spec/implementation.md` A14). `hic --target-cpu=SPEC` names the CPU: `native` (the default), a level
@@ -55,19 +55,19 @@ expansions. On x86-64 the ELF also records the micro-architecture level the feat
 `ibt`, SHSTK with `shstk`, neither (no such property) otherwise; `--emit llvm` names them in
 `target-features`.
 
-## Closures (`internal/core/defunc.go`)
+## Closures (`crates/hi-core/src/lowering.rs`)
 
 Whole-program Reynolds defunctionalization: every lambda and every top-level function used as a
 value becomes a constructor of the generated data type `Fn%` (fields: captured locals), and every
 application whose head is not a known top-level function becomes `apply%k f a1 … ak`, a generated
 function matching on the constructor. Under-application builds a partial-application constructor;
 over-application applies the result to the remaining arguments. Closures are ordinary boxed data
-and, within one object, every call is direct; a lambda reaching `Build` is an error.
+and, within one object, every call is direct; a lambda reaching `build` is an error.
 
-The closure ABI (`internal/core/closureabi.go`, `indirect.go`; choices.md C22) is the one place
+The closure ABI (`crates/hi-core/src/closureabi.rs`, `crates/hi-mir/src/cabi.rs`; choices.md C22) is the one place
 code addresses exist. A closure crossing to another object (separate compilation) or to C is two
 words: the address of `closure%entry%k` (`OpFuncAddr`, which makes it address-taken: `endbr64`
-under IBT) and the closure as its environment; `Build` splits each closure argument of an
+under IBT) and the closure as its environment; `build` splits each closure argument of an
 `extern` call that way (`closureABIArgs`) and compiles the entries it needs. A function exported
 with closure parameters is a wrapper taking the two words, building an imported-closure
 constructor and calling `name%ho`; `apply%k` on that constructor is `call%indirect code args…
@@ -81,8 +81,8 @@ against the function's symbol)/`blr`, RISC-V `auipc`+`addi`/`jalr`, Wasm a funcr
 indirect calls' signatures (`Indirect`) and function addresses (`Funcs`), which the lifters read
 back as `OpCallIndirect`/`OpFuncAddr`; cf-protect admits only recorded indirect calls.
 
-Device accesses (`OpMMIORead`, `OpMMIOWrite`, and `OpFence` with Target `io`; core `mmio.go`,
-choices.md C20) exist only on freestanding targets. Every analysis keeps them in program order
+Device accesses (`OpMMIORead`, `OpMMIOWrite`, and `OpFence` with Target `io`; `crates/hi-kernel/src/ast.rs`,
+`crates/hi-kernel/src/typecheck.rs`, choices.md C20) exist only on freestanding targets. Every analysis keeps them in program order
 with each other, fences and calls, never removes one, and treats each as possibly writing any
 memory. Each is one load, store or fence the FuncMap marks (`MMIO`): on x86-64 the same
 instruction as an ordinary access (`mov r, [r10]`, `mfence`), which the lifters read as the device
@@ -99,9 +99,9 @@ inline. A constructor that escapes (stored, returned, captured, passed to anothe
 left as it is. Effect lowering then specializes each remaining `apply%k` call to the closures that
 can reach it, so a call with one known closure matches a single constructor.
 
-## Effect handlers (`internal/core/evidence.go`, `handlers.go`)
+## Effect handlers (`crates/hi-core/src/evidence.rs`)
 
-`core.LowerEffects` is generalized evidence passing (Xie and Leijen, ICFP 2021) as a CORE→CORE
+`hi_core::lower_effects` is generalized evidence passing (Xie and Leijen, ICFP 2021) as a CORE→CORE
 translation, with every handler resolved at compile time:
 
 - **Operation labels.** Performs, clauses and rows name an operation by its effect: `E.op`, and
@@ -133,17 +133,16 @@ translation, with every handler resolved at compile time:
   directly; an abortive clause (no resume) builds no continuation, and the rest of the handled
   computation is skipped.
 
-## CORE mid-end (`internal/core/midend.go`)
+## CORE mid-end (`crates/hi-core/src/midend.rs`)
 
-`core.Midend` runs every pass in document order; the registry runs each one alone through
-`core.RunPass`. Fact-driven rewrites after the kernel admits the module. Facts are path conditions, lengths of
+`hi_core::run_midend_pass` runs every pass in document order; the registry (`crates/hi-domains/src/registry.rs`) runs each one alone. Fact-driven rewrites after the kernel admits the module. Facts are path conditions, lengths of
 let-bound arrays and, inside a specialized clone only, a `requires` precondition; every decision is
 an arithmetic certificate the kernel's prover replays.
 
 | Pass | Rewrite |
 |---|---|
 | bce | `array_get`/`array_set` with a proved `0 ≤ i < len(a)` use the unchecked primitives |
-| inplace-update | `array_set` on a unique array (fresh, or held by a linear binding no other reference reaches: `core/uniqueness.go`) updates in place; a match on a unique local whose arm returns a constructor of the scrutinee's type with no more fields marks both (`CellReuse`), and the backend builds that value in the matched cell; the kernel re-checks each one |
+| inplace-update | `array_set` on a unique array (fresh, or held by a linear binding no other reference reaches: `crates/hi-kernel/src/qtt.rs`) updates in place; a match on a unique local whose arm returns a constructor of the scrutinee's type with no more fields marks both (`CellReuse`), and the backend builds that value in the matched cell; the kernel re-checks each one |
 | lifetime-place | a unique linear array's single read releases it (`array_get%last`) |
 | proof-rewrite | dominating reads are reused; identity casts erased |
 | smt-peephole | branches and comparisons decided by the facts are folded |
@@ -166,35 +165,34 @@ an arithmetic certificate the kernel's prover replays.
   `--arena`, else the entry's proved allocation bound, else 64 MiB). Allocation checks capacity without overflow (exit 71); out-of-bounds accesses
   exit 70. `region r where e` takes a
   heap mark and resets it at exit (region-arena). A result that may hold arena memory is evacuated
-  instead (`evacuate.go`): the call `hi%region%K (v, mark)`, K the key of the result's layout, is the
+  instead (`crates/hi-mir/src/evacuate.rs`): the call `hi%region%K (v, mark)`, K the key of the result's layout, is the
   region's exit. It allocates a zeroed forwarding bitmap (a bit per word of the region) and a result
   slot at the arena top, copies what v reaches inside the region with the type-directed copiers
   `hi%evac%K (v, slot, lo, bitmap, delta)` (a copied block's first word becomes its copy's final
   address and its bit is set, so shared objects are copied once; a block's last field of its own
   layout — a list's tail — is copied by the copier's loop, not a call), slides the copies down to
   the mark and resets the arena past them. Each has a reference form generated from the layout
-  (`reference_runtime.go`); `verifyRegions` and the reclamation checks treat the call as the
+  (`crates/hi-mir/src/reference.rs`); `verify_regions` and the reclamation checks treat the call as the
   region's exit and its result as memory outside the region; the inliner never inlines it. On
   wasi-threads a region whose result holds arena memory takes no mark and keeps its memory: its
   arena may have moved to another chunk, below which the slide to the mark could run. A
   closure is copied as the constructor of the defunctionalized data type `Fn%` it is: each field is
-  typed by the value it captured (`core.Defunctionalize`), so the copier follows the captured
+  typed by the value it captured (`hi_core::defunctionalize`), so the copier follows the captured
   lists, strings and closures. A result that holds a channel endpoint or a `Shared` array (or a
   closure that captured a value whose type is not known: another object's closure) keeps the
   region's memory: those objects are shared with other threads — a spawned task or the peer
   endpoint holds the same address and reads it concurrently — so moving them, or reclaiming the
   block they occupied, would leave the other thread with a stale address. A unique
   linear array released at the arena top is popped (lifetime-place), and a constructor marked for
-  cell reuse (core `CellReuse`, placed by inplace-update) is stored into the matched cell (`data.go`
-  `constructAt`). The arena has no per-size free lists: an allocation is one bump on every target,
+  cell reuse (core `CellReuse`, placed by inplace-update) is stored into the matched cell (`crates/hi-mir/src/build.rs`). The arena has no per-size free lists: an allocation is one bump on every target,
   which the evacuation's slide of contiguous copies and the regions' mark discipline rely on; data
   cells are never released one by one (cell reuse recycles them in place, with no bookkeeping), and
   arrays released below the top return with their region. eBPF rejects allocating programs,
-  and, before encoding, every call graph the Linux verifier rejects (`bpf_calls.go`): recursion,
+  and, before encoding, every call graph the Linux verifier rejects (`crates/hi-mir/src/postopt.rs`): recursion,
   chains of more than 8 frames, and chains whose frames (spill slots plus helper scratch words,
   each frame rounded up to 32 bytes) exceed 512 bytes. eBPF programs are described in their own
   section below.
-- Data values are words (`data.go`): enums are tags, single-field types their field, `@[repr(sentinel, n)]`
+- Data values are words (`crates/hi-mir/src/build.rs`): enums are tags, single-field types their field, `@[repr(sentinel, n)]`
   options use n for the empty case, `@[repr(packed, b)]` packs tag and proved-range fields, all
   else are arena blocks with a tag word only for multi-constructor types. Pairs and binary sums
   are built-in data of that kind: a pair is a block of its two components, `inl`/`inr` a block of
@@ -203,9 +201,9 @@ an arithmetic certificate the kernel's prover replays.
   whose first component is an erased witness (`(0 n : Nat) ** Vect n Int`) is its second
   component after monomorphization.
 - Strings are UTF-8 bytes: a length word, then the bytes packed eight to a word and NUL-terminated
-  (`strings.go`); a string value points at its first byte. `string_len/byte/concat/slice/eq` and
+  (`crates/hi-mir/src/build.rs`); a string value points at its first byte. `string_len/byte/concat/slice/eq` and
   `print_string` work on bytes.
-- System calls are one op, `OpSys` (`sys.go`): `write`, `read`, `open` (openat with `AT_FDCWD`,
+- System calls are one op, `OpSys` (`crates/hi-mir/src/io_runtime.rs`): `write`, `read`, `open` (openat with `AT_FDCWD`,
   read-only), `create`, `append`, `opendir`, `close`, `unlink`, `rmdir`, `mkdir`, `rename`,
   `statx`, `getdents`, `poll`, `clock_gettime`, `nanosleep`, `mbind` and the futex wait and wake
   map to Linux numbers per target, and to their WASI preview1 counterparts (`fd_write`,
@@ -219,7 +217,7 @@ an arithmetic certificate the kernel's prover replays.
   1 GiB, a larger request being a short read or write. Wasm modules are WASI commands
   exporting `_start`. A failed call returns a negative value, which std::os turns into an
   `IoError` (choices.md C18).
-- The entry ABI and standard I/O follow `docs/spec/choices.md` C18 (`entry.go`, `io.go`). `OpArgv` is the
+- The entry ABI and standard I/O follow `docs/spec/choices.md` C18 (`crates/hi-mir/src/io_runtime.rs`). `OpArgv` is the
   argument block: the initial stack pointer natively, and WASI `args_get` on Wasm. Int/Nat
   parameters are parsed in IR. std::io's native `Io` effect and `print_string`/`print_int` write
   standard output through a static `.bss` buffer, flushed at program exits. Where threads run
@@ -262,15 +260,15 @@ folding (`backend.EvalPrimitive`, also the compiler's compile-time evaluator) ne
 trapping operation; it traps at run time. x86-64 encodes checks as the flag-setting instruction
 plus `jo` to one out-of-line exit per function (never `lea`); AArch64 as `adds`/`subs` + `b.vs`
 and `smulh` compared with the product's sign + `b.ne`; RISC-V, Wasm and eBPF get them as MIR
-before allocation (`overflow.go`: `(b<0) ≠ (a+b<a)`, constant-operand bounds, `mulh` on RISC-V,
-an exact quotient test elsewhere). The range analysis (`ranges.go`) proves checks redundant and
+before allocation (`crates/hi-mir/src/postopt.rs`: `(b<0) ≠ (a+b<a)`, constant-operand bounds, `mulh` on RISC-V,
+an exact quotient test elsewhere). The range analysis (`crates/hi-mir/src/ranges.rs`) proves checks redundant and
 makes them wrapping; the vectorizer and the tail-recursion accumulator only take wrapping
 operations; a call is deletable when unused only if its callee is pure and cannot exit
-(`removableCalls`).
+(`removable_calls`).
 
 The entry installs a SIGSEGV/SIGBUS handler on a 64 KiB alternate signal stack (`mmap`,
 `sigaltstack`, `rt_sigaction` with SA_ONSTACK, raw system calls) that exits with 75 on x86-64,
-AArch64 and RISC-V (`installStackGuard`, `sys.go`): Linux keeps a guard gap below the main stack
+AArch64 and RISC-V (`crates/hi-mir/src/io_runtime.rs`): Linux keeps a guard gap below the main stack
 and maps the arena below the stack's rlimit gap, so running off the stack faults into the
 handler. A spawned thread maps and installs its own alternate stack (clone with CLONE_VM clears
 it; the handler is shared). The AArch64 and RISC-V sequences are position independent, so the
@@ -300,50 +298,50 @@ and `fcvt.l.d`; `fcvtzs` and `i64.trunc_sat_f64_s` already behave so). Constant 
 same semantics but never folds a result that is NaN, whose payload differs between targets. eBPF
 rejects floats. `testdata/floats.hi` checks the semantics on every executed target.
 
-## IR (`types.go`)
+## IR (`crates/hi-mir/src/types.rs`)
 
 - Values: `NoValue` (zero), `VReg`, `Immediate`, `StackSlot`. 64-bit two's-complement words.
 - Ops: Mov Add Sub Mul MulHi UMulHi Div Mod And Or Xor Shl Sar SetEq..SetGe Select Call ParseArgv LoadParam Phi,
   Popcnt Clz Ctz (the `popcount`/`clz`/`ctz` builtins; clz and ctz of 0 are 64) and AndNot (formed
   only for targets with an and-not instruction).
-  `Call` takes any number of arguments in `Args` (`forEachUse` visits them, so every pass sees them).
+  `Call` takes any number of arguments in `Args` (`for_each_use` visits them, so every pass sees them).
   FAdd FSub FMul FDiv FSqrt FEq FNe FLt FLe IntToFloat FloatToInt are IEEE-754 binary64 operations on
   bit patterns held in ordinary registers (see Floats).
   AddChecked/SubChecked/MulChecked exit 74 on overflow; Div/Mod operands never divide by zero or
   MinInt by −1 (Build guards them); shifts use count mod 64; Sar is arithmetic; compares are signed.
   `Select` is `(A Cmp B) ? C : D`. `MulHi`/`UMulHi` (the `mulhi`/`umulhi` builtins: high word of
-  the signed/unsigned 128-bit product) are one instruction on targets in `targetHasMulHi`;
-  `expandMulHigh` (`bitops.go`) rewrites them into four 32-bit products on Wasm and eBPF.
+  the signed/unsigned 128-bit product) are one instruction on targets in `target_has_mul_hi`;
+  `expand_mul_high` (`crates/hi-mir/src/postopt.rs`) rewrites them into four 32-bit products on Wasm and eBPF.
   A `match` of an Int against at least four literal keys whose arms are all constant words, with a
   default arm and keys filling at least 2/5 of their range, is a range test and one load from a
-  constant-pool word table (`lookupTable`, `build.go`; not on eBPF, which has no constant pool).
+  constant-pool word table (`crates/hi-mir/src/build.rs`; not on eBPF, which has no constant pool).
   RegionEnter/RegionExit/FreeTop (MIR only) make regions and linear last-use release explicit;
-  `expandRegions` (`regions.go`) lowers them to arena operations before SSA destruction.
-  Every opcode's operand shape is in `opShapes` (`opshape.go`).
-- Terminators only in `Block.Term`: Return, Exit, Branch, If (`Cmp` on A, B; `CondNZ` tests A ≠ 0).
-  `Build` branches on a comparison's operands (`if.le n k`) when the condition is the comparison it
+  `expand_regions` (`crates/hi-mir/src/postopt.rs`) lowers them to arena operations before SSA destruction.
+  Every opcode's operand shape is checked in `crates/hi-mir/src/ops.rs`.
+- Terminators only in `Block.term`: Return, Exit, Branch, If (`Cmp` on A, B; `CondNZ` tests A ≠ 0).
+  `build` branches on a comparison's operands (`if.le n k`) when the condition is the comparison it
   just computed, so loop tests are compare-and-branch from the start, not a materialized flag.
-- SSA invariants hold from Build until `destroySSA` (`ssa.go`): one definition per register,
+- SSA invariants hold from build until `destroy_ssa` (`crates/hi-mir/src/ssa.rs`): one definition per register,
   phis at block heads keyed by predecessor label, no parallel edges.
 
-IR layers: MIR is `Function` in SSA form. `(*Function).String` is its lossless canonical text
-(`print.go`; `ParseFunction` in `parse.go` inverts it) and `Hash` its content address. MIR is checked
-after Build, after every optimization round, after inlining, after superoptimization and before SSA
-destruction by `verifySSA` (`ssa_verify.go`: operand and terminator shapes, parameter indices and
+IR layers: MIR is `Function` in SSA form. `Function::display` / `parse_function` (`crates/hi-mir/src/text.rs`)
+are its lossless canonical text and parser, and `hash()` its content address. MIR is checked
+after build, after every optimization round, after inlining, after superoptimization and before SSA
+destruction by `verify_ssa` (`crates/hi-mir/src/ssa.rs`: operand and terminator shapes, parameter indices and
 loads at the entry head, SSA dominance, fact indices; linear after one dominator analysis),
-`verifyCalls` (targets and arity), `verifyTypes` (`valtype.go`: the inferred int/ptr/f64/word lattice
+`verify_calls` (targets and arity), `verify_types` (`crates/hi-mir/src/ssa.rs`: the inferred int/ptr/f64/word lattice
 admits no pointer used as a float, float used as an address or non-pointer region token) and
-`verifyRegions` (`regions.go`: no value allocated in a region, or released by `FreeTop`, is used
+`verify_regions` (`crates/hi-mir/src/postopt.rs`: no value allocated in a region, or released by `FreeTop`, is used
 after the release, and no region value escapes through a store). LIR is the same type after
-`destroySSA` and `Allocate`, without effect rows, checked by `ValidateModule` (`validate.go`):
+`destroy_ssa` and `allocate`, without effect rows, checked by `validate_module` (`crates/hi-mir/src/validate.rs`):
 operand shapes, call arity, reachability, definite assignment of registers across clobbers and
-register typing (`checkLIRTypes`, TAL-style block preconditions whose text is hashed into the
-validation hash). `interp.go` is the reference interpreter all validation runs on; it runs each
-function as code compiled for the run (`interp_code.go`: registers and slots numbered into a frame
+register typing (`check_lir_types`, TAL-style block preconditions whose text is hashed into the
+validation hash). `crates/hi-mir/src/interp.rs` is the reference interpreter all validation runs on; it runs each
+function as code compiled for the run (registers and slots numbered into a frame
 reused per call depth, phi arguments resolved per edge, callees and constants resolved, each
 instruction classified once), with exactly the semantics and diagnostics of the IR.
 
-## Optimization pipeline (`api.go`)
+## Optimization pipeline (`crates/hi-mir/src/pipeline.rs`)
 
 **Policy: the binary over the compiler.** Compile time is spent freely for a better binary. No
 optimization or feature is left out, gated off by default or cut short because its gain is
@@ -355,8 +353,8 @@ proved. The remaining limits are memory bounds on graph sizes, termination bound
 rounds, and cost models that weigh binary size and speed (unrolling, if-conversion, inlining
 growth) — none trades binary quality for compile time.
 
-Bottom-up over call-graph SCCs (Tarjan). Each function's pipeline is the persistent `Optimize`
-query of the backend's query spine (`spine.go`): keyed by the function's canonical text and its
+Bottom-up over call-graph SCC waves (Tarjan + Rayon wave-parallel compilation). Each function's pipeline is the persistent `Optimize`
+query of the backend's query spine (`crates/hi-mir/src/spine.rs`): keyed by the function's canonical text and its
 context (target, CPU, level, laws, and per callee its text hash, purity, mod/ref summary and call
 class), stored with its report delta and validation records in the compile's content-addressed store
 (`hic --cache-dir`). Within it the aegraph runs as the `EGraph`, `Saturate` and `Extract` queries and
@@ -364,19 +362,19 @@ the CFG rewrites as the `CFGEquality` query. Per function, to a fixpoint:
 
 | Pass | File | Algorithm |
 |---|---|---|
-| CFGEquality | spine.go, cfg_egraph.go | simplifyCFG, if-conversion and tail recursion to their own fixpoint, then block-level equality saturation (cfg-egraph): e-classes are continuations, e-nodes block shapes; congruence closure merges bisimilar blocks (empty-jump bypass, if with congruent successors → jump, cross-jumping of identical block-local tails within one loop), and return/exit blocks of ≤ 4 instructions are duplicated into jumping predecessors when the loop-weighted jump costs more than the copy |
-| simplifyCFG | simplifycfg.go | branch folding, block merging, empty-block bypass, return duplication, jump threading |
-| if-conversion (branch-shape) | ifconvert.go | diamonds/triangles/return pairs with ≤ 4 cost → `Select` (CMOV), including two latches carrying different next values into their loop's header (collatz's `n & 1 ? 3n+1 : n >> 1`) |
-| tail recursion | tailrec.go | loops with parameter phis; accumulator recursion for add/mul/and/or/xor |
-| SCCP | sccp.go | Wegman–Zadeck |
-| ranges | ranges.go | interval analysis over SSA with widening/narrowing, refined by dominating branch conditions: checked ops proved in range become wrapping, decided branches and comparisons fold |
-| aegraph | aegraph.go, rules.go | hash-consed e-graph saturated by its rewrite rules (folding, identities, reassociation, strength reduction, signed magic division, user laws) with egg-style deferred rebuilding, to a fixpoint (bounded only by `egNodeBudget`, 2^20 nodes; proof unfolding to depth 16); every rule instance enters only when proved over both sides by `bv.Equivalent` (ring normal form, complete for commutative-ring identities, then a BDD) or, for constant division, when its magic triple satisfies the Granlund–Montgomery bound (`bv.MagicValid`) and the emitted quotient is the Granlund–Montgomery template (`bv.DivisionMatches`); user laws are recorded as `ring` claims; every union carries a proof-forest edge (rule claims, congruence or constant folding; `egraph_proof.go`, after Flatt et al., FMCAD 2022) and the Extract query certifies only what the extracted code relies on: the explanation of each original node against its extracted member, constant folds as `fold` claims; a function's e-graph is merged, proof forest included, into one global saturated e-graph per laws and target shared by every function, module and build (`egraph_merge.go`, kept in the query store, compacted beyond `egBaseBudget` (2^17) nodes to half the budget — the classes the last function used plus the newest rest — so compaction runs at most once per `egBaseBudget/2` new nodes; the decoded base is memoized in process by content hash (`egraph_cache.go`) and each function merges into a clone), and extraction is demand-driven from the function's own classes, so earlier rewrites are reused across functions, edits and compilations — output may therefore depend on the cache's history, and `hic --repro` compiles without a persistent cache; Knuth extraction on critical-path latency, Click GCM placement guarded by down-safety, with lazy-code-motion style phi merges at joins (GVN, LICM, PRE without speculating multi-cycle operations), compare/branch and compare/select fusion, pure-call CSE |
-| induction variables | indvars.go | chains of recurrences; closed-form exit values; dead loop deletion |
-| full unrolling (unroll-by-grade), unroll-twice | unroll.go | LCSSA + peeling of loops with constant trip count ≤ 8; an innermost loop of pure arithmetic with ≤ 16 instructions otherwise gets a second copy of its body inside the loop (the exit test kept between the copies), so values rotating through its phis need no back-edge copies |
-| DCE | dce.go | mark-sweep over SSA, calls to pure callees that cannot exit deletable |
-| redundant calls | effects.go | dominator-scoped value numbering of deterministic calls (effects only exn/throw/raise/div, no memory reads, writes or allocation) |
-| vectorize / simd-synth | vector.go, vector_fold.go, vector_avx2.go, vector_rvv.go | canonical array loops (fills, copies, maps, add/xor/or/and reductions and ordered binary64 folds) split into a SIMD body over the target CPU's lane count (4 with AVX2, else 2) and the scalar loop as epilogue, run every round so loops made by tail recursion qualify; on RISC-V with `v` one vector-length-agnostic RVV loop (`vsetvli` asks for the elements left) runs every element and the scalar loop none. Lanes are 64-bit words, integers or binary64 (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`: the scalar IEEE operation per lane in the scalar operand order, so a float map is bit-exact). Lane programs: the scalar body's own chain of lane operations, unless an enumerated integer program (proved by ring normal form or BDD; up to four operands) is cheaper; float programs are never synthesized. Loop invariants — registers or constants, any mix of integer and binary64 — are broadcast once before the loop: the first in C (lane operand `c`) when no second source takes it, the others in the instruction's Args (`c1`…), up to seven (XMM8–XMM15 on x86-64, v18–v25 staged as d18–d25 on AArch64, Wasm locals; three on RVV: v16, and v0 and v28 staged through ft0/ft1), so `x·3.0 + 1.0` is `fmul x c; fadd t0 c1`. A float accumulator is never reassociated (no law makes IEEE addition associative): `fold-fadd`/`fold-fsub`/`fold-fmul` compute the lanes a vector at a time and fold them into the accumulator one by one in element order from the loop's own initial value (`vfredosum` on RVV, which has no ordered product: RVV folds only sums). The 64-bit lane multiply is `i64x2.mul` on SIMD128, `vmul.vv` on RVV and a `pmuludq` sequence on x86-64 or 32-bit products on NEON. A reduction or fold reads its sources at any affine index `s·k + o` with `o` a loop-invariant register (a constant offset stays scalar: the provers do not yet relate it): the vector instruction reads from `base + 8·o`, computed before the loop, and an integer reduction on x86-64 with AVX2 also with a stride `s ≠ 1` (`reduce-add@1,64`: lane `j` of the second source is `C[64·j]`), its lanes gathered by `vpgatherqq` — matmul's column of B |
-| memory forwarding, scalar replacement | memssa.go, sroa.go | Memory SSA over the whole function: loads walk their memory state's definition chain to a store of the same word (forwarding) or a dominating load (reuse), through phis whose inputs agree; alias-eliminate from origin sets (allocation sites, parameters, unknown) with escape analysis and byte ranges, modref-precise from module-wide mod/ref summaries (written parameters, indirect writes, captures). Then scalar replacement of aggregates: constant-size blocks are grouped with the copies and phis (joins and loop headers) that carry their address, and a group escapes when an address is used other than as the base of a word access at a constant index inside every block of the group (call, store as a value, return, comparison, offset, phi with an outside operand). A group that does not escape and whose blocks are written only where they are allocated has its loads replaced by the stored fields (through a phi of pointers, a phi of fields; at a loop header, fields carried around the loop), so matches on known tags fold; one with no load left loses its stores and allocations |
+| CFGEquality | `crates/hi-mir/src/spine.rs`, `cfg.rs` | simplifyCFG, if-conversion and tail recursion to their own fixpoint, then block-level equality saturation (cfg-egraph): e-classes are continuations, e-nodes block shapes; congruence closure merges bisimilar blocks (empty-jump bypass, if with congruent successors → jump, cross-jumping of identical block-local tails within one loop), and return/exit blocks of ≤ 4 instructions are duplicated into jumping predecessors when the loop-weighted jump costs more than the copy |
+| simplifyCFG | `crates/hi-mir/src/cfg.rs` | branch folding, block merging, empty-block bypass, return duplication, jump threading |
+| if-conversion (branch-shape) | `crates/hi-mir/src/cfg.rs` | diamonds/triangles/return pairs with ≤ 4 cost → `Select` (CMOV), including two latches carrying different next values into their loop's header (collatz's `n & 1 ? 3n+1 : n >> 1`) |
+| tail recursion | `crates/hi-mir/src/cfg.rs` | loops with parameter phis; accumulator recursion for add/mul/and/or/xor |
+| SCCP | `crates/hi-mir/src/sccp.rs` | Wegman–Zadeck |
+| ranges | `crates/hi-mir/src/ranges.rs` | interval analysis over SSA with widening/narrowing, refined by dominating branch conditions: checked ops proved in range become wrapping, decided branches and comparisons fold |
+| aegraph | `crates/hi-mir/src/aegraph.rs` | hash-consed e-graph saturated by its rewrite rules (folding, identities, reassociation, strength reduction, signed magic division, user laws) with egg-style deferred rebuilding, to a fixpoint (bounded only by `egNodeBudget`, 2^20 nodes; proof unfolding to depth 16); every rule instance enters only when proved over both sides by `hi_bv::equivalent` (ring normal form, complete for commutative-ring identities, then a BDD) or, for constant division, when its magic triple satisfies the Granlund–Montgomery bound (`hi_bv::magic_valid`) and the emitted quotient is the Granlund–Montgomery template (`hi_bv::division_matches`); user laws are recorded as `ring` claims; every union carries a proof-forest edge (rule claims, congruence or constant folding, after Flatt et al., FMCAD 2022) and the Extract query certifies only what the extracted code relies on: the explanation of each original node against its extracted member, constant folds as `fold` claims; a function's e-graph is merged, proof forest included, into one global saturated e-graph per laws and target shared by every function, module and build (kept in the query store, compacted beyond `egBaseBudget` (2^17) nodes to half the budget — the classes the last function used plus the newest rest — so compaction runs at most once per `egBaseBudget/2` new nodes; the decoded base is memoized in process by content hash and each function merges into a clone), and extraction is demand-driven from the function's own classes, so earlier rewrites are reused across functions, edits and compilations — output may therefore depend on the cache's history, and `hic --repro` compiles without a persistent cache; Knuth extraction on critical-path latency, Click GCM placement guarded by down-safety, with lazy-code-motion style phi merges at joins (GVN, LICM, PRE without speculating multi-cycle operations), compare/branch and compare/select fusion, pure-call CSE |
+| induction variables | `crates/hi-mir/src/loops.rs` | chains of recurrences; closed-form exit values; dead loop deletion |
+| full unrolling (unroll-by-grade), unroll-twice | `crates/hi-mir/src/loops.rs` | LCSSA + peeling of loops with constant trip count ≤ 8; an innermost loop of pure arithmetic with ≤ 16 instructions otherwise gets a second copy of its body inside the loop (the exit test kept between the copies), so values rotating through its phis need no back-edge copies |
+| DCE | `crates/hi-mir/src/dce.rs` | mark-sweep over SSA, calls to pure callees that cannot exit deletable |
+| redundant calls | `crates/hi-mir/src/effects.rs` | dominator-scoped value numbering of deterministic calls (effects only exn/throw/raise/div, no memory reads, writes or allocation) |
+| vectorize / simd-synth | `crates/hi-mir/src/loops.rs` | canonical array loops (fills, copies, maps, add/xor/or/and reductions and ordered binary64 folds) split into a SIMD body over the target CPU's lane count (4 with AVX2, else 2) and the scalar loop as epilogue, run every round so loops made by tail recursion qualify; on RISC-V with `v` one vector-length-agnostic RVV loop (`vsetvli` asks for the elements left) runs every element and the scalar loop none. Lanes are 64-bit words, integers or binary64 (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`: the scalar IEEE operation per lane in the scalar operand order, so a float map is bit-exact). Lane programs: the scalar body's own chain of lane operations, unless an enumerated integer program (proved by ring normal form or BDD; up to four operands) is cheaper; float programs are never synthesized. Loop invariants — registers or constants, any mix of integer and binary64 — are broadcast once before the loop: the first in C (lane operand `c`) when no second source takes it, the others in the instruction's Args (`c1`…), up to seven (XMM8–XMM15 on x86-64, v18–v25 staged as d18–d25 on AArch64, Wasm locals; three on RVV: v16, and v0 and v28 staged through ft0/ft1), so `x·3.0 + 1.0` is `fmul x c; fadd t0 c1`. A float accumulator is never reassociated (no law makes IEEE addition associative): `fold-fadd`/`fold-fsub`/`fold-fmul` compute the lanes a vector at a time and fold them into the accumulator one by one in element order from the loop's own initial value (`vfredosum` on RVV, which has no ordered product: RVV folds only sums). The 64-bit lane multiply is `i64x2.mul` on SIMD128, `vmul.vv` on RVV and a `pmuludq` sequence on x86-64 or 32-bit products on NEON. A reduction or fold reads its sources at any affine index `s·k + o` with `o` a loop-invariant register (a constant offset stays scalar: the provers do not yet relate it): the vector instruction reads from `base + 8·o`, computed before the loop, and an integer reduction on x86-64 with AVX2 also with a stride `s ≠ 1` (`reduce-add@1,64`: lane `j` of the second source is `C[64·j]`), its lanes gathered by `vpgatherqq` — matmul's column of B |
+| memory forwarding, scalar replacement | `crates/hi-mir/src/memssa.rs` | Memory SSA over the whole function: loads walk their memory state's definition chain to a store of the same word (forwarding) or a dominating load (reuse), through phis whose inputs agree; alias-eliminate from origin sets (allocation sites, parameters, unknown) with escape analysis and byte ranges, modref-precise from module-wide mod/ref summaries (written parameters, indirect writes, captures). Then scalar replacement of aggregates: constant-size blocks are grouped with the copies and phis (joins and loop headers) that carry their address, and a group escapes when an address is used other than as the base of a word access at a constant index inside every block of the group (call, store as a value, return, comparison, offset, phi with an outside operand). A group that does not escape and whose blocks are written only where they are allocated has its loads replaced by the stored fields (through a phi of pointers, a phi of fields; at a loop header, fields carried around the loop), so matches on known tags fold; one with no load left loses its stores and allocations |
 
 A `bdd` proof (`bv.ProveEqual`, which the certificate checker runs too) first abstracts, on each
 side, every outermost operation that also occurs in the other side to a fresh variable
@@ -397,7 +395,7 @@ reads against the chosen member — including the conditions it reads only throu
 comparison (a branch or select on a chosen comparison), whose original comparison may have been
 rewritten.
 
-Translation validation (`validation.go`, `symbolic.go`, `valuegraph.go`, `internal/vg`): every
+Translation validation (`crates/hi-mir/src/validate.rs`, `crates/hi-mir/src/stripmine.rs`, `crates/hi-vg`): every
 optimizer pass records its before/after hashes and rule claims. Functions in the pure, loop-free
 integer subset are encoded as gated-SSA bit-vector expressions of their parameters (outcome kind
 and value); each pass on such a function is proved by `bv.Equivalent` and records `ring`/`bdd`
@@ -451,7 +449,7 @@ the mu of the loads of the initial and the next world and base (every mu of dept
 reads the same iteration), so a block carried around a loop is forwarded on each edge.
 
 When the two roots are not proved equal, the allocations nothing observes are erased
-(`internal/vg/erase.go`) and the proof runs once more without them. A class is free when a
+(`crates/hi-vg/src/erase.rs`) and the proof runs once more without them. A class is free when a
 member computes it without the pointer of an erased allocation, well-founded except through a
 mu's next operand (νX. μY.), with the world after an erased allocation or a store into its
 block free when the world before is. When both roots are free, the graph of the free nodes,
@@ -464,7 +462,7 @@ unforwarded load — is kept while the others are tried again. Allocation addres
 unspecified and arena exhaustion no obligation of an unobservable allocation
 (`docs/spec/choices.md` C2), the erased program's outcome is the original's.
 
-It applies gamma rules (`internal/vg/gamma.go`, `choice.go`):
+It applies gamma rules (`crates/hi-vg/src/gamma.rs`, `crates/hi-vg/src/choice.rs`):
 
 - A negated, conjoined or disjoined 0/1 condition is decomposed into nested gammas.
 - A gamma inside an arm on the arm's own condition is decided.
@@ -481,7 +479,7 @@ It applies gamma rules (`internal/vg/gamma.go`, `choice.go`):
 Only the first choice member of each class, and the choices of the graph itself, are rewritten.
 Re-deriving variants of variants built new conditions every round and never reached a fixpoint.
 Rule-built nodes name their operands by class, so re-deriving a node finds it again. Loop rules
-(`internal/vg/loops.go`):
+(`crates/hi-vg/src/loops.rs`):
 
 - A world `eta` whose world is invariant is that world when some disjunct of the exit test is
   a ±1 counter tested against an invariant bound it cannot pass without reaching. This proves
@@ -502,7 +500,7 @@ accumulating loop; so tail-recursion elimination is proved. Inlining is proved o
 every call to a non-recursive function of the module expanded by a reference inliner
 (`expandCalls`: the block split at the call, the callee's blocks under fresh labels and registers,
 parameter loads reading the arguments, returns joining at the continuation, exits kept).
-Vectorization is proved by strip mining (`stripmine.go`): the vectorized function with each
+Vectorization is proved by strip mining (`crates/hi-mir/src/stripmine.rs`): the vectorized function with each
 `OpVector` replaced by its reference loop (`expandVectors`: lanes `j <u D`, the lane program per
 element, a strided source read at `s·j`, a reduction folded from its identity) is compared with the original whose loop first runs
 a copy that also leaves when `k ≥u D` and then continues in the loop itself (`stripMine`; `while c:
@@ -512,7 +510,7 @@ Layout is
 proved by a `block-order` claim: the after function is the before function's blocks, by label and
 text, permuted with the entry block first (MIR control flow names its targets, so only the
 entry's position carries meaning). Before the value-graph search, a change whose pass recorded a
-witness (`witness.go`, after Namjoshi and Zuck's witnessing transformations) is checked locally:
+witness (`crates/hi-mir/src/stripmine.rs`, after Namjoshi and Zuck's witnessing transformations) is checked locally:
 the pass records the correspondence it made (`Function.witness`: substitutions, blocks it copied
 with their register maps — the unroller's peeled iterations — and, for inlining, the calls it
 expanded with the names it gave them, which a reference expansion `spliceCall` replays on the
@@ -532,7 +530,7 @@ function of the two texts, so another optimization level or module meeting the s
 the proof. A change no prover proves is also run in the interpreter on 16 argument vectors
 (before and after, each calling itself); a difference is a "changed behaviour" error, while
 finding none leaves the change unproved. Register allocation is validated by Rideau and Leroy's equation dataflow
-(`regalloc_check.go`), aligned exactly by the allocator's witness of the moves it deleted
+(`crates/hi-mir/src/regalloc.rs`), aligned exactly by the allocator's witness of the moves it deleted
 (`Function.regallocDeleted`), recording an `equations` claim (key, before, after, witness). Each
 `optimizeFunction` call, inlining, superoptimization, region expansion, SSA destruction, layout and
 and-not formation are proved the same way when possible. Before the value-graph prover runs, an
@@ -555,7 +553,7 @@ induction step of a loop invariant such as `0 ≤ i ≤ n − 1` from `i < n` an
 after text differs from the before text only by checked operations the invariant keeps in range
 made wrapping, comparisons with one possible value replaced by it, decided branches made jumps,
 and the unreachable blocks and phi arguments that leaves dropped. The build stage (CORE to MIR)
-is validated against the reference lowering (`reference.go`): a direct syntax-directed
+is validated against the reference lowering (`crates/hi-mir/src/reference.rs`): a direct syntax-directed
 translation of the first-order CORE the builder accepts, one fixed MIR shape per construct — no
 constant or condition folding, no lookup tables, no fused compare-and-branch, the division guard
 always emitted, a phi at every join. It shares with the builder only what defines the operations
@@ -564,7 +562,7 @@ primitives) and the skeleton of `build` (monomorphization, defunctionalization, 
 reachability, runtime functions); the entry wrapper parses Int and Nat arguments by its own
 transcription of `docs/spec/choices.md` C18 (`refArgument`), and the runtime functions (`hi%out`,
 `hi%writeAll`, `hi%flush`, `hi%writeInt`, `hi%readAll`) have reference MIR forms
-(`reference_runtime.go`). Each built function proved equal to its reference lowering (the same
+(`crates/hi-mir/src/reference.rs`). Each built function proved equal to its reference lowering (the same
 text or by value graph; a checked operation or division whose operands the graph shows constant
 and harmless is pure there) claims `reference-lowering`; the module's claims share one payload,
 the encoded CORE module, target, CPU and constants and the proved functions' texts, and the
@@ -575,11 +573,10 @@ proved equal to its reference lowering and an unproved lowering record
 their passes `unverified`, never certified; a changed record without a claim fails the
 compilation.
 
-Machine code is validated after encoding (`mcvalidate.go`, `mclift*.go`; `EncodeObject` locates
+Machine code is validated after encoding (`crates/hi-encode/src/validate.rs`, `crates/hi-encode/src/lift.rs`, `crates/hi-encode/src/vg_alloc.rs`; `encode_object` locates
 functions and blocks). Every x86-64, AArch64, RISC-V and eBPF function is decoded by an
-independent decoder (`golang.org/x/arch` x86asm/arm64asm/riscv64asm, plus `decodeBMI` and
-`armUndecoded` for the VEX BMI, CSSC and LSE instructions it lacks, and VZEROUPPER's length, which
-it gets wrong; eBPF by the RFC 9669 instruction format, `mcvalidate_rv64.go`): every byte must
+independent decoder (`iced-x86` for x86-64, `disarm64` for AArch64, `riscv-decode` for RISC-V,
+`wasmparser` for Wasm, and RFC 9669 instruction decoding in `crates/hi-encode/src/decode.rs` for eBPF): every byte must
 decode, blocks start on instruction boundaries, jumps land on boundaries or function starts, calls
 on function starts — a failure is an encoder bug and aborts the build. The decoded code is then
 lifted by its architectural semantics into allocated MIR over machine registers (one block per
@@ -596,7 +593,7 @@ stack guard and arena mapping as axioms, `add xN, sp, #frame` as the argument bl
 lifter covers the base, M, Zba and Zbb integer instructions, loadImm constants, set-on-compare
 (slt/seqz/snez/xori), element and byte addresses, both select forms (Zicond czero pairs and mask
 arithmetic), calls, spills, frames and the entry's runtime sequences. The eBPF lifter
-(`mclift_bpf.go`) covers ALU64, lddw, jumps, bpf-to-bpf calls and r10 spill slots. Exits the
+(`crates/hi-encode/src/lift.rs`) covers ALU64, lddw, jumps, bpf-to-bpf calls and r10 spill slots. Exits the
 encoders make (overflow, arena exhaustion) call `hi%flush` first when the module buffers its
 output; the lifters treat that call as part of the exit. Floating point lifts on every target: SSE2 moves,
 arithmetic and `cmpsd` masks (their low bit the comparison), AArch64 `fmov`/`fadd`…/`fcmp` +
@@ -606,7 +603,7 @@ the atomics on the word at an element address: x86-64 `xchg`, `lock xadd`, `lock
 AArch64 `ldar`, `stlr`, FEAT_LSE `ldaddal` and `casal`; RISC-V the fenced `ld`/`sd`, `amoadd.d`;
 and `mfence`/`dmb ish`/`fence rw, rw`. System calls lift by inverting `linuxSyscall` (the kind
 whose number and constant arguments the registers hold). Runtime sequences with internal control
-flow are lifted as axioms (`mclift_runtime*.go`, like a verified compiler's builtins), matched
+flow are lifted as axioms (`crates/hi-encode/src/lift.rs`, like a verified compiler's builtins), matched
 exactly — opcode, register, constant and branch target — as their MIR operation: the arena
 reservation, stack guard and argument parsing of the entry, allocation, the x86-64 `bsr`/`bsf`
 forms of clz and ctz and saturating `cvttsd2si` sequence, the AArch64 `rbit` + `clz` and
@@ -617,7 +614,7 @@ for each of the function's vector programs over its staged operands (bases and c
 registers, invariants in d18–d25 or ft0–ft1, moved there by a parallel copy lifted like any
 other), compared word for word.
 Reads and writes of the arena pointer are the heap mark and reset. Wasm functions are lifted from
-the stack machine (`mclift_wasmisa.go`): the module's sections are decoded independently, the
+the stack machine (`crates/hi-encode/src/lift.rs`): the module's sections are decoded independently, the
 operand stack is evaluated symbolically over the encoder's local layout (parameters, a local per
 color, a local per spill slot), a comparison stays symbolic until a branch, `select` or
 `i64.extend_i32_u` consumes it, `i64.load`/`store` addresses must be base + (index << 3) (base +
@@ -634,15 +631,15 @@ them in the `I.BACKEND` facts `machine_proved` and `machine_decoded`; the manife
 `machine_validation` is `proved`, `partial: …` with every function not proved and its reason, or
 `none` for `--emit=llvm`, and `--strict` (and `himanifest verify --strict`) rejects anything but
 `proved` or `none`. Under `--backend=llvm` llc's object is validated before it is linked
-(`mclift_llvm.go`, see LLVM below). Not lifted:
+(`crates/hi-encode/src/lift_llvm.rs`, see LLVM below). Not lifted:
 spawn and join (`clone`, `futex`, the child's stack) on the native targets. The records
 (`Report.Validation`) become one `cert.ReflCert` per backend pass in the compiler, whose `bdd`,
 `ring`, `fold`, `magic-division`, `value-graph`, `machine-value-graph` and `tensor-equal` claims
 `ReflCert.Verify` re-checks, and its `equations`, `ranges`, `decoded`, `block-order`, `witness-simulation` and
 `reference-lowering` claims through the backend's `ClaimCheckers`.
 
-Between SCC visits, callees are inlined (`inline.go`) as planned for the whole call graph by
-`planInlining` (`inline_plan.go`), re-planned before each caller with the current (already
+Between SCC visits, callees are inlined (`crates/hi-mir/src/inline.rs`) as planned for the whole call graph by
+`plan_inlining`, re-planned before each caller with the current (already
 optimized) callee sizes and the processed callers' calls pinned: per legal caller→callee edge,
 inline or keep, minimizing total live code size plus 6 × the loop- and profile-weighted call count
 of kept edges, under the caller cap and size budgets; ties go to fewer inlined edges, then the
@@ -672,9 +669,9 @@ stops with its incumbent, counted in `Report.InlineBudgetHits`; `Report.InlinePl
 the plans proved optimal and `Report.InlineSearchEvals` the nodes, and plans proved optimal are
 memoized by content for the module's next lowering. Opt ≥ 3 (the default is 4) adds BDD-verified
 superoptimization of every block, hot or cold, over windows of two to four instructions
-(`superopt.go`).
+(`crates/hi-mir/src/superopt.rs`).
 
-After optimization (`analysis.go`): constant_time functions may not branch on, address with, divide
+After optimization (`crates/hi-mir/src/postopt.rs`): constant_time functions may not branch on, address with, divide
 by or pass to non-constant-time callees their secrets (ct-restrict; ct-branchless if-converts every
 convertible branch); flow contracts are re-verified on the IR after every round (flow-check-ir);
 no_alloc and `allocation ≤ 0` functions and their callees contain no allocation
@@ -689,7 +686,7 @@ function's name, the entry wrapper `main$entry`); a user function inlined away k
 of its optimized body just before its removal;
 `@[size(n)]` bounds the encoded bytes and inlining. Contract-checked functions are not inlined.
 
-## Threads and atomics (`concurrency.go`)
+## Threads and atomics (`crates/hi-mir/src/build.rs`, `crates/hi-encode`)
 
 `spawn f x` maps an 8 MiB stack and `clone`s a thread (CLONE_VM…THREAD with PARENT_SETTID and
 CHILD_CLEARTID on a task block's tid word); the child maps its own arena, runs `apply%1(f, x)`,
@@ -698,7 +695,7 @@ with FUTEX_WAIT. Programs leave with `exit_group`. Threads share values and `Sha
 only `atomic_get/set/add/cas` access, so HILANG code is data-race free and seq_cst atomics give
 sequential consistency; C code a spawned function calls (its row may name `ffi`) answers for its
 own shared memory (choices.md C21). Atomics follow the C11 seq_cst mappings: x86 mov/xchg/lock xadd/lock
-cmpxchg (checked against the x86-TSO model of `domains/weakmem` over all two-thread litmus
+cmpxchg (checked against the x86-TSO model in `crates/hi-domains/src/domains/systems.rs` and `data_algo.rs` over all two-thread litmus
 programs), AArch64 ldar/stlr with ldaddal/casal on LSE CPUs and ldaxr/stlxr loops otherwise,
 RISC-V fences, amoadd.d.aqrl and lr/sc, Wasm
 i64 atomics. Wasm has no threads under WASI preview1: `spawn` runs the function to completion.
@@ -713,9 +710,9 @@ the function the word names, stores the result, atomically stores 0 to the word 
 `join` waits with `memory.atomic.wait64` while the word is non-zero. Node has no `thread-spawn`,
 so the execution matrix runs these modules under a worker_threads shim (`verify.Runner`).
 
-## C functions (`cabi.go`, `cffi.go`, `cabi_*.go`, `internal/codegen/crt.go`; choices.md C21)
+## C functions (`crates/hi-mir/src/cabi.rs`, `crates/hi-codegen/src/crt.rs`; choices.md C21)
 
-`cabi.go` places a foreign call's arguments and results by the platform C ABI (System V x86-64,
+`crates/hi-mir/src/cabi.rs` places a foreign call's arguments and results by the platform C ABI (System V x86-64,
 AAPCS64, RISC-V LP64D): integers and pointers in integer registers, doubles in vector or FP
 registers (RISC-V falls back to integer registers when they run out), structs by value by their
 classification (registers, or a copy whose address is passed), a struct result in registers or
@@ -733,33 +730,33 @@ arena record (arena pointer, limit, profile base): a C call stores them before i
 reloads the pointer afterwards, a function C calls loads them on entry and stores the pointer
 back on return (and never tail-calls). The record sits at a fixed offset from the thread pointer
 (fs:[0] + 0x40 on x86-64, tpidr_el0 − 32 and tp − 32 on AArch64 and RISC-V), inside the TLS area
-the linker reserves (`internal/link` `tlsAreaSize`). Lifting refuses a call by the C ABI, so such
+the linker reserves (`crates/hi-codegen/src/link.rs`). Lifting refuses a call by the C ABI, so such
 functions keep the level-1 check.
 
 When C objects or archives are linked (`hic --link`, hibuild's `link`), codegen adds the startup
-object `crt.go` and makes it the entry: it copies the TLS image into the main thread's block and
+object (`crates/hi-codegen/src/crt.rs`) and makes it the entry: it copies the TLS image into the main thread's block and
 sets the thread pointer, seeds the stack-protector canary from AT_RANDOM (fs:0x28 and
 `__stack_chk_guard`), runs `.preinit_array`/`.init_array`, and jumps to `_start`;
-`__stack_chk_fail` exits 81. The backend option `CRuntime` then makes `spawn` carve each child a
+`__stack_chk_fail` exits 81. The backend option `c_runtime` then makes `spawn` carve each child a
 TLS area of the same layout from the top of its stack mapping, copy the image, and clone with
 CLONE_SETTLS, so every thread has its own thread pointer, `__thread` variables and arena record.
-The lifters match this spawn as they match the plain one (`mclift_runtime.go` `matchSpawn`,
-`mclift_threads.go`), each address of a `__hi_tls_*` symbol checked against its relocation.
+The lifters match this spawn as they match the plain one (`crates/hi-encode/src/lift.rs`),
+each address of a `__hi_tls_*` symbol checked against its relocation.
 Freestanding builds refuse foreign calls and functions C calls (`CapForeign`): there is no C
 runtime.
 
-## Domain artifacts (`internal/compiler/domains.go`)
+## Domain artifacts (`crates/hi-compiler/src/lower.rs`, `crates/hi-domains/src/registry.rs`)
 
 `hic --emit qasm|qnode|magic|surface|snn-ir|neuro|analog|spirv|proverif|qnn-milp|r1cs|plonk|ivc|fhe|mpc|verilog|mealy|cgra|p4|rt-schedule|rt-evidence|edge-placement|energy-placement|failover-plan|llm-grammar` lowers the module's single domain
-program instead of compiling it. The emit modes are the emitter tables of the domain pass files
-(`passes.DomainEmits`), each validating its artifact: OpenQASM 3 for a quantum circuit (read
-back by `quantum.ParseQASM`; tests also run the reference `openqasm3` parser), the R1CS of a ZK
+program instead of compiling it. The emit modes are the emitter tables of the domain pass modules
+(`hi_domains::DOMAIN_EMITS`), each validating its artifact: OpenQASM 3 for a quantum circuit (read
+back by the QASM parser; tests also run the reference `openqasm3` parser), the R1CS of a ZK
 circuit as JSON (its witness checked) or its PLONKish arithmetization (gates qL·a + qR·b + qO·c +
 qM·a·b + qC = 0 and the copy permutation σ, checked on the witness), and Verilog for an HLS
 design, simulated against the design's dataflow (tests also simulate it with Icarus Verilog).
 
 The arithmetic artifacts are compiled from ordinary total functions, read through the data-flow
-graph of `internal/domains/dfg` and selected by an attribute:
+graph of `crates/hi-domains/src/dfg.rs` and selected by an attribute:
 
 | Attribute | Artifact | Validation |
 |---|---|---|
@@ -786,9 +783,9 @@ domain modules:
 | the `std::edge` topology and services of `Edge` | `edge-placement`, `energy-placement`, `failover-plan`: `service node` lines (with tiers, energy, or standby and failover bound) | capacities, pins and deadlines re-checked on the placement, and on every standby placement with its primary's node failed |
 | the `std::llm` schemas of `LLM` | `llm-grammar`: GBNF (llama.cpp) for the JSON objects of each schema | each schema satisfiable; the decoding mask accepts its witness and rejects it truncated; every grammar rule defined once and every reference defined |
 
-## Profile-guided optimization (`profile.go`)
+## Profile-guided optimization (`crates/hi-mir/src/build.rs`)
 
-`hic --profile-generate` counts every block of the module as `Build` made it; the counters sit at
+`hic --profile-generate` counts every block of the module as `build` made it; the counters sit at
 the arena base (R13, x26, s9, Wasm global 2) and every exit writes them to `hilang.profile` with the
 module's shape digest. Counts precede target code generation, so every target writes the same
 profile. `hic --profile-use=FILE` checks the digest, marks never-run blocks of executed functions
@@ -796,7 +793,7 @@ cold and blocks run at least 1/16 as often as the hottest one hot: cold blocks g
 and weigh 1 in the inlining plan against 4 for normal and 16 for hot call sites, and both weigh
 spill costs.
 
-## Matrices (`tensor.go`)
+## Matrices (`crates/hi-mir/src/tensor.rs`)
 
 A `Matrix` is an arena block `[rows, cols, data…]` of Int elements, row-major, the value pointing at
 the data. `matrix_new`, `matrix_get`, `matrix_set`, `matrix_rows` and `matrix_cols` lower like
@@ -819,11 +816,11 @@ tensor expression or `matrix_get` is fused into it.
 
 ## Code generation
 
-- Register allocation (`regalloc.go`): liveness bit sets, interference graph, iterated register
+- Register allocation (`crates/hi-mir/src/regalloc.rs`): liveness bit sets, interference graph, iterated register
   coalescing with per-node K from target clobber masks, biased coloring (move partners, ABI hints,
   two-address ties), spill slots as memory operands, constant rematerialization, spill-slot coloring.
-  Opt 4 uses PBQP (`pbqp.go`: R0/RI/RII + RN, copy costs in edge matrices).
-- Target register files: `regfile.go`; colors are hardware register numbers (FP registers from
+  Opt 4 uses PBQP (R0/RI/RII + RN, copy costs in edge matrices).
+- Target register files: `crates/hi-mir/src/regfile.rs`; colors are hardware register numbers (FP registers from
   16 on x86-64, 32 on AArch64 and RISC-V). x86-64: the 13 GPRs other than rsp/r10/r11 (with BMI2
   a variable shift neither needs nor clobbers RCX). AArch64: x0–x7, x9–x15, x19–x28 (x8, x16, x17
   are encoder scratch; x18, x29, x30 never allocated). RISC-V: a0–a7, t3–t6, s0–s11 (t0–t2
@@ -832,11 +829,11 @@ tensor expression or `matrix_get` is fused into it.
   profile base (r13, x26, s9). The HILANG handler environment travels as an ordinary argument
   (evidence passing), so no register is reserved for it. Functions save only the callee-saved
   registers they write (AArch64 in stp/ldp pairs, d8–d15 with stp d).
-- Instruction scheduling (`schedule.go`, opt ≥ 1, native targets): a list scheduler per block on
+- Instruction scheduling (`crates/hi-mir/src/postopt.rs`, opt ≥ 1, native targets): a list scheduler per block on
   the out-of-SSA program before allocation, by critical path under a per-target latency model,
   keeping data dependences (RAW/WAR/WAW), the order of effects, calls as barriers and a register
   pressure limit; translation-validated by value graphs (an unproved schedule is undone).
-- `--emit=asm` (`listing.go`, `Listing`): the encoded bytes decoded back by the validation
+- `--emit=asm` (`crates/hi-encode/src/listing.rs`, `format_object_assembly`): the encoded bytes decoded back by the validation
   decoders — Intel syntax for x86-64, GNU syntax for AArch64 and RISC-V (ABI register names), the
   kernel's eBPF assembler syntax and WAT for Wasm — with function and block labels and branch
   targets and relocations named symbolically.
@@ -845,27 +842,27 @@ tensor expression or `matrix_get` is fused into it.
   of its frame, so they sit just above the return address (x86-64) or the callee's frame
   (AArch64, RISC-V). Wasm functions take native parameters (one type per arity); eBPF calls take
   at most 5 arguments (r1–r5).
-- Proper tail calls (`tailcalls.go`, choices.md C23): the tail-calls stage (`exposeTailCalls`,
+- Proper tail calls (`crates/hi-mir/src/postopt.rs`, choices.md C23): the tail-calls stage (`expose_module_tail_calls`,
   every level, after the optimizer) gives each call in tail position its own return, the LIR check
-  rejects one without it (`hiddenTailCall`), and each encoder makes it a jump: native targets tear
+  rejects one without it, and each encoder makes it a jump: native targets tear
   the frame down and jump (callee-pops stack arguments), Wasm emits `return_call(_indirect)`, the
   LLVM path `musttail` under `tailcc` — on RISC-V, whose LLVM has no `tailcc`, under the C
-  convention with one uniform prototype (`codegen.llvmUniform`). eBPF (`bpf_tailcalls.go`) copies
+  convention with one uniform prototype (`crates/hi-codegen/src/llvm.rs`). eBPF copies
   into a function the bodies of the members of its call-graph component its tail calls reach,
   each behind a header of parameter phis, and makes those tail calls jumps; its remaining calls
   are acyclic and at most 8 frames deep. The lifters accept a call in tail position only from a
-  tail jump (`checkTailJumps`; eBPF's bounded calls excepted).
-- x86-64 encoder (`encode.go`): immediate and LEA forms, fused CMP+Jcc, SETcc, CMOVcc, LEA
-  shift-add fusion (registers tied by `tieShiftAdds` before allocation), sibling tail calls, red-zone leaf frames, saved callee-saved registers only,
+  tail jump (`check_tail_jumps`; eBPF's bounded calls excepted).
+- x86-64 encoder (`crates/hi-encode/src/encode_x86_64.rs`): immediate and LEA forms, fused CMP+Jcc, SETcc, CMOVcc, LEA
+  shift-add fusion (registers tied by `tie_shift_adds` before allocation), sibling tail calls, red-zone leaf frames, saved callee-saved registers only,
   branch relaxation (rel8/rel32), 16-byte aligned loop heads with multi-byte NOPs.
-- Self-contained code is linked by `internal/link` (`codegen.go`) into a static PIE
+- Self-contained code is linked by `crates/hi-codegen/src/link.rs` into a static PIE
   without interpreter; manifest notes stay unmapped. x86-64 images carry a GNU property
   note with the ISA level the CPU features need and the IBT/SHSTK claims the `ibt`/`shstk`
   features enable (Target CPU above).
   Other images are fixed-address `ET_EXEC` files with every address resolved at link time; no
   output needs a dynamic loader, GOT, PLT or load-time relocation.
 
-## eBPF programs (`bpf_program.go`, `encode_bpf_helpers.go`, `internal/codegen/bpf.go`)
+## eBPF programs (`crates/hi-encode/src/encode_bpf.rs`, `crates/hi-codegen/src/bpf.rs`)
 
 A `bpfel-unknown-none` program is what libbpf loads (choices.md C19; the language side is
 `std/bpf.hi`).
@@ -901,18 +898,16 @@ A `bpfel-unknown-none` program is what libbpf loads (choices.md C19; the languag
   and every function (FUNC + FUNC_PROTO, the entry global); `.BTF.ext` has func_info per code
   section and, with debug positions, line_info (a row at every function start, strictly
   increasing). Relocations are `SHT_REL` (`link.Section.Rel`).
-- **Model** (`internal/verify`): `btf.go` parses and checks BTF and BTF.ext as the kernel does;
-  `bpfload.go` loads an object like libbpf (program section, called `.text` functions appended,
+- **Model** (`crates/hi-emu`): `crates/hi-emu/src/btf.rs` parses and checks BTF and BTF.ext as the kernel does;
+  `crates/hi-emu/src/bpf.rs` loads an object like libbpf (program section, called `.text` functions appended,
   calls and map loads relocated, maps from BTF, func_info/line_info against the subprograms);
-  `bpfvm.go` checks the verifier's structural rules (helpers per program type and license,
-  reachability, jumps within subprograms, call-graph limits) and runs the program with typed
+  `crates/hi-emu/src/bpf_verify.rs` and `crates/hi-emu/src/bpf_maps.rs` check the verifier's structural rules (helpers per program type and license,
+  reachability, jumps within subprograms, call-graph limits) and run the program with typed
   registers (scalar, ctx, fp, pkt, pkt_end, map_ptr, map_value, map_value_or_null): pointer
   arithmetic, packet accesses below a range proven by a `data_end` comparison, null checks,
   initialized stack, pointer spills and helper argument types are enforced on the executed path;
-  maps, ring buffers, per-CPU values, trace_printk, redirect and skb loads are modeled. As root,
-  `TestBPFKernelLoadsFixtures` loads the fixtures through bpf(2) and runs the XDP one with
-  `BPF_PROG_TEST_RUN` against the model; it is skipped otherwise.
-- **Stack frames** (`bpf_stack.go`, stage `bpf-stack`, relation `bpf-stack`). After optimization
+  maps, ring buffers, per-CPU values, trace_printk, redirect and skb loads are modeled.
+- **Stack frames** (`crates/hi-mir/src/postopt.rs`, stage `bpf-stack`, relation `bpf-stack`). After optimization
   every allocation of at most 64 words whose address does not escape (only word loads, stores,
   releases and prefetches through copies, constant offsets and same-offset phis, and passing it
   to a parameter of a module function that accepts a block) and that, in a loop, lives within
@@ -934,8 +929,8 @@ A `bpfel-unknown-none` program is what libbpf loads (choices.md C19; the languag
   below the parameter, bounded like a frame access. The claim's payload is the module's before
   texts; its checker replays the whole placement, clones included (a clone's claim starts from
   its original's before text). Anything else on the heap is a `LimitError` (`heap`, or
-  `large-frames` beyond 512 bytes; `checkBPFCalls` sums frames per chain).
-- **Ending the program** (`bpf_calls.go`). eBPF's `exit` returns from a subprogram, so a
+  `large-frames` beyond 512 bytes; frame sums checked per call chain).
+- **Ending the program** (`crates/hi-mir/src/postopt.rs`). eBPF's `exit` returns from a subprogram, so a
   subprogram that may end the program (an exit, a bounds trap, a call of one: it raises) takes
   the address of a trap flag in the entry's frame after its arguments (at most 4 then) and keeps
   it in a trap word below its scratch words; the entry zeroes the flag first. Ending the
@@ -946,15 +941,15 @@ A `bpfel-unknown-none` program is what libbpf loads (choices.md C19; the languag
   one-word frame blocks, collapses bounded sequences into frame or block accesses (their trap
   ending the program in any function), `mov r, r10; r += −k` into `frameaddr` and other
   doubleword accesses into loads and stores. The VM tracks the verifier's scalar bounds
-  (`bpfbounds.go`): variable-offset stack accesses, also through a caller's frame address,
+  (`crates/hi-emu/src/bpf_verify.rs`, `Tnum` + `BpfBounds`): variable-offset stack accesses, also through a caller's frame address,
   must be bounded, aligned and over initialized bytes only.
 - **Not supported.** Floats, threads, escaping or variable-length arrays and boxed data, strings
   other than a trace_printk format literal: the verifier admits no allocator.
 
 ## Testing
 
-`fuzz_test.go` generates random terminating programs (including bit counting and and-not) and
-checks the reference interpreter (`interp_test.go`) against every stage (optimized SSA, and-not
+`crates/hi-verify/src/fuzz.rs` and `crates/hi-mir/tests/` generate and test terminating programs (including bit counting and and-not) and
+check the reference interpreter (`crates/hi-mir/src/interp.rs`) against every stage (optimized SSA, and-not
 formation, out-of-SSA, native x86-64 execution) at opt 0, 1, 3 and 4, alternating the x86-64
 baseline with the host's CPU features. The compiler's execution cases run natively for the
 baseline and `native`, and under qemu for each architecture's baseline on a CPU model without the
@@ -962,9 +957,9 @@ extensions (cortex-a53; rv64 with Zba/Zbb/Zbs/Zicond off) and its full level on 
 
 ## Objects, linking and debug information
 
-`backend.Emit` returns a relocatable `Object` (`object.go`): the machine code, one `FuncMap`
+`hi-encode` returns a relocatable `EncodedObject` / `Object` (`crates/hi-mir/src/types.rs`, `crates/hi-encode/src/lib.rs`): the machine code, one `FuncMap`
 per function, the constant pool and the relocations the encoders leave to the linker.
-`internal/codegen` writes it as an ELF object (`--emit=obj`) or links it with `internal/link`
+`crates/hi-codegen` writes it as an ELF object (`--emit=obj`) or links it with `crates/hi-codegen/src/link.rs`
 (`--emit=elf`).
 
 - **Constants.** A string literal is the address of its copy in `.rodata` (`OpDataAddr`), laid
@@ -973,7 +968,7 @@ per function, the constant pool and the relocations the encoders leave to the li
   `adrp`+`add` (`ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`), RISC-V `auipc`+`addi`
   (`PCREL_HI20`, `PCREL_LO12_I`), Wasm a data segment at address 0 below the arena. eBPF
   programs have no constant pool.
-- **Linking.** `internal/link` reads ELF64 objects, merges sections by name in input order,
+- **Linking.** `crates/hi-codegen/src/link.rs` reads ELF64 objects, merges sections by name in input order,
   resolves global symbols (a duplicate or undefined one is an error), and lays out three
   segments (R: headers, `.rodata`, `.eh_frame_hdr`, `.eh_frame`; RX: `.text`; RW: `.data`,
   `.bss`) with no file padding between them. Linux executables are static PIEs (`ET_DYN`, no
@@ -997,7 +992,7 @@ per function, the constant pool and the relocations the encoders leave to the li
   must-dataflow over the allocated MIR proves holds it (its allocated location, the argument
   register while nothing overwrites it, and the copies moves make), each covering exactly the
   instructions it holds the value across, cut where an epilogue restores a saved register. `.debug_line` maps code to CORE spans; instructions keep
-  their span through the optimizer's queries by value (`debug.go`). Every call the inliner
+  their span through the optimizer's queries by value (`crates/hi-encode/src/debug.rs`, `crates/hi-codegen/src/dwarf.rs`). Every call the inliner
   splices in is a `DW_TAG_inlined_subroutine` (nested as the calls were, with `DW_AT_ranges` in
   `.debug_rnglists`, `DW_AT_entry_pc` and the call's file, line and column) of an abstract
   subprogram (`DW_AT_inline`) carrying the declaration's name, line and parameters. An inlined
@@ -1015,31 +1010,30 @@ per function, the constant pool and the relocations the encoders leave to the li
   entry's return address is undefined, ending backtraces.
 - **Freestanding.** `-none-elf` executables are `ET_EXEC` at the board's load address
   (x86-64 0x100000, AArch64 0x40080000, RISC-V 0x80200000) and link the startup object of
-  `codegen/runtime.go` first: `_start` sets the stack pointer, clears `.bss`, copies `.data`,
+  `crates/hi-codegen/src/runtime.rs` first: `_start` sets the stack pointer, clears `.bss`, copies `.data`,
   calls `hi_main` and halts (`hi_halt`: QEMU isa-debug-exit on x86-64, PSCI `SYSTEM_OFF` on
   AArch64, SBI System Reset on RISC-V); `hi_write` is the console (COM1, PL011, SBI DBCN).
   The program's code uses only those: exits and traps pass their code to `hi_halt`, writes call
   `hi_write`, the arena is `[__hi_arena_start, __hi_arena_end)`, the argument block is a zero
   word (no command line), no stack guard is installed, and reading or opening files and threads
   are compile-time errors — the image's only system-call instructions are the startup object's
-  SBI `ecall`s on RISC-V (`freestanding.go`).
+  SBI `ecall`s on RISC-V (`crates/hi-codegen/src/runtime.rs`, `crates/hi-codegen/src/image.rs`).
   `--image=bin` is the memory image from the lowest loaded address, `--image=hex` Intel HEX.
-- **LLVM.** `--emit=llvm` translates the optimized SSA MIR (`backend.Lower`) into LLVM IR with
+- **LLVM.** `--emit=llvm` translates the optimized SSA MIR (`hi_mir::lower`) into LLVM IR with
   the custom backend's semantics: checked arithmetic and divisions trap with the C2 codes, the
   arena is reserved with `mmap`, system calls are inline assembly and `_start` reads argc/argv.
   `--backend=llvm` compiles it with `llc` and links it with `ld.lld`; without them the build
   fails with an error naming the missing tool. It builds Linux programs only, and profiling uses
   the custom backend. The runtime (`_start`, the arena setup and the checked-arithmetic,
-  division, allocation and exit helpers) is module assembly (`llvm_runtime.go`), checked
+  division, allocation and exit helpers) is module assembly (`crates/hi-codegen/src/llvm.rs`), checked
   instruction by instruction in llc's object; every function's x86-64 code there is lifted
-  (`mclift_llvm_x86.go`) into MIR over the machine's locations, with the stack as words at
+  (`crates/hi-encode/src/lift_llvm.rs`) into MIR over the machine's locations, with the stack as words at
   offsets from the entry stack pointer, callee-saved registers and the stack pointer required to
   hold their entry values at returns, and a call to a helper read as the MIR operation it
   implements, and its value graph is proved equal to the MIR's (before register allocation) by
-  vg. llc runs without tail duplication and loop strength reduction, whose rewritten loops the
+  `hi-vg`. llc runs without tail duplication and loop strength reduction, whose rewritten loops the
   prover does not relate back. The object is then linked as it is, the manifest note added as an
-  object of its own. AArch64 code is lifted and proved the same way (`mclift_llvm_aarch64.go`),
-  and so is RISC-V code (`mclift_llvm_rv64.go`): compressed instructions are lifted as the
+  object of its own. AArch64 and RISC-V code are lifted and proved the same way (`crates/hi-encode/src/lift_llvm.rs`): compressed instructions are lifted as the
   instructions they expand to, auipc pairs as the addresses they form, `amoswap.d.aqrl` and
   `amoadd.d.aqrl` as atomic set and add, a load between `fence rw,rw` and `fence r,rw` as an
   atomic get, and an `lr.d`/`sc.d` compare-and-swap loop as one compare-and-swap; its runtime,

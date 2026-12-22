@@ -1,0 +1,19 @@
+[package]
+name = "hi-vg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dashmap.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-bv.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

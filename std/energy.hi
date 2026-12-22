@@ -27,3 +27,55 @@ module std::energy where
   structure Platform where
     cores : List Core
     samples : List Sample
+
+  // ---- Executable phase timing, power, and energy estimators ----
+
+  /// Execution time (µs, rounded up) of a phase taking `kilocycles` on core `c`.
+  total fn phaseTimeUs (kilocycles : Nat) (c : Core) : Nat
+    = if c.mhz = 0 then 0
+      else (let q = (kilocycles * 1000 + c.mhz - 1) / c.mhz in if q ≥ 0 then q else 0)
+
+  /// Estimated energy (µJ, rounded up) from power × time for a phase on core `c`.
+  total fn phaseEnergyUj (kilocycles : Nat) (c : Core) : Nat
+    = let us = phaseTimeUs kilocycles c in
+      let q = (c.milliwatts * us + 999) / 1000 in
+      if q ≥ 0 then q else 0
+
+  /// Sum of measured sample energies (µJ).
+  total fn totalSampleEnergy (ss : List Sample) : Nat
+    = match ss with
+      | Nil => 0
+      | Cons s rest => s.microjoules + totalSampleEnergy rest
+
+  /// Aggregate busy power (mW) across a list of cores.
+  total fn sumCorePowerMw (cs : List Core) : Nat
+    = match cs with
+      | Nil => 0
+      | Cons c rest => c.milliwatts + sumCorePowerMw rest
+
+  /// Maximum single-core busy power (mW) in a list of cores.
+  total fn maxCorePowerMw (cs : List Core) : Nat
+    = match cs with
+      | Nil => 0
+      | Cons c rest => let m = maxCorePowerMw rest in if c.milliwatts ≥ m then c.milliwatts else m
+
+  /// Peak clock frequency (MHz) across a list of cores.
+  total fn maxCoreMhz (cs : List Core) : Nat
+    = match cs with
+      | Nil => 0
+      | Cons c rest => let m = maxCoreMhz rest in if c.mhz ≥ m then c.mhz else m
+
+  /// Total platform busy power (mW) if all cores run simultaneously.
+  total fn totalPlatformPowerMw (p : Platform) : Nat = sumCorePowerMw p.cores
+
+  /// Whether a schedule latency meets the SLO bound (µs).
+  total fn meetsSlo (latencyUs : Nat) (sloUs : Nat) : Bool = latencyUs ≤ sloUs
+
+  // ---- Laws ----
+
+  theorem totalSampleEnergy_nil : totalSampleEnergy Nil = 0 := by { simp }
+  theorem totalSampleEnergy_append (a : List Sample) (b : List Sample) : totalSampleEnergy (append a b) = totalSampleEnergy a + totalSampleEnergy b := by { induction a }
+  theorem sumCorePowerMw_append (a : List Core) (b : List Core) : sumCorePowerMw (append a b) = sumCorePowerMw a + sumCorePowerMw b := by { induction a }
+  theorem maxCorePowerMw_le_sum (cs : List Core) : maxCorePowerMw cs ≤ sumCorePowerMw cs := by { induction cs }
+  theorem meetsSlo_refl (t : Nat) : meetsSlo t t = true := by { unfold meetsSlo }
+  theorem meetsSlo_zero (slo : Nat) : meetsSlo 0 slo = true := by { unfold meetsSlo }

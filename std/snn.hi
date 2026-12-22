@@ -2,6 +2,7 @@
 /// data, so the compiler checks, maps and lowers the network a program
 /// declares.
 module std::snn where
+  @[open] import std::bool
   @[open] import std::list
 
   /// A leaky integrate-and-fire neuron: each time step its potential v
@@ -35,3 +36,70 @@ module std::snn where
 
   /// `spiking net` declares the network the program runs (`snn<N, S, C>`).
   effect Neural { spiking : SNN -> Unit }
+
+  /// Next membrane potential before threshold reset: `dynamics v + inputCurrent`.
+  total fn neuronNextPotential (n : Neuron) (v : Int) (inputCurrent : Int) : Int
+    = n.dynamics v + inputCurrent
+
+  /// Whether neuron `n` at potential `v` fires under `inputCurrent`.
+  total fn neuronFires (n : Neuron) (v : Int) (inputCurrent : Int) : Bool
+    = neuronNextPotential n v inputCurrent ≥ n.threshold
+
+  /// Membrane potential after one LIF time step (resets to 0 on spike).
+  total fn neuronStepPotential (n : Neuron) (v : Int) (inputCurrent : Int) : Int
+    = if neuronFires n v inputCurrent then 0 else neuronNextPotential n v inputCurrent
+
+  /// Number of neurons in an SNN.
+  total fn snnNeuronCount (snn : SNN) : Nat = length snn.neurons
+
+  /// Number of synapses in an SNN.
+  total fn snnSynapseCount (snn : SNN) : Nat = length snn.synapses
+
+  /// Whether both endpoints of a synapse refer to valid neuron indices in `0 .. numNeurons - 1`.
+  total fn synapseInBounds (s : Synapse) (numNeurons : Nat) : Bool
+    = if s.pre < numNeurons then s.post < numNeurons else false
+
+  /// Whether every synapse in `syns` connects valid neuron indices.
+  total fn allSynapsesInBounds (syns : List Synapse) (numNeurons : Nat) : Bool
+    = match syns with
+      | Nil => true
+      | Cons s rest => if synapseInBounds s numNeurons then allSynapsesInBounds rest numNeurons else false
+
+  /// Absolute magnitude of a synapse weight.
+  total fn synapseAbsWeight (s : Synapse) : Nat
+    = if s.weight ≥ 0 then s.weight else 0 - s.weight
+
+  /// Total L1 synaptic weight across a list of synapses.
+  total fn totalAbsSynapseWeight (syns : List Synapse) : Nat
+    = match syns with
+      | Nil => 0
+      | Cons s rest => synapseAbsWeight s + totalAbsSynapseWeight rest
+
+  /// Maximum axonal delay (in steps) across a list of synapses.
+  total fn maxSynapseDelay (syns : List Synapse) : Nat
+    = match syns with
+      | Nil => 0
+      | Cons s rest =>
+        let m = maxSynapseDelay rest in
+        if s.delay ≥ m then s.delay else m
+
+  /// Total external stimulus current injected into `neuronIdx` at time step `t`.
+  total fn stimulusCurrentAt (stims : List Stimulus) (neuronIdx : Nat) (t : Nat) : Int
+    = match stims with
+      | Nil => 0
+      | Cons st rest =>
+        let cur = if st.neuron = neuronIdx then (if st.step = t then st.current else 0) else 0 in
+        cur + stimulusCurrentAt rest neuronIdx t
+
+  /// Number of outgoing synapses (fan-out) from neuron `preIdx`.
+  total fn fanOutCount (syns : List Synapse) (preIdx : Nat) : Nat
+    = match syns with
+      | Nil => 0
+      | Cons s rest => (if s.pre = preIdx then 1 else 0) + fanOutCount rest preIdx
+
+  theorem neuron_fires_resets (n : Neuron) (v : Int) (cur : Int) (h : {p : Prop | neuronFires n v cur = true}) : neuronStepPotential n v cur = 0 := by { unfold neuronStepPotential }
+  theorem total_abs_weight_nil : totalAbsSynapseWeight Nil = 0 := by { simp }
+  theorem total_abs_weight_append (a : List Synapse) (b : List Synapse) : totalAbsSynapseWeight (append a b) = totalAbsSynapseWeight a + totalAbsSynapseWeight b := by { induction a }
+  theorem all_synapses_in_bounds_append (a : List Synapse) (b : List Synapse) (n : Nat) : allSynapsesInBounds (append a b) n = andb (allSynapsesInBounds a n) (allSynapsesInBounds b n) := by { induction a }
+  theorem fan_out_le_synapses (syns : List Synapse) (preIdx : Nat) : fanOutCount syns preIdx ≤ length syns := by { induction syns }
+  theorem stimulus_current_nil (n : Nat) (t : Nat) : stimulusCurrentAt Nil n t = 0 := by { simp }

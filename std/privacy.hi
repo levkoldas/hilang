@@ -18,3 +18,86 @@ module std::privacy where
     records : List Int
     releases : List Release
     epsilon : Nat
+
+  /// Exact L1 distance |a - b| between two integer query outputs.
+  total fn absDiffInt (a : Int) (b : Int) : Nat
+    = if a ≥ b then a - b else b - a
+
+  /// Total privacy loss ε under sequential composition of releases (in thousandths).
+  total fn totalEpsilon (rs : List Release) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest => r.epsilon + totalEpsilon rest
+
+  /// Maximum single-release ε (privacy loss under parallel composition on disjoint partitions).
+  total fn maxEpsilon (rs : List Release) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest =>
+        let m = maxEpsilon rest in
+        if r.epsilon ≥ m then r.epsilon else m
+
+  /// Maximum declared L1 sensitivity across a list of releases.
+  total fn maxSensitivity (rs : List Release) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest =>
+        let m = maxSensitivity rest in
+        if r.sensitivity ≥ m then r.sensitivity else m
+
+  /// Whether the sequential composition of releases stays within the budget's ε.
+  total fn budgetWithinLimit (b : Budget) : Bool
+    = totalEpsilon b.releases ≤ b.epsilon
+
+  /// Remaining privacy budget given spent ε and limit ε (0 if exceeded).
+  total fn remainingBudget (spent : Nat) (limit : Nat) : Nat
+    = if spent ≤ limit then limit - spent else 0
+
+  /// Remaining privacy budget ε for a `Budget` (in thousandths; 0 if exhausted or exceeded).
+  total fn remainingEpsilon (b : Budget) : Nat
+    = remainingBudget (totalEpsilon b.releases) b.epsilon
+
+  /// Form a leave-one-out neighboring dataset by dropping record `idx`.
+  total fn removeRecordAt (xs : List Int) (idx : Nat) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons x rest => if idx = 0 then rest else Cons x (removeRecordAt rest (idx - 1))
+
+  /// Check whether a release's declared sensitivity bounds removing record `idx`.
+  total fn sensitivityHoldsAt (r : Release) (xs : List Int) (idx : Nat) : Bool
+    = absDiffInt (r.query xs) (r.query (removeRecordAt xs idx)) ≤ r.sensitivity
+
+  /// Check leave-one-out sensitivity for indices `i .. i + rem - 1`.
+  total fn checkSensitivityRange (r : Release) (xs : List Int) (i : Nat) (rem : Nat) : Bool
+    decreases rem
+    = if rem = 0 then true
+      else if sensitivityHoldsAt r xs i then checkSensitivityRange r xs (i + 1) (rem - 1)
+      else false
+
+  /// Check whether a release's declared L1 sensitivity holds for every record removal in `xs`.
+  total fn sensitivityHoldsOnDataset (r : Release) (xs : List Int) : Bool
+    = checkSensitivityRange r xs 0 (length xs)
+
+  /// Check whether every release in `rs` satisfies its declared L1 sensitivity on `xs`.
+  total fn allReleasesHoldOn (rs : List Release) (xs : List Int) : Bool
+    = match rs with
+      | Nil => true
+      | Cons r rest => if sensitivityHoldsOnDataset r xs then allReleasesHoldOn rest xs else false
+
+  /// Check whether all releases in a budget satisfy their declared L1 sensitivities on `b.records`.
+  total fn allSensitivitiesHold (b : Budget) : Bool
+    = allReleasesHoldOn b.releases b.records
+
+  /// Laplace noise scale parameter Δf / ε expressed in thousandths (0 when ε = 0).
+  total fn laplaceScalePermille (r : Release) : Nat
+    = if r.epsilon = 0 then 0
+      else
+        let q = (r.sensitivity * 1000000) / r.epsilon in
+        if q < 0 then 0 else q
+
+  theorem total_epsilon_nil : totalEpsilon Nil = 0 := by { simp }
+  theorem total_epsilon_append (a : List Release) (b : List Release) : totalEpsilon (append a b) = totalEpsilon a + totalEpsilon b := by { induction a }
+  theorem max_epsilon_le_total (rs : List Release) : maxEpsilon rs ≤ totalEpsilon rs := by { induction rs }
+  theorem abs_diff_self (a : Int) : absDiffInt a a = 0 := by { unfold absDiffInt }
+  theorem abs_diff_symm (a : Int) (b : Int) : absDiffInt a b = absDiffInt b a := by { unfold absDiffInt }
+  theorem remaining_plus_spent (spent : Nat) (limit : Nat) (h : {p : Prop | spent ≤ limit}) : remainingBudget spent limit + spent = limit := by { unfold remainingBudget }

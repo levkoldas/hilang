@@ -1,0 +1,122 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hi-base",
+    "crates/hi-hash",
+    "crates/hi-presburger",
+    "crates/hi-bv",
+    "crates/hi-solver",
+    "crates/hi-syntax",
+    "crates/hi-kernel",
+    "crates/hi-vg",
+    "crates/hi-query",
+    "crates/hi-cert",
+    "crates/hi-core",
+    "crates/hi-mir",
+    "crates/hi-manifest",
+    "crates/hi-encode",
+    "crates/hi-codegen",
+    "crates/hi-domains",
+    "crates/hi-emu",
+    "crates/hi-build",
+    "crates/hi-compiler",
+    "crates/hi-lsp",
+    "crates/hi-dap",
+    "crates/hi-verify",
+    "crates/hi-cli",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal crates
+hi-base = { path = "crates/hi-base" }
+hi-hash = { path = "crates/hi-hash" }
+hi-presburger = { path = "crates/hi-presburger" }
+hi-bv = { path = "crates/hi-bv" }
+hi-solver = { path = "crates/hi-solver" }
+hi-syntax = { path = "crates/hi-syntax" }
+hi-kernel = { path = "crates/hi-kernel" }
+hi-vg = { path = "crates/hi-vg" }
+hi-query = { path = "crates/hi-query" }
+hi-cert = { path = "crates/hi-cert" }
+hi-core = { path = "crates/hi-core" }
+hi-mir = { path = "crates/hi-mir" }
+hi-manifest = { path = "crates/hi-manifest" }
+hi-encode = { path = "crates/hi-encode" }
+hi-codegen = { path = "crates/hi-codegen" }
+hi-domains = { path = "crates/hi-domains" }
+hi-emu = { path = "crates/hi-emu" }
+hi-build = { path = "crates/hi-build" }
+hi-compiler = { path = "crates/hi-compiler" }
+hi-lsp = { path = "crates/hi-lsp" }
+hi-dap = { path = "crates/hi-dap" }
+hi-verify = { path = "crates/hi-verify" }
+
+# Core data structures & parallelism
+bitflags = "2"
+dashmap = "6"
+fixedbitset = "0.5"
+foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
+index_vec = "0.1"
+lasso = { version = "0.7", features = ["multi-threaded", "serialize"] }
+mimalloc = "0.1"
+parking_lot = "0.12"
+rayon = "1.12"
+smallvec = { version = "1.15", features = ["union", "const_generics", "serde"] }
+
+# Hashing, serialization & compression
+blake2b_simd = "1.0"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+zstd = "0.13"
+
+# Parsing, Unicode & BigInt
+dashu-int = "0.6"
+unicode-normalization = "0.1"
+
+# Binary formats, ISA decoders & DWARF
+disarm64 = "0.2"
+gimli = "0.33"
+iced-x86 = "1.22"
+object = { version = "0.41", features = ["read", "write"] }
+riscv-decode = "0.2"
+wasm-encoder = "0.244"
+wasmparser = "0.244"
+
+# Tooling, CLI, LSP, DAP, Build
+include_dir = "0.7"
+lsp-server = "0.7"
+lsp-types = "0.97"
+nix = { version = "0.30", features = ["process", "ptrace", "sched", "mount", "user", "signal", "fs"] }
+prost = "0.14"
+starlark = "0.14"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process"] }
+tonic = "0.14"
+
+# Testing
+proptest = "1.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+panic = "abort"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"

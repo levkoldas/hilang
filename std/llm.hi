@@ -76,3 +76,68 @@ module std::llm where
     template : Template -> Unit;
     fill : String -> List Arg -> Unit
   }
+
+  // ---- Executable schema validation, guard checking, and cost estimators ----
+
+  /// Whether a single field kind admits at least one valid value.
+  total fn fieldKindSatisfiable (k : FieldKind) : Bool
+    = match k with
+      | Bounded lo hi => lo ≤ hi
+      | Choice cs => length cs > 0
+      | Text n => n ≥ 0
+      | AnyText => true
+
+  /// Whether every field in a schema is individually satisfiable.
+  total fn allFieldsSatisfiable (fs : List SchemaField) : Bool
+    = match fs with
+      | Nil => true
+      | Cons f rest => if fieldKindSatisfiable f.kind then allFieldsSatisfiable rest else false
+
+  /// Whether a schema's fields are structurally satisfiable.
+  total fn schemaFieldsValid (s : Schema) : Bool = allFieldsSatisfiable s.fields
+
+  /// Evaluate a difference-constraint relation on two integer values.
+  total fn relationHolds (rel : Relation) (lhs : Int) (rhs : Int) : Bool
+    = match rel with
+      | Below => lhs < rhs
+      | AtMost => lhs ≤ rhs
+      | Equal => lhs = rhs
+
+  /// Whether a single action guard permits a model proposal.
+  total fn guardAllows (g : Guard) (pr : Proposal) : Bool
+    = if string_eq g.verb pr.verb then pr.amount ≤ g.limit else false
+
+  /// Whether at least one guard in a shield list permits a model proposal.
+  total fn anyGuardAllows (gs : List Guard) (pr : Proposal) : Bool
+    = match gs with
+      | Nil => false
+      | Cons g rest => if guardAllows g pr then true else anyGuardAllows rest pr
+
+  /// Number of typed holes (TextHole or IntHole) in a prompt template.
+  total fn templateHoleCount (ps : List Part) : Nat
+    = match ps with
+      | Nil => 0
+      | Cons p rest => (match p with
+                        | Say txt => 0
+                        | TextHole nm => 1
+                        | IntHole nm => 1) + templateHoleCount rest
+
+  /// Argument name carried by a template fill argument.
+  total fn argName (a : Arg) : String
+    = match a with
+      | TextArg nm v => nm
+      | IntArg nm v => nm
+
+  /// Estimated inference cost in micro-dollars for `tokens` at `pricePerThousand` µ$/1k tokens.
+  total fn estimateCostMicroDollars (tokens : Nat) (pricePerThousand : Nat) : Nat
+    = let q = (tokens * pricePerThousand) / 1000 in if q ≥ 0 then q else 0
+
+  // ---- Laws ----
+
+  theorem relationHolds_atMost_refl (x : Int) : relationHolds AtMost x x = true := by { unfold relationHolds }
+  theorem relationHolds_equal_refl (x : Int) : relationHolds Equal x x = true := by { unfold relationHolds }
+  theorem relationHolds_below_irrefl (x : Int) : relationHolds Below x x = false := by { unfold relationHolds }
+  theorem allFieldsSatisfiable_nil : allFieldsSatisfiable Nil = true := by { simp }
+  theorem anyGuardAllows_nil (pr : Proposal) : anyGuardAllows Nil pr = false := by { simp }
+  theorem templateHoleCount_le_length (ps : List Part) : templateHoleCount ps ≤ length ps := by { induction ps }
+  theorem templateHoleCount_append (a : List Part) (b : List Part) : templateHoleCount (append a b) = templateHoleCount a + templateHoleCount b := by { induction a }

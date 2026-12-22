@@ -1,0 +1,28 @@
+[package]
+name = "hi-domains"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-cert.workspace = true
+hi-codegen.workspace = true
+hi-core.workspace = true
+hi-encode.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+hi-mir.workspace = true
+hi-presburger.workspace = true
+hi-query.workspace = true
+hi-syntax.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

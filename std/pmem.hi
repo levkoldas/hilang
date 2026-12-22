@@ -7,6 +7,7 @@
 /// crash between any two operations, every persistent state the cache can
 /// leave, after `recover`, must satisfy `invariant`.
 module std::pmem where
+  @[open] import std::bool
   @[open] import std::list
 
   effect Pmem { store : Nat -> Int -> (); flush : Nat -> (); fence : () -> () }
@@ -15,3 +16,51 @@ module std::pmem where
     initial : List Int
     recover : List Int -> List Int
     invariant : List Int -> Bool
+
+  /// Read word cell `idx` from a persistent memory image (0 if out of bounds).
+  total fn pmemReadCell (mem : List Int) (idx : Nat) : Int
+    = match mem with
+      | Nil => 0
+      | Cons v rest => if idx = 0 then v else pmemReadCell rest (idx - 1)
+
+  /// Update word cell `idx` in a persistent memory image (no-op if out of bounds).
+  total fn pmemWriteCell (mem : List Int) (idx : Nat) (val : Int) : List Int
+    = match mem with
+      | Nil => Nil
+      | Cons v rest => if idx = 0 then Cons val rest else Cons v (pmemWriteCell rest (idx - 1) val)
+
+  /// Number of persistent word cells in a region.
+  total fn pmemRegionSize (mem : List Int) : Nat = length mem
+
+  /// Exact cell-by-cell equality of two persistent memory images.
+  total fn pmemCellsEqual (a : List Int) (b : List Int) : Bool
+    = match a with
+      | Nil => (match b with | Nil => true | Cons y ys => false)
+      | Cons x xs => (match b with | Nil => false | Cons y ys => if x = y then pmemCellsEqual xs ys else false)
+
+  /// Whether a crash image `img` satisfies the invariant after running `r.recover`.
+  total fn pmemCrashStateSafe (r : Recovery) (img : List Int) : Bool
+    = r.invariant (r.recover img)
+
+  /// Whether the initial persistent memory state is crash-consistent.
+  total fn pmemInitialSafe (r : Recovery) : Bool
+    = pmemCrashStateSafe r r.initial
+
+  /// Whether every crash image in `imgs` recovers to an invariant-satisfying image.
+  total fn pmemAllCrashStatesSafe (r : Recovery) (imgs : List (List Int)) : Bool
+    = match imgs with
+      | Nil => true
+      | Cons st rest => if pmemCrashStateSafe r st then pmemAllCrashStatesSafe r rest else false
+
+  /// Whether running recovery twice yields the same image as running it once on `img`
+  /// (idempotence under crash-during-recovery).
+  total fn pmemRecoveryIdempotentOn (r : Recovery) (img : List Int) : Bool
+    = pmemCellsEqual (r.recover (r.recover img)) (r.recover img)
+
+  theorem pmem_write_nil (idx : Nat) (val : Int) : pmemWriteCell Nil idx val = Nil := by { simp }
+  theorem pmem_read_nil (idx : Nat) : pmemReadCell Nil idx = 0 := by { simp }
+  theorem pmem_write_zero_preserves_length (mem : List Int) (val : Int) : length (pmemWriteCell mem 0 val) = length mem := by { cases mem }
+  theorem pmem_read_after_write_zero (x : Int) (xs : List Int) (val : Int) : pmemReadCell (pmemWriteCell (Cons x xs) 0 val) 0 = val := by { simp }
+  theorem pmem_cells_equal_refl (mem : List Int) : pmemCellsEqual mem mem = true := by { induction mem }
+  theorem pmem_all_safe_nil (r : Recovery) : pmemAllCrashStatesSafe r Nil = true := by { simp }
+  theorem pmem_all_safe_append (r : Recovery) (a : List (List Int)) (b : List (List Int)) : pmemAllCrashStatesSafe r (append a b) = andb (pmemAllCrashStatesSafe r a) (pmemAllCrashStatesSafe r b) := by { induction a }

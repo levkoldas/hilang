@@ -1,0 +1,26 @@
+[package]
+name = "hi-manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake2b_simd.workspace = true
+hex.workspace = true
+hi-base.workspace = true
+hi-cert.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+object.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasmparser.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+wasm-encoder.workspace = true
+
+[lints]
+workspace = true

@@ -61,3 +61,72 @@ module std::edge where
     service : Service -> Unit;
     replicate : Replication -> Unit
   }
+
+  // ---- Executable topology, placement capacity, and replication analyzers ----
+
+  /// Numeric rank of a tier (Device = 0, Fog = 1, Cloud = 2).
+  total fn tierRank (t : Tier) : Nat
+    = match t with
+      | Device => 0
+      | Fog => 1
+      | Cloud => 2
+
+  /// Structural equality on tiers.
+  total fn tierEq (a : Tier) (b : Tier) : Bool = tierRank a = tierRank b
+
+  /// Aggregate compute capacity across a list of nodes.
+  total fn totalCapacity (ns : List Node) : Nat
+    = match ns with
+      | Nil => 0
+      | Cons n rest => n.capacity + totalCapacity rest
+
+  /// Aggregate power consumption (mW) across a list of nodes.
+  total fn totalPowerMw (ns : List Node) : Nat
+    = match ns with
+      | Nil => 0
+      | Cons n rest => n.milliwatts + totalPowerMw rest
+
+  /// Aggregate work (operations) across a list of services.
+  total fn totalServiceOps (ss : List Service) : Nat
+    = match ss with
+      | Nil => 0
+      | Cons s rest => s.ops + totalServiceOps rest
+
+  /// Number of nodes residing on the specified tier.
+  total fn countTierNodes (target : Tier) (ns : List Node) : Nat
+    = match ns with
+      | Nil => 0
+      | Cons n rest => (if tierEq target n.tier then 1 else 0) + countTierNodes target rest
+
+  /// Number of services requiring a standby shadow replica.
+  total fn countShadowServices (ss : List Service) : Nat
+    = match ss with
+      | Nil => 0
+      | Cons s rest => (if s.shadow then 1 else 0) + countShadowServices rest
+
+  /// Execution time (µs, rounded up) for a workload on a node of speed opsPerUs.
+  total fn execTimeUs (ops : Nat) (opsPerUs : Nat) : Nat
+    = if opsPerUs = 0 then 0
+      else (let q = (ops + opsPerUs - 1) / opsPerUs in if q ≥ 0 then q else 0)
+
+  /// Whether total topology capacity covers total service workload.
+  total fn capacitySufficient (topo : Topology) (ss : List Service) : Bool
+    = totalServiceOps ss ≤ totalCapacity topo.nodes
+
+  /// Number of failover events in a replication history.
+  total fn countFailovers (rs : List Replication) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest => (match r with
+                        | Commit svc seq => 0
+                        | Sync svc seq => 0
+                        | Failover svc => 1) + countFailovers rest
+
+  // ---- Laws ----
+
+  theorem tierEq_refl (t : Tier) : tierEq t t = true := by { cases t; simp }
+  theorem tierEq_symm (a : Tier) (b : Tier) : tierEq a b = tierEq b a := by { cases a; cases b; simp }
+  theorem totalCapacity_append (a : List Node) (b : List Node) : totalCapacity (append a b) = totalCapacity a + totalCapacity b := by { induction a }
+  theorem totalPowerMw_append (a : List Node) (b : List Node) : totalPowerMw (append a b) = totalPowerMw a + totalPowerMw b := by { induction a }
+  theorem countShadowServices_le_length (ss : List Service) : countShadowServices ss ≤ length ss := by { induction ss }
+  theorem countFailovers_le_length (rs : List Replication) : countFailovers rs ≤ length rs := by { induction rs }

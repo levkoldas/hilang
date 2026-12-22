@@ -94,22 +94,23 @@ module std::string where
   total fn isValidUtf8 (s : String) : Bool = validFrom s 0
 
   /// Left fold over the scalar values of s from byte i on (lossy).
-  partial fn foldCharsFrom (f : b -> Char -> b) (z : b) (s : String) (i : Nat) : b
+  total fn foldCharsFrom (f : b -> Char -> b) (z : b) (s : String) (i : Nat) : b
+    decreases string_len s - i
     = if i ≥ string_len s then z
       else (match decodeLossy s i with
-            | Decoded c j => foldCharsFrom f (f z c) s j)
+            | Decoded c j => if j > i then foldCharsFrom f (f z c) s j else z)
 
   /// Left fold over the scalar values of s: f (… (f z c₁) …) cₙ.
-  partial fn foldChars (f : b -> Char -> b) (z : b) (s : String) : b = foldCharsFrom f z s 0
+  total fn foldChars (f : b -> Char -> b) (z : b) (s : String) : b = foldCharsFrom f z s 0
 
   total fn snocChar (acc : List Char) (c : Char) : List Char = Cons c acc
   total fn countOne (n : Int) (c : Char) : Int = n + 1
 
   /// The scalar values of s, in order.
-  partial fn chars (s : String) : List Char = reverse (foldChars snocChar Nil s)
+  total fn chars (s : String) : List Char = reverse (foldChars snocChar Nil s)
 
   /// The number of scalar values of s.
-  partial fn charCount (s : String) : Int = foldChars countOne 0 s
+  total fn charCount (s : String) : Int = foldChars countOne 0 s
 
   // ---- Builder ----
 
@@ -298,18 +299,21 @@ module std::string where
             chompAll (split "\n" body))
 
   /// The byte index where the leading white space of s ends.
-  partial fn whiteEnd (s : String) (i : Nat) : Nat
+  total fn whiteEnd (s : String) (i : Nat) : Nat
+    decreases string_len s - i
     = if i ≥ string_len s then i
       else (match decodeLossy s i with
-            | Decoded c j => if chr::isWhitespace c then whiteEnd s j else i)
+            | Decoded c j => if chr::isWhitespace c then (if j > i then whiteEnd s j else i) else i)
 
   /// The byte index where s's text before byte i ends when the white
   /// space before i is dropped.
-  partial fn whiteStart (s : String) (i : Nat) : Nat
+  total fn whiteStart (s : String) (i : Nat) : Nat
+    decreases i
     = if i = 0 then 0
-      else (let k = charStart s (i - 1) in
-            match decodeLossy s k with
-            | Decoded c j => if chr::isWhitespace c then whiteStart s k else i)
+      else (match Some (charStart s (i - 1)) with
+            | None => i
+            | Some k => (match decodeLossy s k with
+                         | Decoded c j => if chr::isWhitespace c then (if k < i then whiteStart s k else i) else i))
 
   /// The start of the encoding that byte i of s belongs to.
   total fn charStart (s : String) (i : Nat) : Nat
@@ -318,13 +322,13 @@ module std::string where
       else (let b = string_byte s i in if b < 128 then i else if b > 191 then i else charStart s (i - 1))
 
   /// s without leading white space (Unicode White_Space).
-  partial fn trimStart (s : String) : String = string_slice s (whiteEnd s 0) (string_len s)
+  total fn trimStart (s : String) : String ! {alloc} = string_slice s (whiteEnd s 0) (string_len s)
 
   /// s without trailing white space.
-  partial fn trimEnd (s : String) : String = string_slice s 0 (whiteStart s (string_len s))
+  total fn trimEnd (s : String) : String ! {alloc} = string_slice s 0 (whiteStart s (string_len s))
 
   /// s without leading and trailing white space.
-  partial fn trim (s : String) : String = trimEnd (trimStart s)
+  total fn trim (s : String) : String ! {alloc} = trimEnd (trimStart s)
 
   /// b with the pieces of xs added, sep between consecutive ones.
   total fn addJoined (1 b : Builder) (sep : String) (xs : List String) : Builder ! {alloc}

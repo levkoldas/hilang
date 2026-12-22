@@ -63,19 +63,19 @@ module std::task where
 
   /// Runs t, a part of the body scope of the scope whose token is tok
   /// (failure budget b).
-  partial fn runNode (tok : Shared) (b : Nat) (scope : Live) (t : Live) : Int
+  total fn runNode (tok : Shared) (b : Nat) (scope : Live) (t : Live) : Int
     = match t with
       | LWork f a => settle tok b scope (f tok a)
       | LPar l r => (let th = spawn (fn (x : Int) => runNode tok b scope l) 0 in let rr = runNode tok b scope r in let rl = join th in nonneg rl + nonneg rr)
-      | LScope inner budget x body => settle tok b scope (runScope inner budget x body)
+      | LScope inner budget x body => settle tok b scope (let u = atomic_set inner 2 x in let r = runNode inner budget body body in (if cancelled inner then 0 - 1 else nonneg r))
 
   /// Runs the scope whose token is tok (budget b, local x) over body.
-  partial fn runScope (tok : Shared) (b : Nat) (x : Int) (body : Live) : Int
+  total fn runScope (tok : Shared) (b : Nat) (x : Int) (body : Live) : Int
     = let u = atomic_set tok 2 x in let r = runNode tok b body body in (if cancelled tok then 0 - 1 else nonneg r)
 
   /// The result of a task tree. A tree that is not a scope runs in a scope
   /// that tolerates every failure.
-  partial fn run (t : Tree) : Int
+  total fn run (t : Tree) : Int
     = match t with
       | Scope p b x body => runScope (shared_new 3) b x (live body)
       | Work p f a => runScope (shared_new 3) 4611686018427387904 0 (live t)

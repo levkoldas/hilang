@@ -1,0 +1,29 @@
+[package]
+name = "hi-dap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gimli.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-compiler.workspace = true
+hi-core.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+hi-manifest.workspace = true
+hi-mir.workspace = true
+hi-syntax.workspace = true
+nix.workspace = true
+object.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

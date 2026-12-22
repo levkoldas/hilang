@@ -1,0 +1,21 @@
+[package]
+name = "hi-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake2b_simd.workspace = true
+dashmap.workspace = true
+hi-base.workspace = true
+hi-hash.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

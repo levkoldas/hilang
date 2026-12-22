@@ -10,6 +10,7 @@
 /// reachable state, and the whole switch correct, and compiles the
 /// pipeline to P4₁₆ for the v1model architecture (`--emit p4`).
 module std::p4 where
+  @[open] import std::bool
   @[open] import std::list
 
   /// Where a parser state goes.
@@ -89,3 +90,113 @@ module std::p4 where
     recirculations : Nat
 
   effect P4 { install : Pipeline -> Unit }
+
+  /// Whether a parser transition target terminates parsing (Accept or Reject).
+  total fn isTerminalNext (n : Next) : Bool
+    = match n with
+      | Goto s => false
+      | Accept => true
+      | Reject => true
+
+  /// Evaluate a parser state's transition table against extracted field value `v`.
+  total fn selectTransition (ts : List Transition) (fallback : Next) (v : Int) : Next
+    = match ts with
+      | Nil => fallback
+      | Cons t rest => if t.value = v then t.next else selectTransition rest fallback v
+
+  /// Look up a parser state by name.
+  total fn findParserState (states : List ParserState) (name : String) : Option ParserState
+    = match states with
+      | Nil => None
+      | Cons st rest => if string_eq st.name name then Some st else findParserState rest name
+
+  /// Number of states in a parser.
+  total fn parserStateCount (p : Parser) : Nat = length p.states
+
+  /// Exact-match lookup on a table's entries, falling back to `otherwise`.
+  total fn tableLookup (entries : List Entry) (otherwise : String) (key : Int) : String
+    = match entries with
+      | Nil => otherwise
+      | Cons e rest => if e.key = key then e.action else tableLookup rest otherwise key
+
+  /// Look up an action definition by name.
+  total fn findAction (actions : List Action) (name : String) : Option Action
+    = match actions with
+      | Nil => None
+      | Cons act rest => if string_eq act.name name then Some act else findAction rest name
+
+  /// Look up a register definition by name.
+  total fn findRegister (regs : List Register) (name : String) : Option Register
+    = match regs with
+      | Nil => None
+      | Cons reg rest => if string_eq reg.name name then Some reg else findRegister rest name
+
+  /// Whether a single primitive is `Drop`.
+  total fn primitiveIsDrop (p : Primitive) : Bool
+    = match p with
+      | Drop => true
+      | SetField f v => false
+      | Forward port => false
+      | Count r => false
+      | Recirculate => false
+      | NoOp => false
+
+  /// Whether an action body contains a Drop primitive.
+  total fn actionDrops (body : List Primitive) : Bool
+    = match body with
+      | Nil => false
+      | Cons p rest => if primitiveIsDrop p then true else actionDrops rest
+
+  /// Whether an action body requests packet recirculation.
+  total fn actionRecirculates (body : List Primitive) : Bool
+    = match body with
+      | Nil => false
+      | Cons p rest =>
+        match p with
+        | Recirculate => true
+        | SetField f v => actionRecirculates rest
+        | Forward port => actionRecirculates rest
+        | Drop => actionRecirculates rest
+        | Count r => actionRecirculates rest
+        | NoOp => actionRecirculates rest
+
+  /// Execute an action's forwarding/drop primitives starting from decision `cur`.
+  total fn actionDecision (body : List Primitive) (cur : Decision) : Decision
+    = match body with
+      | Nil => cur
+      | Cons p rest =>
+        match p with
+        | Drop => actionDecision rest Dropped
+        | Forward port => actionDecision rest (ForwardedTo port)
+        | SetField f v => actionDecision rest cur
+        | Count r => actionDecision rest cur
+        | Recirculate => actionDecision rest cur
+        | NoOp => actionDecision rest cur
+
+  /// Decidable equality on packet forwarding decisions.
+  total fn decisionMatches (a : Decision) (b : Decision) : Bool
+    = match a with
+      | Dropped =>
+        match b with
+        | Dropped => true
+        | ForwardedTo p => false
+      | ForwardedTo p =>
+        match b with
+        | Dropped => false
+        | ForwardedTo q => p = q
+
+  /// Sum of packet limits across all registers.
+  total fn totalRegisterLimit (regs : List Register) : Nat
+    = match regs with
+      | Nil => 0
+      | Cons r rest => r.limit + totalRegisterLimit rest
+
+  /// Number of match-action tables in a pipeline.
+  total fn pipelineTableCount (p : Pipeline) : Nat = length p.tables
+
+  theorem select_transition_nil (fallback : Next) (v : Int) : selectTransition Nil fallback v = fallback := by { simp }
+  theorem table_lookup_nil (otherwise : String) (key : Int) : tableLookup Nil otherwise key = otherwise := by { simp }
+  theorem decision_matches_refl (d : Decision) : decisionMatches d d = true := by { cases d }
+  theorem decision_matches_symm (a : Decision) (b : Decision) : decisionMatches a b = decisionMatches b a := by { cases a; cases b }
+  theorem total_register_limit_append (xs : List Register) (ys : List Register) : totalRegisterLimit (append xs ys) = totalRegisterLimit xs + totalRegisterLimit ys := by { induction xs }
+  theorem action_drops_append (a : List Primitive) (b : List Primitive) : actionDrops (append a b) = orb (actionDrops a) (actionDrops b) := by { induction a }

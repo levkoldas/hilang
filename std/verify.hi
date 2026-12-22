@@ -12,11 +12,26 @@ module std::verify where
   @[law] theorem sub_self (x : Int) : x - x = 0 := by { omega }
   @[law] theorem mul_two (x : Int) : x * 2 = x + x := by { omega }
   @[law] theorem add_sub_cancel (x : Int) (y : Int) : (x + y) - y = x := by { omega }
+  @[law] theorem add_comm (x : Int) (y : Int) : x + y = y + x := by { omega }
+  @[law] theorem mul_comm (x : Int) (y : Int) : x * y = y * x := by { omega }
+  @[law] theorem zero_mul (x : Int) : 0 * x = 0 := by { omega }
+  @[law] theorem add_assoc (x : Int) (y : Int) (z : Int) : (x + y) + z = x + (y + z) := by { omega }
+  @[law] theorem mul_assoc (x : Int) (y : Int) (z : Int) : (x * y) * z = x * (y * z) := by { omega }
+  @[law] theorem mul_distrib_left (x : Int) (y : Int) (z : Int) : x * (y + z) = x * y + x * z := by { omega }
+  @[law] theorem mul_distrib_right (x : Int) (y : Int) (z : Int) : (x + y) * z = x * z + y * z := by { omega }
+  @[law] theorem sub_add_cancel (x : Int) (y : Int) : (x - y) + y = x := by { omega }
+  @[law] theorem neg_neg (x : Int) : 0 - (0 - x) = x := by { omega }
+  @[law] theorem neg_add (x : Int) (y : Int) : 0 - (x + y) = (0 - x) + (0 - y) := by { omega }
 
   // Lemmas for proofs: monotonicity and cancellation over the integers.
   lemma add_le_add (a : Int) (b : Int) (c : Int) (h : {p : Prop | a ≤ b}) : a + c ≤ b + c := by { omega }
+  lemma add_lt_add (a : Int) (b : Int) (c : Int) (h : {p : Prop | a < b}) : a + c < b + c := by { omega }
   lemma le_of_lt (a : Int) (b : Int) (h : {p : Prop | a < b}) : a ≤ b := by { omega }
   lemma lt_succ (a : Int) : a < a + 1 := by { omega }
   lemma le_antisymm (a : Int) (b : Int) (h1 : {p : Prop | a ≤ b}) (h2 : {p : Prop | b ≤ a}) : a = b := by { omega }
+  lemma trans_le (a : Int) (b : Int) (c : Int) (h1 : {p : Prop | a ≤ b}) (h2 : {p : Prop | b ≤ c}) : a ≤ c := by { omega }
+  lemma lt_of_lt_of_le (a : Int) (b : Int) (c : Int) (h1 : {p : Prop | a < b}) (h2 : {p : Prop | b ≤ c}) : a < c := by { omega }
+  lemma lt_of_le_of_lt (a : Int) (b : Int) (c : Int) (h1 : {p : Prop | a ≤ b}) (h2 : {p : Prop | b < c}) : a < c := by { omega }
   lemma double_nonneg (a : Nat) : a + a ≥ 0 := by { omega }
+  lemma mul_nonneg (a : Nat) (b : Nat) : a * b ≥ 0 := by { induction a }
   lemma square_nonneg (a : Int) : a * a ≥ 0 := by { cegis }

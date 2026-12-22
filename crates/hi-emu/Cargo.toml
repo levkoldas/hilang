@@ -1,0 +1,20 @@
+[package]
+name = "hi-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-codegen.workspace = true
+hi-hash.workspace = true
+iced-x86.workspace = true
+object.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hi-mir.workspace = true
+
+[lints]
+workspace = true

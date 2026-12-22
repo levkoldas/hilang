@@ -28,3 +28,60 @@ module std::debuginfo where
     step : String -> Unit;
     expect : SourceLoc -> Unit
   }
+
+  // ---- Executable source-location and stepping-quality helpers ----
+
+  /// Whether two source locations refer to the same file.
+  total fn sameFile (a : SourceLoc) (b : SourceLoc) : Bool = string_eq a.file b.file
+
+  /// Whether two source locations refer to the exact same file and line.
+  total fn sameSourceLoc (a : SourceLoc) (b : SourceLoc) : Bool
+    = if string_eq a.file b.file then a.line = b.line else false
+
+  /// Absolute line distance between two source locations.
+  total fn lineDistance (a : SourceLoc) (b : SourceLoc) : Nat
+    = if a.line ≥ b.line then a.line - b.line else b.line - a.line
+
+  /// Whether a source location has a non-empty file name and a 1-based line number.
+  total fn locValid (l : SourceLoc) : Bool
+    = if string_len l.file > 0 then l.line > 0 else false
+
+  /// Shift a source location forward by delta lines.
+  total fn shiftLine (l : SourceLoc) (delta : Nat) : SourceLoc
+    = { file := l.file, line := l.line + delta }
+
+  /// Count how many locations in a list belong to the given file.
+  total fn countInFile (file : String) (locs : List SourceLoc) : Nat
+    = match locs with
+      | Nil => 0
+      | Cons l rest => (if string_eq file l.file then 1 else 0) + countInFile file rest
+
+  /// Count pairwise matching debugger step locations against expected source steps.
+  total fn countMatchingSteps (actual : List SourceLoc) (expected : List SourceLoc) : Nat
+    = match actual with
+      | Nil => 0
+      | Cons a arest => (match expected with
+                         | Nil => 0
+                         | Cons e erest => (if sameSourceLoc a e then 1 else 0) + countMatchingSteps arest erest)
+
+  /// Check whether line numbers are non-decreasing across a sequence of locations.
+  total fn isMonotonicFrom (prev : Nat) (locs : List SourceLoc) : Bool
+    = match locs with
+      | Nil => true
+      | Cons l rest => if l.line ≥ prev then isMonotonicFrom l.line rest else false
+
+  /// Whether a step trace has non-decreasing line numbers.
+  total fn isMonotonicLines (locs : List SourceLoc) : Bool = isMonotonicFrom 0 locs
+
+  /// Line number of a source location.
+  total fn locLine (l : SourceLoc) : Nat = l.line
+
+  // ---- Laws ----
+
+  theorem lineDistance_self (l : SourceLoc) : lineDistance l l = 0 := by { cases l; unfold lineDistance }
+  theorem lineDistance_symm (a : SourceLoc) (b : SourceLoc) : lineDistance a b = lineDistance b a := by { cases a; cases b; unfold lineDistance }
+  theorem shiftLine_line (l : SourceLoc) (d : Nat) : locLine (shiftLine l d) = locLine l + d := by { cases l; simp }
+  theorem countInFile_le_length (file : String) (locs : List SourceLoc) : countInFile file locs ≤ length locs := by { induction locs }
+  theorem countInFile_append (file : String) (a : List SourceLoc) (b : List SourceLoc) : countInFile file (append a b) = countInFile file a + countInFile file b := by { induction a }
+  theorem countMatchingSteps_nil_left (expected : List SourceLoc) : countMatchingSteps Nil expected = 0 := by { simp }
+  theorem isMonotonicLines_nil : isMonotonicLines Nil = true := by { simp }

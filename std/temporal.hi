@@ -7,6 +7,7 @@
 /// as HILANG functions over the event type, and runs the monitors on the
 /// observed runs.
 module std::temporal where
+  @[open] import std::bool
   @[open] import std::list
 
   /// Linear temporal logic over events of type e, interpreted on finite
@@ -29,3 +30,182 @@ module std::temporal where
     property : String -> Formula e -> Unit;
     observed : List e -> Unit
   }
+
+  /// Larger of two natural numbers.
+  total fn maxNatLtl (a : Nat) (b : Nat) : Nat = if a ≥ b then a else b
+
+  /// AST node count of an LTL formula (always ≥ 1).
+  total fn ltlSize (f : Formula e) : Nat
+    = match f with
+      | Atom a => 1
+      | Top => 1
+      | Bottom => 1
+      | Not g => 1 + ltlSize g
+      | And g h => 1 + ltlSize g + ltlSize h
+      | Or g h => 1 + ltlSize g + ltlSize h
+      | Next g => 1 + ltlSize g
+      | Always g => 1 + ltlSize g
+      | Eventually g => 1 + ltlSize g
+      | Until g h => 1 + ltlSize g + ltlSize h
+
+  /// Maximum nesting depth of temporal operators (`Next`, `Always`, `Eventually`, `Until`).
+  total fn ltlTemporalDepth (f : Formula e) : Nat
+    = match f with
+      | Atom a => 0
+      | Top => 0
+      | Bottom => 0
+      | Not g => ltlTemporalDepth g
+      | And g h => maxNatLtl (ltlTemporalDepth g) (ltlTemporalDepth h)
+      | Or g h => maxNatLtl (ltlTemporalDepth g) (ltlTemporalDepth h)
+      | Next g => 1 + ltlTemporalDepth g
+      | Always g => 1 + ltlTemporalDepth g
+      | Eventually g => 1 + ltlTemporalDepth g
+      | Until g h => 1 + maxNatLtl (ltlTemporalDepth g) (ltlTemporalDepth h)
+
+  /// Conservative syntactic check for the positive safety fragment (no `Eventually`, `Until`, or `Not` over temporal ops).
+  total fn ltlIsPositiveSafety (f : Formula e) : Bool
+    = match f with
+      | Atom a => true
+      | Top => true
+      | Bottom => true
+      | Not g => ltlTemporalDepth g = 0
+      | And g h => if ltlIsPositiveSafety g then ltlIsPositiveSafety h else false
+      | Or g h => if ltlIsPositiveSafety g then ltlIsPositiveSafety h else false
+      | Next g => ltlIsPositiveSafety g
+      | Always g => ltlIsPositiveSafety g
+      | Eventually g => false
+      | Until g h => false
+
+  /// Algebraic simplification of top-level LTL identities.
+  total fn ltlSimplify (f : Formula e) : Formula e
+    = match f with
+      | Atom a => Atom a
+      | Top => Top
+      | Bottom => Bottom
+      | Not g =>
+        match ltlSimplify g with
+        | Top => Bottom
+        | Bottom => Top
+        | Not h => h
+        | Atom a => Not (Atom a)
+        | And x y => Not (And x y)
+        | Or x y => Not (Or x y)
+        | Next x => Not (Next x)
+        | Always x => Not (Always x)
+        | Eventually x => Not (Eventually x)
+        | Until x y => Not (Until x y)
+      | And g h =>
+        let sg = ltlSimplify g in
+        let sh = ltlSimplify h in
+        match sg with
+        | Top => sh
+        | Bottom => Bottom
+        | Atom a => (match sh with | Top => sg | Bottom => Bottom | Atom b => And sg sh | Not x => And sg sh | And x y => And sg sh | Or x y => And sg sh | Next x => And sg sh | Always x => And sg sh | Eventually x => And sg sh | Until x y => And sg sh)
+        | Not x => (match sh with | Top => sg | Bottom => Bottom | Atom b => And sg sh | Not z => And sg sh | And a b => And sg sh | Or a b => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until a b => And sg sh)
+        | And a b => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And x y => And sg sh | Or x y => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until x y => And sg sh)
+        | Or a b => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And x y => And sg sh | Or x y => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until x y => And sg sh)
+        | Next x => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And a b => And sg sh | Or a b => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until a b => And sg sh)
+        | Always x => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And a b => And sg sh | Or a b => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until a b => And sg sh)
+        | Eventually x => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And a b => And sg sh | Or a b => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until a b => And sg sh)
+        | Until a b => (match sh with | Top => sg | Bottom => Bottom | Atom z => And sg sh | Not z => And sg sh | And x y => And sg sh | Or x y => And sg sh | Next z => And sg sh | Always z => And sg sh | Eventually z => And sg sh | Until x y => And sg sh)
+      | Or g h =>
+        let sg = ltlSimplify g in
+        let sh = ltlSimplify h in
+        match sg with
+        | Top => Top
+        | Bottom => sh
+        | Atom a => (match sh with | Top => Top | Bottom => sg | Atom b => Or sg sh | Not x => Or sg sh | And x y => Or sg sh | Or x y => Or sg sh | Next x => Or sg sh | Always x => Or sg sh | Eventually x => Or sg sh | Until x y => Or sg sh)
+        | Not x => (match sh with | Top => Top | Bottom => sg | Atom b => Or sg sh | Not z => Or sg sh | And a b => Or sg sh | Or a b => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until a b => Or sg sh)
+        | And a b => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And x y => Or sg sh | Or x y => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until x y => Or sg sh)
+        | Or a b => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And x y => Or sg sh | Or x y => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until x y => Or sg sh)
+        | Next x => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And a b => Or sg sh | Or a b => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until a b => Or sg sh)
+        | Always x => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And a b => Or sg sh | Or a b => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until a b => Or sg sh)
+        | Eventually x => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And a b => Or sg sh | Or a b => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until a b => Or sg sh)
+        | Until a b => (match sh with | Top => Top | Bottom => sg | Atom z => Or sg sh | Not z => Or sg sh | And x y => Or sg sh | Or x y => Or sg sh | Next z => Or sg sh | Always z => Or sg sh | Eventually z => Or sg sh | Until x y => Or sg sh)
+      | Next g => Next (ltlSimplify g)
+      | Always g =>
+        match ltlSimplify g with
+        | Top => Top
+        | Bottom => Bottom
+        | Atom a => Always (Atom a)
+        | Not x => Always (Not x)
+        | And x y => Always (And x y)
+        | Or x y => Always (Or x y)
+        | Next x => Always (Next x)
+        | Always x => Always x
+        | Eventually x => Always (Eventually x)
+        | Until x y => Always (Until x y)
+      | Eventually g =>
+        match ltlSimplify g with
+        | Top => Top
+        | Bottom => Bottom
+        | Atom a => Eventually (Atom a)
+        | Not x => Eventually (Not x)
+        | And x y => Eventually (And x y)
+        | Or x y => Eventually (Or x y)
+        | Next x => Eventually (Next x)
+        | Always x => Eventually (Always x)
+        | Eventually x => Eventually x
+        | Until x y => Eventually (Until x y)
+      | Until g h => Until (ltlSimplify g) (ltlSimplify h)
+
+  /// One-step LTL progression (Brzozowski derivative) on observing event `ev`.
+  total fn ltlStep [eqE : Eq e] (ev : e) (f : Formula e) : Formula e
+    = match f with
+      | Atom a => if eq a ev then Top else Bottom
+      | Top => Top
+      | Bottom => Bottom
+      | Not g => Not (ltlStep ev g)
+      | And g h => And (ltlStep ev g) (ltlStep ev h)
+      | Or g h => Or (ltlStep ev g) (ltlStep ev h)
+      | Next g => g
+      | Always g => And (ltlStep ev g) (Always g)
+      | Eventually g => Or (ltlStep ev g) (Eventually g)
+      | Until g h => Or (ltlStep ev h) (And (ltlStep ev g) (Until g h))
+
+  /// Progress an LTL formula through an entire finite event stream `run`.
+  total fn ltlProgress [eqE : Eq e] (f : Formula e) (run : List e) : Formula e
+    = match run with
+      | Nil => f
+      | Cons ev rest => ltlProgress (ltlStep ev f) rest
+
+  /// Finite-trace acceptance of a residual LTL formula at the end of a run (weak semantics).
+  total fn ltlNullAccepts (f : Formula e) : Bool
+    = match f with
+      | Atom a => false
+      | Top => true
+      | Bottom => false
+      | Not g => notb (ltlNullAccepts g)
+      | And g h => andb (ltlNullAccepts g) (ltlNullAccepts h)
+      | Or g h => orb (ltlNullAccepts g) (ltlNullAccepts h)
+      | Next g => false
+      | Always g => true
+      | Eventually g => false
+      | Until g h => false
+
+  /// Evaluate an LTL formula on a finite observed run.
+  total fn ltlEvalFinite [eqE : Eq e] (f : Formula e) (run : List e) : Bool
+    = ltlNullAccepts (ltlProgress f run)
+
+  /// Three-valued monitor verdict after observing `run`:
+  /// `1` = definitely satisfied, `-1` = definitely violated, `0` = inconclusive.
+  total fn ltlVerdict3 [eqE : Eq e] (f : Formula e) (run : List e) : Int
+    = match ltlSimplify (ltlProgress f run) with
+      | Top => 1
+      | Bottom => 0 - 1
+      | Atom a => 0
+      | Not g => 0
+      | And g h => 0
+      | Or g h => 0
+      | Next g => 0
+      | Always g => 0
+      | Eventually g => 0
+      | Until g h => 0
+
+  theorem ltl_size_pos (f : Formula e) : ltlSize f ≥ 1 := by { induction f }
+  theorem ltl_step_top [eqE : Eq e] (ev : e) : ltlStep eqE ev Top = Top := by { simp }
+  theorem ltl_step_bottom [eqE : Eq e] (ev : e) : ltlStep eqE ev Bottom = Bottom := by { simp }
+  theorem ltl_progress_nil [eqE : Eq e] (f : Formula e) : ltlProgress eqE f Nil = f := by { simp }
+  theorem ltl_progress_append [eqE : Eq e] (f : Formula e) (a : List e) (b : List e) : ltlProgress eqE f (append a b) = ltlProgress eqE (ltlProgress eqE f a) b := by { induction a f; have (ih (ltlStep eqE a.1 f)) }
+  theorem ltl_progress_top [eqE : Eq e] (run : List e) : ltlProgress eqE Top run = Top := by { induction run }
+  theorem ltl_eval_top [eqE : Eq e] (run : List e) : ltlEvalFinite eqE Top run = true := by { unfold ltlEvalFinite; simp ltl_progress_top }

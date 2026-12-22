@@ -58,3 +58,78 @@ module std::driver where
     device : Device -> Unit;
     access : Access -> Unit
   }
+
+  // ---- Executable MMIO footprint and protocol-checking helpers ----
+
+  /// Memory-mapped address touched by an access.
+  total fn accessAddress (a : Access) : Nat
+    = match a with
+      | Write addr v => addr
+      | Read addr v => addr
+
+  /// Value written or read by an access.
+  total fn accessValue (a : Access) : Int
+    = match a with
+      | Write addr v => v
+      | Read addr v => v
+
+  /// Whether an access is a register write.
+  total fn isWriteAccess (a : Access) : Bool
+    = match a with
+      | Write addr v => true
+      | Read addr v => false
+
+  /// Whether an address falls inside the MMIO range [base, base + size).
+  total fn inMmioRange (base : Nat) (size : Nat) (addr : Nat) : Bool
+    = if base ≤ addr then addr < base + size else false
+
+  /// Whether an address falls inside the device's MMIO window [base, base + size).
+  total fn inMmioWindow (d : Device) (addr : Nat) : Bool
+    = inMmioRange d.base d.size addr
+
+  /// Whether a driver access stays within the device's MMIO window.
+  total fn accessInWindow (d : Device) (a : Access) : Bool
+    = inMmioWindow d (accessAddress a)
+
+  /// Whether every access in a trace stays inside the device's MMIO window.
+  total fn allAccessesInWindow (d : Device) (xs : List Access) : Bool
+    = match xs with
+      | Nil => true
+      | Cons a rest => if accessInWindow d a then allAccessesInWindow d rest else false
+
+  /// Whether a protocol expectation accepts value v.
+  total fn expectMatches (e : Expect) (v : Int) : Bool
+    = match e with
+      | Exactly k => v = k
+      | AnyValue => true
+
+  /// Whether an address corresponds to a declared register of the device.
+  total fn registerMapped (regs : List Register) (addr : Nat) : Bool
+    = match regs with
+      | Nil => false
+      | Cons r rest => if r.address = addr then true else registerMapped rest addr
+
+  /// Whether every register of a device lies inside its declared MMIO window.
+  total fn allRegistersInWindow (d : Device) : Bool
+    = registersInRange d.base d.size d.registers
+
+  total fn registersInRange (base : Nat) (size : Nat) (regs : List Register) : Bool
+    = match regs with
+      | Nil => true
+      | Cons r rest => if inMmioRange base size r.address then registersInRange base size rest else false
+
+  /// Number of write accesses in a trace.
+  total fn countWrites (xs : List Access) : Nat
+    = match xs with
+      | Nil => 0
+      | Cons a rest => (if isWriteAccess a then 1 else 0) + countWrites rest
+
+  // ---- Laws ----
+
+  theorem expectMatches_any (v : Int) : expectMatches AnyValue v = true := by { simp }
+  theorem expectMatches_exact_self (v : Int) : expectMatches (Exactly v) v = true := by { unfold expectMatches }
+  theorem inMmioRange_empty (base : Nat) (addr : Nat) : inMmioRange base 0 addr = false := by { unfold inMmioRange }
+  theorem inMmioRange_base (base : Nat) (size : Nat) (h : {p : Prop | size > 0}) : inMmioRange base size base = true := by { unfold inMmioRange }
+  theorem allAccessesInWindow_nil (d : Device) : allAccessesInWindow d Nil = true := by { simp }
+  theorem countWrites_le_length (xs : List Access) : countWrites xs ≤ length xs := by { induction xs }
+  theorem countWrites_append (a : List Access) (b : List Access) : countWrites (append a b) = countWrites a + countWrites b := by { induction a }

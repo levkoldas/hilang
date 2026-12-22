@@ -1,0 +1,21 @@
+[package]
+name = "hi-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gimli.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-hash.workspace = true
+hi-manifest.workspace = true
+hi-mir.workspace = true
+object.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true
+
+[lints]
+workspace = true

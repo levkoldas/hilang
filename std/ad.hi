@@ -8,3 +8,68 @@
 /// operation remain (the effect is native: its handler is the compiler).
 module std::ad where
   @[native] effect AD { jvp : (Float -> Float) -> Float -> Float -> Float; jvp2 : (Float -> Float -> Float) -> Float -> Float -> Float -> Float -> Float }
+
+  // ---- Forward-mode dual numbers and tangent algebra ----
+
+  /// A floating-point dual number (value, directional derivative).
+  structure Dual where
+    val : Float
+    dot : Float
+
+  /// Constant dual number with zero derivative.
+  total fn dualConst (c : Float) : Dual = { val := c, dot := 0.0 }
+
+  /// Independent variable dual number with unit derivative.
+  total fn dualVar (x : Float) : Dual = { val := x, dot := 1.0 }
+
+  /// Exact integer tangent jet (primal value, directional derivative) for
+  /// forward-mode differentiation algebra and kernel-checked laws.
+  structure Tangent where
+    primal : Int
+    deriv : Int
+
+  /// Constant tangent with zero derivative.
+  total fn tangentConst (c : Int) : Tangent = { primal := c, deriv := 0 }
+
+  /// Independent variable tangent with derivative 1.
+  total fn tangentVar (x : Int) : Tangent = { primal := x, deriv := 1 }
+
+  /// Sum rule: (f + g)' = f' + g'.
+  total fn tangentAdd (a : Tangent) (b : Tangent) : Tangent
+    = { primal := a.primal + b.primal, deriv := a.deriv + b.deriv }
+
+  /// Difference rule: (f - g)' = f' - g'.
+  total fn tangentSub (a : Tangent) (b : Tangent) : Tangent
+    = { primal := a.primal - b.primal, deriv := a.deriv - b.deriv }
+
+  /// Product rule (Leibniz): (f · g)' = f' · g + f · g'.
+  total fn tangentMul (a : Tangent) (b : Tangent) : Tangent
+    = { primal := a.primal * b.primal, deriv := a.deriv * b.primal + a.primal * b.deriv }
+
+  /// Constant-factor linearity: (k · f)' = k · f'.
+  total fn tangentScale (k : Int) (a : Tangent) : Tangent
+    = { primal := k * a.primal, deriv := k * a.deriv }
+
+  /// Square rule: (f²)' = 2 · f · f'.
+  total fn tangentSquare (a : Tangent) : Tangent = tangentMul a a
+
+  /// Chain rule composition: (f ∘ g)' = f'(g) · g'.
+  total fn tangentChain (fPrimal : Int) (fDeriv : Int) (g : Tangent) : Tangent
+    = { primal := fPrimal, deriv := fDeriv * g.deriv }
+
+  /// Primal value of a tangent jet.
+  total fn tangentPrimal (a : Tangent) : Int = a.primal
+
+  /// Directional derivative of a tangent jet.
+  total fn tangentDeriv (a : Tangent) : Int = a.deriv
+
+  // ---- Laws ----
+
+  theorem tangent_const_deriv (c : Int) : tangentDeriv (tangentConst c) = 0 := by { simp }
+  theorem tangent_var_deriv (x : Int) : tangentDeriv (tangentVar x) = 1 := by { simp }
+  theorem tangent_add_deriv (a : Tangent) (b : Tangent) : tangentDeriv (tangentAdd a b) = tangentDeriv a + tangentDeriv b := by { cases a; cases b; simp }
+  theorem tangent_sub_self_deriv (a : Tangent) : tangentDeriv (tangentSub a a) = 0 := by { cases a; simp }
+  theorem tangent_mul_leibniz (a : Tangent) (b : Tangent) : tangentDeriv (tangentMul a b) = tangentDeriv a * tangentPrimal b + tangentPrimal a * tangentDeriv b := by { cases a; cases b; simp }
+  theorem tangent_scale_deriv (k : Int) (a : Tangent) : tangentDeriv (tangentScale k a) = k * tangentDeriv a := by { cases a; simp }
+  theorem tangent_square_deriv (a : Tangent) : tangentDeriv (tangentSquare a) = 2 * tangentPrimal a * tangentDeriv a := by { cases a; simp }
+  theorem tangent_chain_deriv (fp : Int) (fd : Int) (g : Tangent) : tangentDeriv (tangentChain fp fd g) = fd * tangentDeriv g := by { cases g; simp }

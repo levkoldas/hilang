@@ -17,3 +17,34 @@ module std::bool where
 
   /// 1 for true, 0 for false.
   total fn toNat (b : Bool) : {v : Nat | v ≤ 1} = if b then 1 else 0
+
+  // ---- Boolean algebra laws ----
+
+  theorem notb_notb (b : Bool) : notb (notb b) = b := by { unfold notb }
+  theorem andb_comm (a : Bool) (b : Bool) : andb a b = andb b a := by { unfold andb }
+  theorem andb_assoc (a : Bool) (b : Bool) (c : Bool) : andb (andb a b) c = andb a (andb b c) := by { unfold andb }
+  theorem andb_true_left (b : Bool) : andb true b = b := by { simp }
+  theorem andb_true_right (b : Bool) : andb b true = b := by { unfold andb }
+  theorem andb_false_left (b : Bool) : andb false b = false := by { simp }
+  theorem andb_false_right (b : Bool) : andb b false = false := by { unfold andb }
+  theorem andb_self (b : Bool) : andb b b = b := by { unfold andb }
+  theorem orb_comm (a : Bool) (b : Bool) : orb a b = orb b a := by { unfold orb }
+  theorem orb_assoc (a : Bool) (b : Bool) (c : Bool) : orb (orb a b) c = orb a (orb b c) := by { unfold orb }
+  theorem orb_true_left (b : Bool) : orb true b = true := by { simp }
+  theorem orb_true_right (b : Bool) : orb b true = true := by { unfold orb }
+  theorem orb_false_left (b : Bool) : orb false b = b := by { simp }
+  theorem orb_false_right (b : Bool) : orb b false = b := by { unfold orb }
+  theorem orb_self (b : Bool) : orb b b = b := by { unfold orb }
+  theorem xorb_comm (a : Bool) (b : Bool) : xorb a b = xorb b a := by { unfold xorb notb }
+  theorem xorb_self (b : Bool) : xorb b b = false := by { unfold xorb notb }
+  theorem xorb_false_left (b : Bool) : xorb false b = b := by { simp }
+  theorem xorb_false_right (b : Bool) : xorb b false = b := by { unfold xorb notb }
+  theorem demorgan_and (a : Bool) (b : Bool) : notb (andb a b) = orb (notb a) (notb b) := by { unfold notb andb orb }
+  theorem demorgan_or (a : Bool) (b : Bool) : notb (orb a b) = andb (notb a) (notb b) := by { unfold notb orb andb }
+  theorem andb_orb_distrib (a : Bool) (b : Bool) (c : Bool) : andb a (orb b c) = orb (andb a b) (andb a c) := by { unfold andb orb }
+  theorem implies_refl (b : Bool) : implies b b = true := by { unfold implies }
+  theorem implies_true_right (b : Bool) : implies b true = true := by { unfold implies }
+  theorem implies_false_left (b : Bool) : implies false b = true := by { simp }
+  theorem implies_def (a : Bool) (b : Bool) : implies a b = orb (notb a) b := by { unfold implies orb notb }
+  theorem toNat_bound (b : Bool) : toNat b ≤ 1 := by { unfold toNat }
+  theorem toNat_notb (b : Bool) : toNat (notb b) + toNat b = 1 := by { unfold toNat notb }

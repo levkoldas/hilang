@@ -53,3 +53,90 @@ module std::bdi where
     dialog : Dialog -> Unit;
     send : Message -> Unit
   }
+
+  // ---- Executable belief, plan, shield, and dialog helpers ----
+
+  /// Logical negation of a literal.
+  total fn negateLiteral (l : Literal) : Literal
+    = match l with
+      | Is p => IsNot p
+      | IsNot p => Is p
+
+  /// Proposition name carried by a literal.
+  total fn literalName (l : Literal) : String
+    = match l with
+      | Is p => p
+      | IsNot p => p
+
+  /// Whether a literal is positive (`Is`).
+  total fn literalPositive (l : Literal) : Bool
+    = match l with
+      | Is p => true
+      | IsNot p => false
+
+  /// Structural equality on literals.
+  total fn literalEq (a : Literal) (b : Literal) : Bool
+    = match a with
+      | Is pa => (match b with
+                  | Is pb => string_eq pa pb
+                  | IsNot pb => false)
+      | IsNot pa => (match b with
+                     | Is pb => false
+                     | IsNot pb => string_eq pa pb)
+
+  /// Whether a literal appears in a belief list.
+  total fn literalIn (l : Literal) (ls : List Literal) : Bool
+    = match ls with
+      | Nil => false
+      | Cons x rest => if literalEq l x then true else literalIn l rest
+
+  /// Whether a disjunctive clause has at least one literal held in `beliefs`.
+  total fn clauseSatisfied (clause : List Literal) (beliefs : List Literal) : Bool
+    = match clause with
+      | Nil => false
+      | Cons l rest => if literalIn l beliefs then true else clauseSatisfied rest beliefs
+
+  /// Whether every context literal of a plan is present in `beliefs`.
+  total fn allLiteralsHeld (ls : List Literal) (beliefs : List Literal) : Bool
+    = match ls with
+      | Nil => true
+      | Cons l rest => if literalIn l beliefs then allLiteralsHeld rest beliefs else false
+
+  /// Whether a plan's context is satisfied by `beliefs`.
+  total fn planApplicable (p : Plan) (beliefs : List Literal) : Bool
+    = allLiteralsHeld p.context beliefs
+
+  /// Whether an action is currently blocked by any active shield under `beliefs`.
+  total fn actionShielded (act : String) (shields : List Shield) (beliefs : List Literal) : Bool
+    = match shields with
+      | Nil => false
+      | Cons s rest => if string_eq act s.action then (if literalIn s.while beliefs then true else actionShielded act rest beliefs)
+                       else actionShielded act rest beliefs
+
+  /// Whether every action in `acts` clears all shields under `beliefs`.
+  total fn actionsSafe (acts : List String) (shields : List Shield) (beliefs : List Literal) : Bool
+    = match acts with
+      | Nil => true
+      | Cons a rest => if actionShielded a shields beliefs then false else actionsSafe rest shields beliefs
+
+  /// Whether a plan executes no shielded action under `beliefs`.
+  total fn planSafe (p : Plan) (shields : List Shield) (beliefs : List Literal) : Bool
+    = actionsSafe p.actions shields beliefs
+
+  /// Number of subgoals in a goal refinement.
+  total fn subgoalCount (r : Refinement) : Nat
+    = match r with
+      | AllOf gs => length gs
+      | AnyOf gs => length gs
+
+  /// Number of protocol steps in a dialog.
+  total fn dialogStepCount (d : Dialog) : Nat = length d.steps
+
+  // ---- Laws ----
+
+  theorem negateLiteral_involutive (l : Literal) : negateLiteral (negateLiteral l) = l := by { cases l; simp }
+  theorem literalName_negate (l : Literal) : literalName (negateLiteral l) = literalName l := by { cases l; simp }
+  theorem clauseSatisfied_nil (beliefs : List Literal) : clauseSatisfied Nil beliefs = false := by { simp }
+  theorem allLiteralsHeld_nil (beliefs : List Literal) : allLiteralsHeld Nil beliefs = true := by { simp }
+  theorem actionShielded_nil (act : String) (beliefs : List Literal) : actionShielded act Nil beliefs = false := by { simp }
+  theorem actionsSafe_no_shields (acts : List String) (beliefs : List Literal) : actionsSafe acts Nil beliefs = true := by { induction acts }

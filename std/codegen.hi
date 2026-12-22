@@ -23,3 +23,52 @@ module std::codegen where
     perBlock : Int
     perCall : Int
     perLoad : Int
+
+  // ---- Executable scheduling priority and cost model evaluators ----
+
+  /// Baseline list-scheduling policy weights.
+  total fn defaultSchedPolicy : SchedPolicy = { critical := 4, latency := 2, fanout := 1 }
+
+  /// Compute the list-scheduling priority score of an instruction.
+  total fn schedPriority (p : SchedPolicy) (criticalHeight : Int) (instrLatency : Int) (instrFanout : Int) : Int
+    = p.critical * criticalHeight + p.latency * instrLatency + p.fanout * instrFanout
+
+  /// Pointwise sum of two scheduling policies (policy ensembling).
+  total fn combineSchedPolicies (a : SchedPolicy) (b : SchedPolicy) : SchedPolicy
+    = { critical := a.critical + b.critical,
+        latency := a.latency + b.latency,
+        fanout := a.fanout + b.fanout }
+
+  /// Scale every weight of a scheduling policy by k.
+  total fn scaleSchedPolicy (k : Int) (p : SchedPolicy) : SchedPolicy
+    = { critical := k * p.critical, latency := k * p.latency, fanout := k * p.fanout }
+
+  /// Whether instruction 1 has at least as high scheduling priority as instruction 2.
+  total fn preferFirst (p : SchedPolicy) (c1 : Int) (l1 : Int) (f1 : Int) (c2 : Int) (l2 : Int) (f2 : Int) : Bool
+    = schedPriority p c1 l1 f1 ≥ schedPriority p c2 l2 f2
+
+  /// Baseline MIR cost model weights.
+  total fn defaultCostModel : CostModel = { perInstruction := 1, perBlock := 2, perCall := 10, perLoad := 4 }
+
+  /// Predict compiled program cost from optimized MIR feature counts.
+  total fn predictCost (m : CostModel) (instrs : Nat) (blocks : Nat) (calls : Nat) (loads : Nat) : Int
+    = m.perInstruction * instrs + m.perBlock * blocks + m.perCall * calls + m.perLoad * loads
+
+  /// Whether all cost-model weights are non-negative (monotonic cost).
+  total fn costModelNonNeg (m : CostModel) : Bool
+    = if m.perInstruction ≥ 0 then
+        (if m.perBlock ≥ 0 then (if m.perCall ≥ 0 then m.perLoad ≥ 0 else false) else false)
+      else false
+
+  /// Absolute prediction error |predicted - actual|.
+  total fn costGap (predicted : Int) (actual : Int) : Nat
+    = if predicted ≥ actual then predicted - actual else actual - predicted
+
+  // ---- Laws ----
+
+  theorem schedPriority_zero (p : SchedPolicy) : schedPriority p 0 0 0 = 0 := by { cases p; unfold schedPriority; omega }
+  theorem predictCost_zero (m : CostModel) : predictCost m 0 0 0 0 = 0 := by { cases m; unfold predictCost; omega }
+  theorem defaultCostModel_nonneg : costModelNonNeg defaultCostModel = true := by { simp }
+  theorem costGap_self (x : Int) : costGap x x = 0 := by { unfold costGap }
+  theorem costGap_symm (a : Int) (b : Int) : costGap a b = costGap b a := by { unfold costGap }
+  theorem combineSchedPolicies_priority (a : SchedPolicy) (b : SchedPolicy) (c : Int) (l : Int) (f : Int) : schedPriority (combineSchedPolicies a b) c l f = schedPriority a c l f + schedPriority b c l f := by { cases a; cases b; simp }

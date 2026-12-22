@@ -54,3 +54,121 @@ module std::protocol where
     transmit : Msg -> Unit;
     receive : Unit -> Msg
   }
+
+  /// AST node count of a symbolic Dolev–Yao message term (always ≥ 1).
+  total fn msgSize (m : Msg) : Nat
+    = match m with
+      | Name s => 1
+      | Pair a b => 1 + msgSize a + msgSize b
+      | Enc k p => 1 + msgSize k + msgSize p
+      | AEnc k p => 1 + msgSize k + msgSize p
+      | Pk k => 1 + msgSize k
+      | Hash x => 1 + msgSize x
+      | Exp g e => 1 + msgSize g + msgSize e
+
+  /// Larger of two natural numbers.
+  total fn maxNat (a : Nat) (b : Nat) : Nat = if a ≥ b then a else b
+
+  /// Nesting depth of a symbolic message term.
+  total fn msgDepth (m : Msg) : Nat
+    = match m with
+      | Name s => 0
+      | Pair a b => 1 + maxNat (msgDepth a) (msgDepth b)
+      | Enc k p => 1 + maxNat (msgDepth k) (msgDepth p)
+      | AEnc k p => 1 + maxNat (msgDepth k) (msgDepth p)
+      | Pk k => 1 + msgDepth k
+      | Hash x => 1 + msgDepth x
+      | Exp g e => 1 + maxNat (msgDepth g) (msgDepth e)
+
+  /// Structural equality on symbolic Dolev–Yao message terms.
+  total fn msgEq (a : Msg) (b : Msg) : Bool
+    = match a with
+      | Name s1 => (match b with | Name s2 => string_eq s1 s2 | Pair x y => false | Enc x y => false | AEnc x y => false | Pk x => false | Hash x => false | Exp x y => false)
+      | Pair a1 a2 => (match b with | Pair b1 b2 => if msgEq a1 b1 then msgEq a2 b2 else false | Name s => false | Enc x y => false | AEnc x y => false | Pk x => false | Hash x => false | Exp x y => false)
+      | Enc k1 p1 => (match b with | Enc k2 p2 => if msgEq k1 k2 then msgEq p1 p2 else false | Name s => false | Pair x y => false | AEnc x y => false | Pk x => false | Hash x => false | Exp x y => false)
+      | AEnc k1 p1 => (match b with | AEnc k2 p2 => if msgEq k1 k2 then msgEq p1 p2 else false | Name s => false | Pair x y => false | Enc x y => false | Pk x => false | Hash x => false | Exp x y => false)
+      | Pk k1 => (match b with | Pk k2 => msgEq k1 k2 | Name s => false | Pair x y => false | Enc x y => false | AEnc x y => false | Hash x => false | Exp x y => false)
+      | Hash h1 => (match b with | Hash h2 => msgEq h1 h2 | Name s => false | Pair x y => false | Enc x y => false | AEnc x y => false | Pk x => false | Exp x y => false)
+      | Exp g1 e1 => (match b with | Exp g2 e2 => if msgEq g1 g2 then msgEq e1 e2 else false | Name s => false | Pair x y => false | Enc x y => false | AEnc x y => false | Pk x => false | Hash x => false)
+
+  /// Whether atomic name `target` appears anywhere inside message term `m`.
+  total fn msgContainsName (target : String) (m : Msg) : Bool
+    = match m with
+      | Name s => string_eq target s
+      | Pair a b => if msgContainsName target a then true else msgContainsName target b
+      | Enc k p => if msgContainsName target k then true else msgContainsName target p
+      | AEnc k p => if msgContainsName target k then true else msgContainsName target p
+      | Pk k => msgContainsName target k
+      | Hash x => msgContainsName target x
+      | Exp g e => if msgContainsName target g then true else msgContainsName target e
+
+  /// Whether a message's outermost constructor is symmetric or asymmetric encryption.
+  total fn msgIsEncrypted (m : Msg) : Bool
+    = match m with
+      | Enc k p => true
+      | AEnc k p => true
+      | Name s => false
+      | Pair a b => false
+      | Pk k => false
+      | Hash x => false
+      | Exp g e => false
+
+  /// Total number of actions (Send, Recv, Begin, End, Branch) in a role's steps.
+  total fn stepCount (s : Steps) : Nat
+    = match s with
+      | Stop => 0
+      | Send m rest => 1 + stepCount rest
+      | Recv m rest => 1 + stepCount rest
+      | Begin ev m rest => 1 + stepCount rest
+      | End ev m rest => 1 + stepCount rest
+      | Branch yes no rest => 1 + stepCount yes + stepCount no + stepCount rest
+
+  /// Number of `Send` steps in a role.
+  total fn sendCount (s : Steps) : Nat
+    = match s with
+      | Stop => 0
+      | Send m rest => 1 + sendCount rest
+      | Recv m rest => sendCount rest
+      | Begin ev m rest => sendCount rest
+      | End ev m rest => sendCount rest
+      | Branch yes no rest => sendCount yes + sendCount no + sendCount rest
+
+  /// Number of `Recv` steps in a role.
+  total fn recvCount (s : Steps) : Nat
+    = match s with
+      | Stop => 0
+      | Send m rest => recvCount rest
+      | Recv m rest => 1 + recvCount rest
+      | Begin ev m rest => recvCount rest
+      | End ev m rest => recvCount rest
+      | Branch yes no rest => recvCount yes + recvCount no + recvCount rest
+
+  /// Whether a role's steps include a `Begin` or `End` authentication event named `ev`.
+  total fn hasAuthEvent (ev : String) (s : Steps) : Bool
+    = match s with
+      | Stop => false
+      | Send m rest => hasAuthEvent ev rest
+      | Recv m rest => hasAuthEvent ev rest
+      | Begin name m rest => if string_eq ev name then true else hasAuthEvent ev rest
+      | End name m rest => if string_eq ev name then true else hasAuthEvent ev rest
+      | Branch yes no rest =>
+        if hasAuthEvent ev yes then true
+        else if hasAuthEvent ev no then true
+        else hasAuthEvent ev rest
+
+  /// Total number of steps summed over a list of protocol roles.
+  total fn protocolTotalSteps (roles : List Role) : Nat
+    = match roles with
+      | Nil => 0
+      | Cons r rest => stepCount r.steps + protocolTotalSteps rest
+
+  /// Whether `name` is declared as a fresh or long-term secret of protocol `p`.
+  total fn nameIsDeclaredSecret (p : SecurityProtocol) (name : String) : Bool
+    = if elem name p.fresh then true else elem name p.longterm
+
+  theorem msg_size_pos (m : Msg) : msgSize m ≥ 1 := by { induction m }
+  theorem msg_eq_refl (m : Msg) : msgEq m m = true := by { induction m }
+  theorem send_count_le_steps (s : Steps) : sendCount s ≤ stepCount s := by { induction s }
+  theorem recv_count_le_steps (s : Steps) : recvCount s ≤ stepCount s := by { induction s }
+  theorem send_plus_recv_le_steps (s : Steps) : sendCount s + recvCount s ≤ stepCount s := by { induction s }
+  theorem protocol_total_steps_append (a : List Role) (b : List Role) : protocolTotalSteps (append a b) = protocolTotalSteps a + protocolTotalSteps b := by { induction a }

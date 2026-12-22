@@ -11,7 +11,7 @@ module example::attest where
   @[open] import std::privacy
 
   @[provenance]
-  @[material("std::int", "27a45eb9369468ef5e373e4753766e961f8252ad6dc5723446c23e14d9b0d158")]
+  @[material("std::int", "c6cfd0bd78468eecc86bb5023a9f9aeee6da8805c12766832fe7f9baf013bbcd")]
   total fn bounded (x : Int) : Int = clamp 0 10 x
 
   // The run failed when its inputs added up to more than 100.

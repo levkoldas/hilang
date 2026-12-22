@@ -1,0 +1,27 @@
+[package]
+name = "hi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dashmap.workspace = true
+dashu-int.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+hi-presburger.workspace = true
+hi-query.workspace = true
+hi-solver.workspace = true
+hi-syntax.workspace = true
+include_dir.workspace = true
+index_vec.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

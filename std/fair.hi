@@ -33,3 +33,65 @@ module std::fair where
   structure Pipeline where
     stages : List Stage
     epsilon : Nat
+
+  // ---- Executable demographic-parity, equal-opportunity, and pipeline metrics ----
+
+  /// Absolute difference |a - b| between two naturals.
+  total fn absDiffNat (a : Nat) (b : Nat) : Nat = if a ≥ b then a - b else b - a
+
+  /// Number of applicants belonging to protected group `g`.
+  total fn countGroup (g : Nat) (ds : List Decision) : Nat
+    = match ds with
+      | Nil => 0
+      | Cons d rest => (if d.group = g then 1 else 0) + countGroup g rest
+
+  /// Number of applicants in group `g` with positive prediction (predicted = 1).
+  total fn countGroupPositive (g : Nat) (ds : List Decision) : Nat
+    = match ds with
+      | Nil => 0
+      | Cons d rest => (if d.group = g then (if d.predicted = 1 then 1 else 0) else 0) + countGroupPositive g rest
+
+  /// Number of qualified applicants in group `g` (outcome = 1).
+  total fn countGroupQualified (g : Nat) (ds : List Decision) : Nat
+    = match ds with
+      | Nil => 0
+      | Cons d rest => (if d.group = g then (if d.outcome = 1 then 1 else 0) else 0) + countGroupQualified g rest
+
+  /// Number of qualified applicants in group `g` receiving positive prediction (true positives).
+  total fn countGroupTruePositive (g : Nat) (ds : List Decision) : Nat
+    = match ds with
+      | Nil => 0
+      | Cons d rest => (if d.group = g then (if d.outcome = 1 then (if d.predicted = 1 then 1 else 0) else 0) else 0) + countGroupTruePositive g rest
+
+  /// Rate num / den expressed in thousandths (permille); 0 when den = 0.
+  total fn ratePermille (num : Nat) (den : Nat) : Nat
+    = if den = 0 then 0 else (let q = (num * 1000) / den in if q ≥ 0 then q else 0)
+
+  /// Empirical demographic-parity gap |P(ŷ = 1 | g=0) - P(ŷ = 1 | g=1)| in thousandths.
+  total fn parityGapPermille (ds : List Decision) : Nat
+    = absDiffNat (ratePermille (countGroupPositive 0 ds) (countGroup 0 ds)) (ratePermille (countGroupPositive 1 ds) (countGroup 1 ds))
+
+  /// Empirical equal-opportunity gap |P(ŷ = 1 | y=1, g=0) - P(ŷ = 1 | y=1, g=1)| in thousandths.
+  total fn opportunityGapPermille (ds : List Decision) : Nat
+    = absDiffNat (ratePermille (countGroupTruePositive 0 ds) (countGroupQualified 0 ds)) (ratePermille (countGroupTruePositive 1 ds) (countGroupQualified 1 ds))
+
+  /// Composed disparity upper bound across all stages of a decision pipeline.
+  total fn pipelineDisparity (ss : List Stage) : Nat
+    = match ss with
+      | Nil => 0
+      | Cons s rest => s.disparity + pipelineDisparity rest
+
+  /// Whether a pipeline's composed disparity stays within its epsilon bound.
+  total fn pipelineWithinEpsilon (p : Pipeline) : Bool = pipelineDisparity p.stages ≤ p.epsilon
+
+  /// Whether an audit's empirical demographic-parity gap stays within its epsilon bound.
+  total fn auditParityPasses (a : Audit) : Bool = parityGapPermille a.decisions ≤ a.epsilon
+
+  // ---- Laws ----
+
+  theorem absDiffNat_self (x : Nat) : absDiffNat x x = 0 := by { unfold absDiffNat }
+  theorem absDiffNat_symm (a : Nat) (b : Nat) : absDiffNat a b = absDiffNat b a := by { unfold absDiffNat }
+  theorem countGroup_le_length (g : Nat) (ds : List Decision) : countGroup g ds ≤ length ds := by { induction ds }
+  theorem countGroupPositive_le_countGroup (g : Nat) (ds : List Decision) : countGroupPositive g ds ≤ countGroup g ds := by { induction ds }
+  theorem pipelineDisparity_nil : pipelineDisparity Nil = 0 := by { simp }
+  theorem pipelineDisparity_append (a : List Stage) (b : List Stage) : pipelineDisparity (append a b) = pipelineDisparity a + pipelineDisparity b := by { induction a }

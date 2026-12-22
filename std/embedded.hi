@@ -73,3 +73,64 @@ module std::embedded where
     harvest : Harvest -> Unit;
     task : Task -> Unit
   }
+
+  // ---- Executable clock, reaction, energy-harvesting, and range analyzers ----
+
+  /// Whether a dataflow read is instantaneous (`Now`).
+  total fn isInstantFlow (fl : Flow) : Bool
+    = match fl with
+      | Now v => true
+      | Pre v => false
+
+  /// Variable name referenced by a dataflow read.
+  total fn flowVar (fl : Flow) : String
+    = match fl with
+      | Now v => v
+      | Pre v => v
+
+  /// Number of instantaneous (`Now`) reads in a flow list.
+  total fn instantReadCount (fs : List Flow) : Nat
+    = match fs with
+      | Nil => 0
+      | Cons fl rest => (if isInstantFlow fl then 1 else 0) + instantReadCount rest
+
+  /// Sum of worst-case execution times (µs) across a list of reactions.
+  total fn totalWcet (rs : List Reaction) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest => r.wcet + totalWcet rest
+
+  /// Sum of energy budgets (µJ) across an intermittent task chain.
+  total fn totalTaskEnergy (ts : List Task) : Nat
+    = match ts with
+      | Nil => 0
+      | Cons t rest => t.energy + totalTaskEnergy rest
+
+  /// Whether a single task plus one checkpoint fits inside the capacitor.
+  total fn taskFitsCapacitor (h : Harvest) (t : Task) : Bool
+    = t.energy + h.checkpoint ≤ h.capacitor
+
+  /// Whether an entire task chain runs on a single full capacitor charge.
+  total fn chainFitsSingleCharge (h : Harvest) (ts : List Task) : Bool
+    = totalTaskEnergy ts ≤ h.capacitor
+
+  /// Whether an argument range is non-empty (lo ≤ hi).
+  total fn rangeValid (r : Range) : Bool = r.lo ≤ r.hi
+
+  /// Width of an argument range (0 if inverted).
+  total fn rangeWidth (r : Range) : Nat = if r.hi ≥ r.lo then r.hi - r.lo else 0
+
+  /// Whether every range in a specification is valid.
+  total fn allRangesValid (rs : List Range) : Bool
+    = match rs with
+      | Nil => true
+      | Cons r rest => if rangeValid r then allRangesValid rest else false
+
+  // ---- Laws ----
+
+  theorem instantReadCount_le_length (fs : List Flow) : instantReadCount fs ≤ length fs := by { induction fs }
+  theorem totalWcet_append (a : List Reaction) (b : List Reaction) : totalWcet (append a b) = totalWcet a + totalWcet b := by { induction a }
+  theorem totalTaskEnergy_nil : totalTaskEnergy Nil = 0 := by { simp }
+  theorem totalTaskEnergy_append (a : List Task) (b : List Task) : totalTaskEnergy (append a b) = totalTaskEnergy a + totalTaskEnergy b := by { induction a }
+  theorem rangeWidth_nonneg (r : Range) : rangeWidth r ≥ 0 := by { cases r; unfold rangeWidth }
+  theorem allRangesValid_nil : allRangesValid Nil = true := by { simp }

@@ -90,3 +90,79 @@ module std::agent where
     abort : String -> Unit;
     benchmark : AttackSuite -> Unit
   }
+
+  // ---- Executable policy, capability, and provenance checks ----
+
+  /// Whether a policy permits execution without confirmation.
+  total fn policyAllowed (p : Policy) : Bool
+    = match p with
+      | Allow => true
+      | Confirm => false
+      | Deny => false
+
+  /// Whether a policy unconditionally blocks execution.
+  total fn policyDenied (p : Policy) : Bool
+    = match p with
+      | Allow => false
+      | Confirm => false
+      | Deny => true
+
+  /// Security-lattice meet of two policies (Deny dominates Confirm dominates Allow).
+  total fn policyMeet (a : Policy) (b : Policy) : Policy
+    = match a with
+      | Deny => Deny
+      | Confirm => (match b with
+                    | Deny => Deny
+                    | Confirm => Confirm
+                    | Allow => Confirm)
+      | Allow => b
+
+  /// Whether a value origin is trusted without mediation.
+  total fn originTrusted (o : Origin) : Bool
+    = match o with
+      | FromUser => true
+      | FromModel => false
+      | FromTools => false
+
+  /// Classify an action value into its ActionKind.
+  total fn actionKind (a : Action) : ActionKind
+    = match a with
+      | Pay payee amt => Pays
+      | Send rcpt body => Sends
+      | Search q => Searches
+
+  /// Whether capability `targetCap` is present in `caps`.
+  total fn hasCap (targetCap : String) (caps : List String) : Bool
+    = match caps with
+      | Nil => false
+      | Cons c rest => if string_eq targetCap c then true else hasCap targetCap rest
+
+  /// Whether every capability in `needed` is granted by `granted` (delegation narrowing).
+  total fn allCapsGranted (needed : List String) (granted : List String) : Bool
+    = match needed with
+      | Nil => true
+      | Cons c rest => if hasCap c granted then allCapsGranted rest granted else false
+
+  /// Whether a tool may be invoked in a session holding `granted` capabilities.
+  total fn toolAuthorized (t : Tool) (granted : List String) : Bool
+    = if policyDenied t.policy then false else allCapsGranted t.caps granted
+
+  /// Number of read-only tools in a list.
+  total fn countReadOnlyTools (ts : List Tool) : Nat
+    = match ts with
+      | Nil => 0
+      | Cons t rest => (if t.readOnly then 1 else 0) + countReadOnlyTools rest
+
+  /// Whether a measured prompt-injection rate (ppm) stays within the suite's threshold.
+  total fn suitePasses (measuredPpm : Nat) (s : AttackSuite) : Bool
+    = measuredPpm ≤ s.thresholdPpm
+
+  // ---- Laws ----
+
+  theorem policyMeet_comm (a : Policy) (b : Policy) : policyMeet a b = policyMeet b a := by { cases a; cases b; simp }
+  theorem policyMeet_idemp (p : Policy) : policyMeet p p = p := by { cases p; simp }
+  theorem policyMeet_deny_left (p : Policy) : policyMeet Deny p = Deny := by { cases p; simp }
+  theorem policyMeet_allow_left (p : Policy) : policyMeet Allow p = p := by { cases p; simp }
+  theorem allCapsGranted_nil (granted : List String) : allCapsGranted Nil granted = true := by { simp }
+  theorem countReadOnlyTools_le_length (ts : List Tool) : countReadOnlyTools ts ≤ length ts := by { induction ts }
+  theorem countReadOnlyTools_append (a : List Tool) (b : List Tool) : countReadOnlyTools (append a b) = countReadOnlyTools a + countReadOnlyTools b := by { induction a }

@@ -7,6 +7,7 @@
 /// adds the function to the module with one kernel-proved theorem per
 /// example, and checks every candidate against the examples.
 module std::synth where
+  @[open] import std::bool
   @[open] import std::list
   @[open] import std::option
 
@@ -65,3 +66,96 @@ module std::synth where
     invariant : Int -> List Int -> Bool
     post : Int -> List Int -> Bool
     bound : Nat
+
+  /// Retrieve the `idx`-th parameter from an input list (0 if out of range).
+  total fn nthInput (xs : List Int) (idx : Nat) : Int
+    = match xs with
+      | Nil => 0
+      | Cons x rest => if idx = 0 then x else nthInput rest (idx - 1)
+
+  /// Evaluate a synthesized integer expression `e` on parameter vector `env` (holes evaluate to 0).
+  total fn evalExpr (env : List Int) (e : Expr) : Int
+    = match e with
+      | X i => nthInput env i
+      | Lit c => c
+      | Add a b => evalExpr env a + evalExpr env b
+      | Sub a b => evalExpr env a - evalExpr env b
+      | Mul a b => evalExpr env a * evalExpr env b
+      | IteLt a b t f => if evalExpr env a < evalExpr env b then evalExpr env t else evalExpr env f
+      | Hole k => 0
+
+  /// AST node count of an expression (always ≥ 1).
+  total fn exprSize (e : Expr) : Nat
+    = match e with
+      | X i => 1
+      | Lit c => 1
+      | Add a b => 1 + exprSize a + exprSize b
+      | Sub a b => 1 + exprSize a + exprSize b
+      | Mul a b => 1 + exprSize a + exprSize b
+      | IteLt a b t f => 1 + exprSize a + exprSize b + exprSize t + exprSize f
+      | Hole k => 1
+
+  /// Count the number of unfilled `Hole` nodes in a sketch.
+  total fn holeCount (e : Expr) : Nat
+    = match e with
+      | X i => 0
+      | Lit c => 0
+      | Add a b => holeCount a + holeCount b
+      | Sub a b => holeCount a + holeCount b
+      | Mul a b => holeCount a + holeCount b
+      | IteLt a b t f => holeCount a + holeCount b + holeCount t + holeCount f
+      | Hole k => 1
+
+  /// Whether an expression contains zero holes.
+  total fn isCompleteExpr (e : Expr) : Bool = holeCount e = 0
+
+  /// Instantiate every `Hole k` in sketch `e` with `Lit (nthInput values k)`.
+  total fn fillHoles (values : List Int) (e : Expr) : Expr
+    = match e with
+      | X i => X i
+      | Lit c => Lit c
+      | Add a b => Add (fillHoles values a) (fillHoles values b)
+      | Sub a b => Sub (fillHoles values a) (fillHoles values b)
+      | Mul a b => Mul (fillHoles values a) (fillHoles values b)
+      | IteLt a b t f => IteLt (fillHoles values a) (fillHoles values b) (fillHoles values t) (fillHoles values f)
+      | Hole k => Lit (nthInput values k)
+
+  /// Whether expression `e` matches a single input/output example.
+  total fn satisfiesExample (e : Expr) (ex : Example) : Bool
+    = evalExpr ex.inputs e = ex.output
+
+  /// Whether expression `e` satisfies every example in `exs`.
+  total fn satisfiesAllExamples (e : Expr) (exs : List Example) : Bool
+    = match exs with
+      | Nil => true
+      | Cons ex rest => if satisfiesExample e ex then satisfiesAllExamples e rest else false
+
+  /// Return the first candidate expression satisfying all examples, if any.
+  total fn firstValidCandidate (exs : List Example) (cands : List Expr) : Option Expr
+    = match cands with
+      | Nil => None
+      | Cons c rest => if satisfiesAllExamples c exs then Some c else firstValidCandidate exs rest
+
+  /// Total number of examples (initial + interactive feedback) in a synthesis problem.
+  total fn problemTotalExamples (p : Problem) : Nat
+    = length p.examples + length p.feedback
+
+  /// Execute a loop plan for up to `fuel` iterations from loop state `st`.
+  total fn planRunSteps (p : Plan) (n : Int) (st : List Int) (fuel : Nat) : List Int
+    decreases fuel
+    = if fuel = 0 then st
+      else if p.guard n st then planRunSteps p n (p.step n st) (fuel - 1)
+      else st
+
+  /// Check whether a loop plan's invariant holds on its initial state for input `n`.
+  total fn planHoldsAtInit (p : Plan) (n : Int) : Bool
+    = p.invariant n (p.init n)
+
+  theorem expr_size_pos (e : Expr) : exprSize e ≥ 1 := by { induction e }
+  theorem hole_count_le_size (e : Expr) : holeCount e ≤ exprSize e := by { induction e }
+  theorem fill_holes_complete (vals : List Int) (e : Expr) : holeCount (fillHoles vals e) = 0 := by { induction e }
+  theorem fill_holes_preserves_size (vals : List Int) (e : Expr) : exprSize (fillHoles vals e) = exprSize e := by { induction e }
+  theorem eval_lit (env : List Int) (c : Int) : evalExpr env (Lit c) = c := by { simp }
+  theorem eval_add (env : List Int) (a : Expr) (b : Expr) : evalExpr env (Add a b) = evalExpr env a + evalExpr env b := by { simp }
+  theorem satisfies_all_nil (e : Expr) : satisfiesAllExamples e Nil = true := by { simp }
+  theorem plan_run_zero (p : Plan) (n : Int) (st : List Int) : planRunSteps p n st 0 = st := by { simp }

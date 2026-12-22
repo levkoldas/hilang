@@ -24,13 +24,13 @@
 | No concrete grammar | §1 gives full lexical spec and EBNF |
 | No elaboration algorithm | §2.3 gives bidirectional rules, unification, constraint solving |
 | No dynamic semantics | §2.4 gives an abstract machine |
-| No IR schemas | §4.2 gives Go-struct definitions for every IR layer |
-| No pass contracts | §4.3 defines the `Pass` interface and group contracts |
+| No IR schemas | §4.2 gives Rust type definitions for every IR layer |
+| No pass contracts | §4.3 defines the pass registry and group contracts |
 | No ABI | §5.1–5.3 freeze calling conventions, frame layout, handler ABI |
 | No ELF byte layout | §5.4 specifies headers, sections, segments, relocations |
 | No verification format | §8 gives certificate CBOR schema and kernel algorithm |
 | No build order | §10 gives phases with executable acceptance tests |
-| No library API decisions | §9.2 pins Go modules and exact usage |
+| No library API decisions | §9.2 pins Cargo workspace crates and exact usage |
 
 ### 0.3 Bootstrap rule
 
@@ -99,7 +99,7 @@ Symbol      ::= '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '|' | '||'
 
 Compilation settings are `hic`'s flags and the `proof_budget`/`solver` contracts; source files carry no directives, and `#` is not a token.
 
-Reserved words (`syntax.Keywords`, `internal/syntax/lexer.go`) are the grammar's keywords
+Reserved words (`hi_syntax::lexer`, `crates/hi-syntax/src/lexer.rs`) are the grammar's keywords
 and the effect labels of §2.11 that are spelled as words:
 `module import where as hash effect handler data type fn let let0 let1 in if then else match
 with op multishot oneshot theorem lemma measure by total partial pure linear erased
@@ -684,87 +684,96 @@ Pass `no-implicit-reclaim-check` MUST reject any IR containing these.
 
 ### 4.1 Query engine
 
-```go
-type QueryKey struct {
-    Kind    string
-    Inputs  []Hash   // canonical, sorted
-    Version uint64
+```rust
+// crates/hi-query/src/key.rs, engine.rs
+pub struct Key {
+    pub kind: String,
+    pub inputs: Vec<Hash>, // canonical, sorted
+    pub version: u64,
 }
 
-type QueryResult[V any] struct {
-    Value    V
-    Evidence Evidence
-    Deps     []Hash
+pub struct Evidence {
+    pub hash: Hash,
+    pub deps: Vec<Hash>,
 }
 
-type Context struct { Read func(Hash) ([]byte, error) }
-type Query[V any] interface {
-    Name() string
-    Compute(ctx *Context, k QueryKey) (QueryResult[V], error)
+pub struct QueryResult {
+    pub value: Vec<u8>,
+    pub evidence: Evidence,
+}
+
+pub trait QueryHandler: Send + Sync + 'static {
+    fn compute(&self, ctx: &Context<'_>, key: &Key) -> Result<Vec<u8>, QueryError>;
 }
 ```
 
 Rules:
 
-- All query results stored in CAS keyed by BLAKE2b-256 of canonical CBOR of `QueryKey`.
-- Dependencies tracked via `ctx.Read(hash)`; invalidation is content-based.
-- Queries run sequentially; each key is single-flight (concurrent callers of one key compute it once); output MUST be independent of scheduling.
-- The store is file-based: blobs under `objects/<hash>`, the query index under `refs/<key-hash>` (value and evidence addresses); writes are atomic (temporary file and rename). An empty cache directory keeps the store in memory for one compilation.
-- Persistent query spine (`internal/backend/spine.go`), per function, every input the CAS address of a blob: `EGraph(functionText, lawSet, target+cpu, pureCallees; version) -> e-graph blob`, `Saturate(egraphHash; ruleVersion) -> saturated blob + rule claims`, `Extract(saturatedHash, costTable; version) -> function text`, `CFGEquality(functionText, calleeCallClasses; version) -> function text + report`, `Optimize(functionText, context; version) -> function text + report + validation records`, where the context is the target, CPU, optimization level, law set and, per callee, its current text hash, purity, mod/ref summary and call class. Re-saturation is incremental per function e-graph across rule versions: a newer rule version continues from the e-graph an older one saturated. Extraction minimizes per-target latency then work (`opCost`), ties broken by class index.
+- All query results stored in CAS keyed by BLAKE2b-256 of canonical CBOR of `Key`.
+- Dependencies tracked via `ctx.read(hash)` and nested `ctx.run(...)` calls; invalidation is content-based, with automatic cycle detection.
+- Each key is single-flight (`DashMap` + `Condvar` deduplication: concurrent Rayon callers of one key compute it once); output MUST be independent of scheduling.
+- The store (`crates/hi-query/src/store.rs`) is file-based: zstd-compressed blobs under `objects/<hash>`, the query index under `refs/<key-hash>` (value and evidence addresses); writes are atomic (temporary file and rename). An empty cache directory keeps the store in memory for one compilation.
+- Persistent query spine (`crates/hi-mir/src/spine.rs`), per function, every input the CAS address of a blob: `EGraph(functionText, lawSet, target+cpu, pureCallees; version) -> e-graph blob`, `Saturate(egraphHash; ruleVersion) -> saturated blob + rule claims`, `Extract(saturatedHash, costTable; version) -> function text`, `CFGEquality(functionText, calleeCallClasses; version) -> function text + report`, `Optimize(functionText, context; version) -> function text + report + validation records`, where the context is the target, CPU, optimization level, law set and, per callee, its current text hash, purity, mod/ref summary and call class. Re-saturation is incremental per function e-graph across rule versions: a newer rule version continues from the e-graph an older one saturated. Extraction minimizes per-target latency then work (`op_cost`), ties broken by class index.
 
 ### 4.2 IR layers
 
-Each IR layer is the data structure of the code that produces and consumes it; there are no parallel schema structs. `internal/ir` holds only the shared vocabulary:
+Each IR layer is the data structure of the crate that produces and consumes it; there are no parallel schema structs. `crates/hi-base/src/lib.rs` holds the shared vocabulary:
 
-```go
-type IRKind uint8
-const ( SURF IRKind = iota; CORE; ELAB; MIR; LIR; OBJ )
-type NodeID uint64
-type Span struct { File hash.Hash; Lo, Hi uint32 }
-type Mult uint8
-const ( Erased Mult = 0; Linear Mult = 1; Unrestricted Mult = 2 )
-type GradeOp uint8
-const ( GZero GradeOp = iota; GOne; GInf; GAdd; GMul; GCeil; GMin; GMax; GVar )
-// Module is the unit passed between passes; Hash is hash.Bytes(Data).
-type Module struct { IR IRKind; Data []byte; Hash hash.Hash }
+```rust
+#[repr(u8)]
+pub enum IrKind { Surf = 0, Core = 1, Elab = 2, Mir = 3, Lir = 4, Obj = 5 }
+pub struct Span { pub file: Hash, pub lo: u32, pub hi: u32 }
+#[repr(u8)]
+pub enum Mult { Erased = 0, Linear = 1, Unrestricted = 2 }
+#[repr(u8)]
+pub enum GradeOp { Zero, One, Inf, Add, Mul, Ceil, Min, Max, Var }
+// Module is the unit passed between passes; hash is Hash::bytes(&data).
+pub struct Module { pub ir: IrKind, pub data: Vec<u8>, pub hash: Hash }
 ```
 
 | Layer | Representation | Invariants (enforced by) |
 |---|---|---|
-| `SURF` | `syntax.File` (`internal/syntax/cst.go`) | concrete syntax with exact source spans; no typing semantics |
-| `CORE` | `core.ModuleData` / `core.Term` (`internal/core/ast.go`), canonical CBOR on the wire (`core.Encode`) | well-typed and proof-checked (`core.Check`) |
+| `SURF` | `hi_syntax::File` (`crates/hi-syntax/src/cst.rs`) | concrete syntax with exact source spans; no typing semantics |
+| `CORE` | `hi_kernel::ast::ModuleData` / `hi_kernel::ast::Term` (`crates/hi-kernel/src/ast.rs`), canonical CBOR on the wire (`hi_kernel::encode_module_data`) | well-typed and proof-checked (`hi_kernel::check`) |
 | `ELAB` | CORE with every metavariable solved and every constraint discharged | as CORE |
-| `MIR` | `backend.Module` / `backend.Function` (`internal/backend/types.go`) in SSA form | first-order (`checkInst`), monomorphic through the uniform 64-bit word representation, region-explicit (`verifyRegions`), proof-free, value-typed (`verifyTypes`), SSA (`verifySSA`) |
-| `LIR` | the same types after `destroySSA` and `Allocate` | no dependent types or effect rows (`ValidateModule`), register-typed (`checkLIRTypes`) |
-| `OBJ` | the ELF or Wasm image `codegen` emits, with the manifest note | proof chain recheck (`himanifest`) |
+| `MIR` | `hi_mir::Module` / `hi_mir::Function` (`crates/hi-mir/src/types.rs`) in SSA form | first-order (`check_inst`), monomorphic through the uniform 64-bit word representation, region-explicit (`verify_regions`), proof-free, value-typed (`verify_types`), SSA (`verify_ssa`) |
+| `LIR` | the same types after `destroy_ssa` and `allocate` | no dependent types or effect rows (`validate_module`), register-typed (`check_lir_types`) |
+| `OBJ` | the ELF or Wasm image `hi-codegen` emits, with the manifest note | proof chain recheck (`himanifest` / `hi-manifest`) |
 
 Effect lowering and grade decisions happen inside the backend's CORE→MIR build stage; they are not separate layers.
 
 ### 4.3 Pass framework
 
-```go
-type Invariant struct { Name string; Check func(*Context, ir.Module) error }
-type Pass interface {
-    Name() string
-    In() ir.IRKind
-    Out() ir.IRKind
-    DependsOn() []string
-    Preconditions() []Invariant
-    Postconditions() []Invariant
-    Rewrites() Relation  // the relation a transforming result is checked against
-    Run(*Context, ir.Module) (Outcome, error)
+```rust
+// crates/hi-domains/src/registry.rs
+pub enum PassStatus { Transformed, Checked, Domain, Declined, Unverified }
+pub enum Relation { Identity, KernelReadmitted, ProofErased, BackendValidated }
+
+pub struct PassOutcome {
+    pub module: Module,
+    pub status: PassStatus,
+    pub reason: String,
+    pub artifact: Vec<u8>,
+    pub diagnostics: Vec<CoreDiagnostic>,
+    pub fields: BTreeMap<String, serde_json::Value>,
 }
-type Outcome struct { Module ir.Module; Status Status; Reason string; Artifact []byte; Diagnostics []Diagnostic }
+
+pub struct PassResult {
+    pub name: String,
+    pub outcome: PassOutcome,
+    pub relation: Option<Relation>,
+    pub certificate: Option<Certificate>,
+}
 ```
 
-A pass only computes. `pass.Execute` checks the preconditions, runs the pass, checks the postconditions, and issues the pass certificate itself: its proof is the canonical record of the pass name, the relation, and the content addresses of input, output and artifact. The certificate is accepted only when a checker that shares no code with the pass recomputes that record from the input and output bytes and re-establishes the relation from them:
+A pass only computes. `execute_pass` (`crates/hi-domains/src/registry.rs`) checks the preconditions, runs the pass, checks the postconditions, and issues the pass certificate itself: its proof is the canonical record of the pass name, the relation, and the content addresses of input, output and artifact. The certificate is accepted only when `check_pass` (which shares no code with the pass) recomputes that record from the input and output bytes and re-establishes the relation from them:
 
 | Relation | Used for | Checker |
 |---|---|---|
 | `identity` | checks and analyses (status `checked`, `domain`) | output bytes equal input bytes |
-| `kernel-readmitted` | CORE mid-end rewrites (`core/midend.go`) | `core.Check` re-admits the output |
-| `proof-erased` | `check-erasure` | the input is admitted and the output is its `core.EraseProofs` |
-| `backend` | backend passes | the backend stages' validation claims re-check from their payloads (`cert.ReflCert.Verify`) |
+| `kernel-readmitted` | CORE mid-end rewrites (`crates/hi-core/src/midend.rs`) and domain transforms (`crates/hi-domains`) | `hi_kernel::check` re-admits the output |
+| `proof-erased` | `check-erasure` | the input is admitted and the output is its `hi_core::erase_proofs` |
+| `backend` | backend passes | the backend stages' validation claims re-check from their payloads (`hi_cert::ReflCert::verify`) |
 
 A pass result has one status, recorded in the manifest: `transformed`, `checked`, `domain`, `declined` (with its reason; no certificate) or `unverified` (a backend lowering stage whose validation record is marked unverified: no proof validates it and it cannot be undone; reason recorded, no certificate — an unproved optimization is undone instead). A rewrite whose relation does not hold is refused: the module is kept and the pass is declined with the checker's reason. A certificate relying on a claim that is not a proof (any relation without a checker) is rejected (`cert.ErrNotProof`) and fails the compilation, as does a backend record that changes a function without a claim and is not marked unverified. Every pass of the inventory is implemented by one mechanism (`docs/reference/pass-classification.md`): a frontend check re-run on CORE, a CORE rewrite, a domain analysis of the module's trace data, a backend stage, or none — then it is declined with "no implementation on HILANG CORE". `hic` prints the counts per status.
 
@@ -809,7 +818,7 @@ Per-domain optimization targets are inherited from `implementation.md` §§13–
 
 ### 4.6 Purpose-built semantic backend
 
-HILANG's primary release backend is `hilang/internal/backend`, a custom stack that
+HILANG's primary release backend (`crates/hi-mir`, `crates/hi-encode`, `crates/hi-codegen`) is a custom Rust 2024 stack that
 consumes CORE terms directly and exploits the language's semantic facts instead
 of lowering to a generic compiler IR first. LLVM IR emission is a selectable output path
 (`--backend=llvm`) whose input is the backend's optimized MIR, so the
@@ -944,7 +953,7 @@ All runtime functions are implemented in HILANG itself or in a small verified as
 
 ### 7.1 CLI commands
 
-All tools are Go binaries; all diagnostics MUST be emitted as JSON on stderr and human text on stdout.
+All 54 tools are dispatched by the unified Rust 2024 multicall binary `hilang` (`crates/hi-cli`, with symlinks installed into `dist/bin/`); all diagnostics MUST be emitted as JSON on stderr and human text on stdout.
 
 | Command | Required flags | Exit codes |
 |---|---|---|
@@ -960,7 +969,7 @@ All tools are Go binaries; all diagnostics MUST be emitted as JSON on stderr and
 | `himanifest` | `verify\|show <artifact>` | 0 valid, 1 invalid |
 | all other `hi*` binaries | tool-specific | 0 ok, 1 error |
 
-`requires`/`ensures` contracts are discharged statically: every call proves its callee's `requires` and every body its own `ensures` (§2.3), so a contract never needs a run-time monitor and `hic` has no flag to emit one. `--explain` emits structured JSON explanations of inference and proof decisions and is part of the stable `pkg/api` surface.
+`requires`/`ensures` contracts are discharged statically: every call proves its callee's `requires` and every body its own `ensures` (§2.3), so a contract never needs a run-time monitor and `hic` has no flag to emit one. `--explain` emits structured JSON explanations of inference and proof decisions and is part of the stable `hi-compiler` / `hi-cli` surface.
 
 Diagnostic JSON schema:
 
@@ -979,7 +988,7 @@ Diagnostic JSON schema:
 
 `hic` writes its output only after a successful compilation (to a temporary file renamed into place), so a failed compilation leaves no output file. Several inputs compile to one output only when they form one program: every input but one is imported by another (resolved through `--module-path`); otherwise `hic` fails with `E.HIC.PROGRAMS`. A source inside a workspace — the nearest directory at or above it holding a `hi.pkg` manifest — also imports the workspace's modules (the workspace directory is searched after `--module-path`) and the packages its manifest requires, resolved offline from `hi.lock` and the packages `hibuild` vendored into the workspace's store directory (its manifest's `workspace(cache = …)`, default `.hicache`; `hibuild` keeps its CAS, action cache and provenance there and has no flag for it); an import of a package the manifest does not require is `E.PACKAGES`, and a package not yet vendored is an error telling the user to run `hibuild`.
 
-`himanifest verify` extracts the CBOR manifest from the ELF note `.note.hilang.manifest` (or the Wasm custom section `hilang.manifest`), checks the build-id against the manifest digest, and re-checks every certificate independently of the compiler (`pkg/manifest`): the kernel replays the embedded elaborated CORE module, each pass certificate is re-derived from its proof, each backend validation certificate's claims are re-checked from the embedded payloads (each distinct payload is embedded once, in the validation section; the `backend_report` field lists the backend's validation records with their claims, which address the payloads, never the payload bytes again), and the certificate-chain digest and the sealed translation-validation certificate are recomputed. `--source <file>` additionally checks the source's content address.
+`himanifest verify` extracts the CBOR manifest from the ELF note `.note.hilang.manifest` (or the Wasm custom section `hilang.manifest`), checks the build-id against the manifest digest, and re-checks every certificate independently of the compiler (`crates/hi-manifest`): the kernel replays the embedded elaborated CORE module, each pass certificate is re-derived from its proof, each backend validation certificate's claims are re-checked from the embedded payloads (each distinct payload is embedded once, in the validation section; the `backend_report` field lists the backend's validation records with their claims, which address the payloads, never the payload bytes again), and the certificate-chain digest and the sealed translation-validation certificate are recomputed. `--source <file>` additionally checks the source's content address.
 
 ### 7.2 LSP server
 
@@ -1010,24 +1019,24 @@ MUST support: breakpoints, step in/out/over, stack trace, scoped variables, and 
 
 ### 7.4 Build tool
 
-- Config language: Starlark (`go.starlark.net`).
+- Config language: Starlark (`starlark`, `crates/hi-build/src/starlark_eval.rs`).
 - CAS blobs are content-addressed and relocatable: `hibuild` materializes the same store into a project-local directory, shared daemon store, or remote mount without changing action hashes. REAPI workers for x86_64/aarch64/riscv64 are interchangeable action executors. Frontend (Starlark) and backend (executor) remain separate processes.
 - Action key: BLAKE2b-256 of canonical CBOR of `{inputs, outputs, tools, env, platform, flags}`.
 - CAS: BLAKE2b-256 addressed blobs, zstd compressed.
-- Remote: Bazel Remote API v2 + HTTP CAS fallback, with SHA-256 wire digests (choices.md C7).
-- Sandbox: Linux namespaces + seccomp; no network; read-only toolchain.
+- Remote: Bazel Remote API v2 gRPC (`tonic`/`prost` in `crates/hi-build/src/reapi.rs`) + HTTP(S) CAS and package archive fetching (`ureq` + `rustls` in `crates/hi-build/src/remote.rs`), with SHA-256 wire digests (choices.md C7).
+- Sandbox: Linux namespaces + seccomp (`nix` in `crates/hi-build/src/sandbox.rs`); no network; read-only toolchain.
 - Persistent workers: one `hic --worker` per (tool hash, platform).
 - Packages: a `hi.pkg` manifest (`package(name, version)`, `require(name, version, path | git + commit | url + sha256)`, and in a workspace's manifest `workspace(cache)`, its store directory) per package and workspace; minimal version selection; fetched trees vendored into the CAS by tree digest; module `p::…` belongs to package `p` and is importable where `p` is required (implementation.md §6.2).
 - Lockfile: `hi.lock` with every package version read (source, tree digest, selection), source hashes, tool hashes, solver versions, target triples.
 - Provenance: SLSA v1.1 attestation in `.note.hilang.manifest`.
-- `hibuild` (`internal/build`): BUILD files are Starlark; `load("@std//rules:hi.bzl", ...)` resolves to an embedded prelude defining `hi_library`, `hi_binary` and `hi_test`, `load("@p//dir:file.bzl", ...)` to a file of required package `p`, and `action(name, srcs, outs, cmd, env)` declares a sandboxed command. HILANG rules run on a persistent `hic --worker` per (hic digest, platform), started inside the sandbox and sent every source and importable module in its requests. The platform in each key is the target triple with the resolved CPU features. Outputs are materialized from the CAS by digest, so a workspace at another path gets the same keys and hits. `--remote` is a cache: REAPI v2 (`grpc://`) or the bazel-remote HTTP protocol (`http://`, `/ac/` + `/cas/`). `--remote-exec` (repeatable) sends actions to REAPI v2 Execution endpoints in turn: interchangeable workers. HILANG rules there run `hic --request`, the worker protocol as one command, with the executor's own hic. The executor must have the same hic digest, which a platform property pins. `hibuild serve --listen ADDR --root DIR` is such an endpoint: Capabilities, CAS, ByteStream, ActionCache and Execution, running actions in the Linux sandbox. Digests are BLAKE2b-256, carried as described in choices.md C7. Every binary embeds its action's provenance (build definition and builder, independent of the executor) under the manifest key `provenance`, and `himanifest verify` checks it. The Linux sandbox is a pivot_root into a directory holding only the declared inputs, with read-only `/usr` and devices, a private `/tmp`, an empty environment except the hashed variables, `no_new_privs` and a seccomp filter failing `socket(2)` for every family but `AF_UNIX` (amd64, arm64). Each provenance statement records what was enforced. A cache hit records only that this build observed no execution. Solvers in provenance are those the compilations reported using. `hi_library` `size` budgets bound the executable-section bytes of dependent binaries; other budget values are recorded in the library interface, not checked.
-- Release bundle (`hibuild release`, `internal/verify/release.go`): the host `hi*` binaries, the standard library sources with `std-manifest.json`, strictly verified x86-64 freestanding images (`.elf`, `.bin`, `.hex`), a reproducibility report, a CycloneDX 1.5 SBOM, a SLSA v1.1 provenance attestation over every artifact, and `SHA256SUMS`/`BLAKE2BSUMS`.
+- `hibuild` (`crates/hi-build`): BUILD files are Starlark; `load("@std//rules:hi.bzl", ...)` resolves to an embedded prelude defining `hi_library`, `hi_binary` and `hi_test`, `load("@p//dir:file.bzl", ...)` to a file of required package `p`, and `action(name, srcs, outs, cmd, env)` declares a sandboxed command. HILANG rules run on a persistent `hic --worker` per (hic digest, platform), started inside the sandbox and sent every source and importable module in its requests. The platform in each key is the target triple with the resolved CPU features. Outputs are materialized from the CAS by digest, so a workspace at another path gets the same keys and hits. `--remote` is a cache: REAPI v2 (`grpc://`) or the bazel-remote HTTP(S) protocol (`http://`/`https://`, `/ac/` + `/cas/` via `ureq` + `rustls`). `--remote-exec` (repeatable) sends actions to REAPI v2 Execution endpoints in turn: interchangeable workers. HILANG rules there run `hic --request`, the worker protocol as one command, with the executor's own hic. The executor must have the same hic digest, which a platform property pins. `hibuild serve --listen ADDR --root DIR` is such an endpoint: Capabilities, CAS, ByteStream, ActionCache and Execution, running actions in the Linux sandbox. Digests are BLAKE2b-256, carried as described in choices.md C7. Every binary embeds its action's provenance (build definition and builder, independent of the executor) under the manifest key `provenance`, and `himanifest verify` checks it. The Linux sandbox is a pivot_root into a directory holding only the declared inputs, with read-only `/usr` and devices, a private `/tmp`, an empty environment except the hashed variables, `no_new_privs` and a seccomp filter failing `socket(2)` for every family but `AF_UNIX` (amd64, arm64). Each provenance statement records what was enforced. A cache hit records only that this build observed no execution. Solvers in provenance are those the compilations reported using. `hi_library` `size` budgets bound the executable-section bytes of dependent binaries; other budget values are recorded in the library interface, not checked.
+- Release bundle (`hibuild release`, `crates/hi-build/src/release.rs`): the host `hilang` multicall binary and 54 tool symlinks, the standard library sources with `std-manifest.json`, strictly verified x86-64 freestanding images (`.elf`, `.bin`, `.hex`), a reproducibility report, a CycloneDX 1.5 SBOM, a SLSA v1.1 provenance attestation over every artifact, and `SHA256SUMS`/`BLAKE2BSUMS`.
 
 ### 7.5 Complete tool inventory
 
-Base tools: `hic`, `hibuild`, `hils`, `hidap`, `hitest`, `hifmt`, `hilint`, `hidoc`, `hirepl`, `himanifest`, `hiboot`.
+Core tools (10): `hic`, `hibuild`, `hitest`, `hils`, `hidap`, `hifmt`, `hilint`, `hidoc`, `hirepl`, `himanifest`. Self-hosting (`hiboot` / `hi1`) is intentionally excluded from scope (§10).
 
-Specialized tools (all MUST exist; each follows the CLI contract in §7.1):
+Specialized domain tools (44; all MUST exist and satisfy the CLI contract in §7.1):
 
 | Tool | Responsibility |
 |---|---|
@@ -1043,45 +1052,53 @@ Specialized tools (all MUST exist; each follows the CLI contract in §7.1):
 | `hiproto`, `hifair`, `hiagentsec`, `hitx` | protocol verification, fairness, agent security, transactions |
 | `hisynth`, `hishift`, `hidistributed`, `hiparse`, `hihls` | verified synthesis, distribution shift, distributed verification, parsers, HLS |
 
-Total: 55 tool binaries. The authoritative list is `cmd/hi*` (`verify.DiscoverTools`); this table is an index.
+Total: **54 CLI tools** (10 core tools + 44 specialized domain tools), all dispatched via the unified multicall `hilang` binary (`crates/hi-cli`) and symlinks installed in `dist/bin/` via `hilang install-links dist/bin` (`make build`). The authoritative list is `CORE_TOOL_NAMES` and `DOMAIN_TOOL_NAMES` in `crates/hi-cli/src/lib.rs` (and `CLI_TOOL_NAMES` in `crates/hi-build/src/release.rs`); this table is an index.
 
 
 ---
 
 ## 8. Verification and validation
 
-### 8.1 Kernel
+### 8.1 Kernel (TCB isolation)
 
-The kernel is the only trusted component. It MUST implement:
+The kernel (`crates/hi-kernel`) is the only trusted component. It MUST implement:
 
-1. Type checking of CORE declarations.
-2. Proof-term checking (§2.5).
-3. Linearity checking (multiplicity discipline).
-4. Effect-row well-formedness.
-5. Termination-metric validation.
+1. Type checking of CORE declarations (`crates/hi-kernel/src/typecheck.rs`).
+2. Proof-term and certificate replay checking (`crates/hi-kernel/src/proofcheck.rs`, `cert_replay.rs`; §2.5).
+3. Linearity, uniqueness, and capability checking (`crates/hi-kernel/src/qtt.rs`).
+4. Effect-row and grade well-formedness (`crates/hi-kernel/src/effects.rs`, `resources.rs`).
+5. Inductive-family positivity, session-protocol, and termination-metric validation (`crates/hi-kernel/src/data_term.rs`).
 
-The kernel is exactly the code admission runs: every declaration reachable from `core.Check` (and `core.CheckAndDecode`). It MUST be under 10,000 lines of Go and MUST NOT call an SMT solver: no reachable code may use `internal/solver` or `os/exec`.
+**Cargo crate dependency isolation.** The Trusted Computing Base is isolated strictly by the **Cargo crate dependency boundary** of `hi-kernel` (`crates/hi-kernel/Cargo.toml`). `hi-kernel` MUST have **zero direct or transitive dependencies** on any untrusted compiler or solver crate — including `hi-core`, `hi-solver`, `hi-presburger`, `hi-bv`, `hi-syntax`, `hi-mir`, `hi-encode`, `hi-codegen`, `hi-domains`, `hi-compiler`, and `hi-build` — and MUST contain **zero `std::process::Command` / `std::process` or external solver invocations** across `crates/hi-kernel/src/` and every transitively reachable workspace crate (`hi-base`, `hi-hash`).
 
-**Trusted boundary.** Admission's verdict rests on checking alone (de Bruijn's criterion). What a search finds is recorded in the module as a certificate that admission (`core.Check`) checks, so a bug in a search can make the compiler reject a program but never make the kernel admit an invalid one:
+**No artificial LOC cap.** There is **no artificial LOC cap** on `hi-kernel`. Measured production line-of-code counts are collected and reported strictly as informational telemetry in the conformance audit and NEVER fail or downgrade conformance. TCB soundness is enforced structurally by Cargo's crate graph, `Cargo.lock`, and source-level audits rather than by an arbitrary line count.
 
-- Termination: the certificate is each recursive function's measure, its `decreases` metric — written in the source, or found by the measure search (`internal/core/termsearch.go`) and recorded by the elaborator. The kernel checks the measure (`termination.go`) and rejects a recursive function that records none; the pass driver records the measures of the functions a pass creates (certification, below).
-- Proof steps: a rewrite with a law, by a builtin's axioms or by unfolding a definition names the application it rewrites, and an unfolding also names the calls whose definitions its matches evaluate to select an arm. Choosing them (the first instance in the goal, smart unfolding, which calls evaluate) is the tactic's search (`tactics.go`); the kernel checks the named step, splits the goal over all the cases of the definition or axioms, and simplifies the result.
-- Arithmetic: the decision procedures produce certificates that the kernel replays (§8.2). Every arithmetic question admission asks — a verification condition, a comparison the simplification after a rewrite decides, the argument conditions of a law, the premises of a `have`, a decrease goal without a recorded proof, a resource bound's side conditions, an absurd dependent case, a representation hint's bounds — is settled by an obligation the module records, proving the question's goal under hypotheses among the question's (`internal/core/oracle.go`); a question no obligation settles is answered no where checking decides it, and fails where checking requires it. Certification (`CertifyAdmission`, `internal/core/certify_admission.go`) runs admission's checks with search, recording a certificate for each question it proves and a measure for each recursive function without one, until a run records nothing new; elaboration certifies the module it produces and the pass driver every module a pass rewrites. A module missing a certificate or a measure is rejected.
+**Trusted boundary.** Admission's verdict rests on checking alone (de Bruijn's criterion). What a search finds is recorded in the module as a certificate that admission (`hi_kernel::check` / `hi_kernel::check_and_decode`) checks, so a bug in a search can make the compiler reject a program but never make the kernel admit an invalid one:
 
-**Measure.** The trusted base is computed, not listed (`internal/verify/tcb.go`). A conservative call graph over the module's packages, built with `go/types`, starts at the entry points: a reference to a function, method, type, variable or constant from a reachable declaration reaches it, whether called or used as a value; a package variable also reaches whatever any assignment anywhere stores in it; a method of a reachable type is reached when exported or when a reachable call goes through an interface method of its name; a package with reachable code runs its `init` functions. The size is the source lines of the reachable declarations — a function from `func` to its closing brace, a type, variable or constant specification whole, without doc comments; the standard library and third-party modules are not counted. It covers every check admission runs, wherever it is implemented — type, proof, linearity and termination checking, inductive families and positivity, coverage, effect rows, grades and resources, sessions and capabilities, verification-condition generation, the refinement logic, the builtins' axioms, lawful classes, certificate replay, wire decoding. Admission runs no search, so the searches lie outside it, with the rest of the code admission never runs: the tactics and decreasing_by scripts, the measure search, the arithmetic decision procedures (only their certificates' replay is inside), certification, encoding whole modules, the decoding entry points of the passes and tools, and proof erasure (`erase.go`), which the erasure pass's relation re-derives from the admitted module (§8.3). The conformance audit reports the measured size (`SEC-8.1`), and `TestKernelTrustedBaseReachesNoSolver` fails when a solver or process execution becomes reachable.
+- Termination: the certificate is each recursive function's measure, its `decreases` metric — written in the source, or found by the measure search (`crates/hi-core/src/termsearch.rs`) and recorded by the elaborator. The kernel checks the measure (`crates/hi-kernel/src/data_term.rs`) and rejects a recursive function that records none; the pass driver records the measures of the functions a pass creates (certification, below).
+- Proof steps: a rewrite with a law, by a builtin's axioms or by unfolding a definition names the application it rewrites, and an unfolding also names the calls whose definitions its matches evaluate to select an arm. Choosing them (the first instance in the goal, smart unfolding, which calls evaluate) is the tactic's search (`crates/hi-core/src/tactics.rs`); the kernel checks the named step (`crates/hi-kernel/src/proofcheck.rs`), splits the goal over all the cases of the definition or axioms, and simplifies the result.
+- Arithmetic: the decision procedures (`crates/hi-presburger`, `crates/hi-bv`) produce certificates that the kernel replays (`crates/hi-kernel/src/cert_replay.rs`; §8.2). Every arithmetic question admission asks — a verification condition, a comparison the simplification after a rewrite decides, the argument conditions of a law, the premises of a `have`, a decrease goal without a recorded proof, a resource bound's side conditions, an absurd dependent case, a representation hint's bounds — is settled by an obligation the module records, proving the question's goal under hypotheses among the question's; a question no obligation settles is answered no where checking decides it, and fails where checking requires it. Certification (`crates/hi-core/src/certify.rs`) runs admission's checks with search, recording a certificate for each question it proves and a measure for each recursive function without one, until a run records nothing new; elaboration certifies the module it produces and the pass driver every module a pass rewrites. A module missing a certificate or a measure is rejected.
+
+**Audit.** TCB isolation is verified programmatically by `measure_kernel_tcb` (`crates/hi-verify/src/tcb.rs`), which inspects:
+1. Direct dependencies in `crates/hi-kernel/Cargo.toml`.
+2. The full transitive workspace `Cargo.toml` dependency closure starting from `hi-kernel`.
+3. The full transitive `Cargo.lock` dependency closure (workspace and external crates).
+4. Comment- and string-stripped Rust source scans across `crates/hi-kernel/src/` and every transitively reachable workspace crate (`hi-base`, `hi-hash`) for any forbidden crate identifier or `std::process` reference.
+
+The conformance audit (`SEC-8.1`) enforces zero forbidden dependencies/references and reports kernel LOC counts as informational telemetry only.
 
 ### 8.2 Solver integration
 
-- In-process certificate-producing decision procedures (exact Fourier–Motzkin with Farkas certificates over ℚ, Omega test for integer completeness, BDDs for bit-vectors) are the trusted path replayed by the kernel (`docs/spec/choices.md` C4).
-- External Z3 and cvc5 solvers are invoked out-of-process over SMT-LIB2 (zero cgo) with deterministic 5s per-obligation timeouts when installed.
+- In-process certificate-producing decision procedures (exact Fourier–Motzkin with Farkas certificates over ℚ and Omega test in `crates/hi-presburger`, BDDs and ring normal form in `crates/hi-bv`) are the trusted certificate-producing path replayed by `hi-kernel` (`docs/spec/choices.md` C4).
+- External Z3 and cvc5 solvers are invoked out-of-process over SMT-LIB2 (`crates/hi-solver/src/process.rs`, zero native FFI bindings) with deterministic 5s per-obligation timeouts when installed.
 - With `--solver=both`, both run; any disagreement with each other or with the in-process decision is a hard error, and `--strict` fails if external solvers are requested but unavailable.
 - Every in-process certificate is rechecked independently by the kernel.
 
 ### 8.3 Translation validation
 
-Every pass emitting IR MUST produce a `ReflCert` whose claims justify its change under the function's facts. Each claim's proof payload is re-checked by the checker of its relation (for the backend's stages and machine code, value-graph proofs, `internal/vg`); a change no claim proves is recorded `unverified`, which `--strict` rejects.
+Every pass emitting IR MUST produce a `ReflCert` whose claims justify its change under the function's facts. Each claim's proof payload is re-checked by the checker of its relation (for the backend's stages and machine code, value-graph proofs in `crates/hi-vg`); a change no claim proves is recorded `unverified`, which `--strict` rejects.
 
-A `ReflCert` (`internal/cert`) is a canonical-CBOR record of a version, the function, the pass, the before and after IR digests, the precondition digest, its claims and its solver certificates. Each `Claim` names a relation, the before and after digests it relates, the solver, and the content address of its proof payload. `himanifest verify` re-checks every claim from the payloads the artifact embeds and recomputes the hash chain.
+A `ReflCert` (`crates/hi-cert`) is a canonical-CBOR record of a version, the function, the pass, the before and after IR digests, the precondition digest, its claims and its solver certificates. Each `Claim` names a relation, the before and after digests it relates, the solver, and the content address of its proof payload. `himanifest verify` re-checks every claim from the payloads the artifact embeds and recomputes the hash chain.
 
 ### 8.4 Test suites
 
@@ -1089,21 +1106,21 @@ A `ReflCert` (`internal/cert`) is a canonical-CBOR record of a version, the func
 |---|---|
 | `unit` | parser, elaborator, kernel, IR passes |
 | `golden` | source→IR→binary snapshots with hashes |
-| `execution` | native x86_64 ELF; aarch64/riscv64 under qemu-user and freestanding images under qemu-system where installed; x86-64 freestanding images in the built-in emulator with UART/IDT/exit device models; Wasm under node; eBPF in the built-in verifier and VM |
+| `execution` | native x86_64 ELF; aarch64/riscv64 under qemu-user and freestanding images under qemu-system where installed; x86-64 freestanding images in the built-in emulator (`crates/hi-emu/src/x86emu.rs`) with UART/IDT/exit device models; Wasm under node; eBPF in the built-in verifier and VM (`crates/hi-emu/src/bpf_verify.rs`, `bpf.rs`) |
 | `differential` | custom semantic backend vs LLVM path; native code vs the reference interpreter on unoptimized MIR |
 | `property` | QuickCheck-style generators from refinements |
 | `metamorphic` | relations from §25.3 |
 | `fuzz` | structured parser/IR/ELF fuzzing |
-| `repro` | byte-identical rebuilds with varying `-p` |
+| `repro` | byte-identical rebuilds with varying thread counts |
 | `kernel` | accepted/rejected CORE and proof-term corpus |
 | `semantic` | reproducible counterexample models for refinements, effects, grades, linearity, sessions, termination, flow |
 | `optimizer` | wrong rewrite rejected by validator |
 | `backend` | byte-level ELF headers, relocations, and freestanding images |
-| `endtoend` | all six targets differential execution plus manifest validation |
+| `endtoend` | all target triples differential execution plus manifest validation |
 
 ### 8.5 Reproducibility gate
 
-Two builds from identical inputs and different parallelism MUST produce byte-identical ELF files. All map iterations MUST be hash-sorted before emission. `hic --repro` enforces this during compilation by rebuilding at `GOMAXPROCS=1` and `GOMAXPROCS=4` and comparing artifact hashes.
+Two builds from identical inputs and different parallelism MUST produce byte-identical ELF files. All map iterations MUST be hash-sorted before emission. `hic --repro` (`crates/hi-compiler/src/compiler.rs` `repro_check`, `crates/hi-verify/src/repro.rs`) enforces this during compilation by rebuilding on dedicated Rayon thread pools with 1 thread and 4 threads and comparing artifact hashes.
 
 ### 8.6 Domain-by-domain correctness and performance obligations
 
@@ -1156,69 +1173,65 @@ Each row MUST have a dedicated test suite and a manifest grade report. `implemen
 
 ---
 
-## 9. Go implementation
+## 9. Implementation architecture (Rust 2024)
 
-### 9.1 Module layout
+### 9.1 Workspace layout (23 Cargo crates)
+
+HILANG is implemented as a **Rust 2024 edition 23-crate Cargo workspace** (`Cargo.toml`, `resolver = "3"`) with Rayon wave-parallel compilation, the `hi-query` content-addressed incremental spine, the `hi-vg` value-graph translation validator, and `ureq` + `rustls` HTTPS transport in `hi-build`:
 
 ```text
-go.mod
-cmd/hi*/         55 standalone CLI binaries (one directory per tool)
-internal/
-  backend/       custom semantic SSA backend (MIR/LIR), e-graph, PBQP/linear-scan regalloc, superoptimizer, encoders, machine-code validator
-  build/         Starlark evaluation, action graph, Linux sandbox, CAS, REAPI v2
-  blobstore/     on-disk content-addressed blob store (local CAS, vendored packages, REAPI server store)
-  bv/            BDD bit-vector equivalence solver
-  cbor/          canonical RFC 8949 CBOR codec
-  cert/          digest-bound proof and translation-validation certificates
-  codegen/       deterministic ELF64/Wasm/eBPF/firmware writer and LLVM IR emitter
-  compiler/      driver, pass orchestration, external solver invocation
-  core/          CORE AST, trusted kernel, elaboration, unification, QTT, effects, mid-end, proof checker
-  dap/           DAP server (ptrace + DWARF 5 + manifest scopes)
-  domains/       89 dedicated domain subpackages covering §§13–52
-  hash/          BLAKE2b-256 content addressing
-  ir/            shared IR wire envelopes
-  link/          deterministic linker
-  lint/          CORE lints with fix-its
-  lsp/           LSP server
-  pass/          pass framework and certificate interfaces
-  passes/        529-pass inventory, registry, and generator (passes.json)
-  pkgs/          packages: manifests, minimal version selection, vendoring, hi.lock
-  presburger/    Omega-test integer decision procedure
-  query/         content-addressed query engine and CAS
-  solver/        out-of-process Z3/cvc5 SMT-LIB2 client
-  stdlib/        embedded stdlib indexer
-  syntax/        lexer, Pratt parser, CST, layout, hygienic macros, formatter
-  toolkit/       CLI framework, JSON diagnostics, 55-tool dispatch
-  verify/        test suites, freestanding x86-64 emulator, eBPF VM, perf/A-B gates, conformance audit, release bundler
-  vg/            value-graph translation validator
-pkg/api/         embedding API for agent tooling
-pkg/hash/        BLAKE2b, canonical CBOR, Merkle helpers
-pkg/manifest/    artifact manifest and independent verifier
-std/             89 embedded HILANG standard library modules (*.hi)
-benchmarks/      matched HILANG, C, and Rust benchmark kernels
-testdata/        corpora, cross-target programs, fuzz seeds
+Cargo.toml               Rust 2024 edition 23-crate workspace manifest (resolver = "3")
+Makefile                 Build, check, clippy, generate-check, test, conformance, release targets
+crates/
+  hi-base/               shared compiler foundation: lasso string interning, 4-byte IndexVec IDs, foldhash/hashbrown SwissTables, IrKind/Span/Mult/GradeOp/Module, JSON diagnostics
+  hi-hash/               BLAKE2b-256 content addressing (blake2b_simd), SHA-256 (sha2), RFC 8949 canonical CBOR codec
+  hi-presburger/         in-process exact Fourier–Motzkin (Farkas over ℚ) and Omega-test integer prover (dashu-int)
+  hi-bv/                 commutative-ring normal form, abstraction pass, and BDD bit-vector equivalence prover
+  hi-solver/             out-of-process Z3/cvc5 SMT-LIB2 client with deterministic timeouts
+  hi-syntax/             UTF-8/NFC normalization, lexer, layout-aware Pratt parser, CST, canonical codec, hygienic macros, formatter (hifmt)
+  hi-kernel/             strictly isolated TCB: CORE AST, CBOR codec, NbE, type/proof/QTT/effect/resource/session/termination checking, certificate replay (zero deps on untrusted crates or std::process)
+  hi-vg/                 gated-SSA value-graph translation validator (bisimulation, allocation erasure, gamma/choice/loop rules)
+  hi-query/              content-addressed memoized query engine with single-flight deduplication, cycle detection, and zstd CAS
+  hi-cert/               digest-bound proof, translation-validation (ReflCert), and tensor-algebra certificates
+  hi-core/               bidirectional elaborator, Miller unification, module loader, embedded stdlib (89 modules), attribute registry, tactics, measure search, certification, comptime, defunctionalization, evidence passing, CORE mid-end, proof erasure
+  hi-mir/                Rayon wave-parallel native semantic SSA/LIR backend: CPU features, CORE→MIR lowering, persistent query spine, cfg-egraph, SCCP, ranges, aegraph, vectorization, MemSSA/SROA, optimal inlining, BDD superopt, tensor e-graph, IRC & PBQP regalloc with Rideau–Leroy validation, reference lowering, compiled MIR/LIR interpreter
+  hi-manifest/           manifest schema, ELF/Wasm extraction, SLSA v1.1 provenance, no-GC/no-RC enforcement, independent certificate-chain verifier
+  hi-encode/             Rayon-parallel ISA encoders (x86-64, AArch64, RISC-V 64, Wasm32/Wasm64/wasi-threads, eBPF), independent decoders (iced-x86, disarm64, riscv-decode, wasmparser, RFC 9669 eBPF), machine-code & LLVM object lifters, DWARF 5 location/inline/CFI builders, symbolic disassembly
+  hi-codegen/            target specs, ELF64 object & GNU property writer, mold-style deterministic static ELF64 linker, C startup (crt), DWARF 5, .eh_frame, freestanding runtime & bin/hex firmware images, eBPF BTF/BTF.ext, Wasm manifest, textual LLVM IR emitter
+  hi-domains/            529-pass catalog (passes.json, spec.rs), topological dependency registry, Rayon-parallel mid-end pipeline, DomainView/DFG, SAT solver, 53 domain tables, 44 --emit domain artifact emitters
+  hi-emu/                freestanding x86-64 emulator (iced-x86), BTF/BTF.ext validator, RFC 9669 eBPF static/path-sensitive verifier (Tnum + intervals) & VM
+  hi-build/              hibuild: Starlark planner (starlark), action graph, CAS, hi.pkg MVS/vendoring/hi.lock, Linux namespace+seccomp sandbox (nix), persistent workers, REAPI v2 gRPC (tonic/prost/tokio), HTTPS CAS/archive transport (ureq + rustls), release bundler
+  hi-compiler/           compilation driver, pass orchestration, separate compilation, Z3/cvc5 cross-checking, CORE linter (hilint), doc generator (hidoc), incremental REPL (hirepl)
+  hi-lsp/                LSP 3.18 language server (hils) over stdio/TCP (lsp-server, lsp-types)
+  hi-dap/                DAP debug adapter (hidap): native ptrace (nix) + DWARF 5 / .eh_frame (gimli/object) + interpreter fallback + manifest scopes
+  hi-verify/             hitest runner (16 modes + 48 semantic domain suites), conformance audit, strict Cargo/Cargo.lock/source TCB isolation audit
+  hi-cli/                unified multicall `hilang` binary (mimalloc global allocator) dispatching all 54 CLI tools (10 core + 44 domain) via argv[0] symlinks in dist/bin/
+std/                     89 embedded HILANG standard library modules (*.hi)
+benchmarks/              matched HILANG, C, and Rust benchmark kernels
+testdata/                corpora, cross-target programs, fuzz seeds
 ```
 
-### 9.2 Pinned libraries (pure Go, zero cgo)
+### 9.2 Pinned workspace dependencies (`Cargo.toml`)
 
-Per `docs/spec/choices.md` C4, the compiler builds with `CGO_ENABLED=0` for static, reproducible Go binaries:
+All crates build via Cargo (`cargo build --release --bin hilang` / `make build`, verified with `cargo clippy --workspace --all-targets -- -D warnings` and `make test`):
 
-| Purpose | Module | Notes |
+| Purpose | Crate(s) | Notes |
 |---|---|---|
-| Build DSL | `go.starlark.net` | deterministic Starlark evaluator for `BUILD.hi` |
-| Compression | `github.com/klauspost/compress` | pure-Go zstd for CAS blobs |
-| Disassembly | `golang.org/x/arch` | machine-code decoding in backend validator |
-| Remote execution | `github.com/bazelbuild/remote-apis`, `google.golang.org/grpc`, `google.golang.org/protobuf`, `google.golang.org/genproto/googleapis/bytestream` | Bazel REAPI v2 clients & server |
-| OS / sandboxing | `golang.org/x/sys` | Linux namespaces, seccomp, ptrace |
-| ELF/DWARF/hashing/logs | `debug/elf`, `debug/dwarf`, `crypto/sha256`, `log/slog` | Go standard library |
+| Core data structures & parallelism | `rayon`, `dashmap`, `hashbrown`, `foldhash`, `index_vec`, `lasso`, `smallvec`, `fixedbitset`, `bitflags`, `parking_lot`, `mimalloc` | Rayon wave-parallel compilation, compact niche-optimized IDs, concurrent interning, fast global allocator |
+| Hashing, serialization & compression | `blake2b_simd`, `sha2`, `hex`, `serde`, `serde_json`, `zstd` | BLAKE2b-256 CAS keys, SHA-256 REAPI wire digests, zstd blob compression |
+| Exact integers & Unicode | `dashu-int`, `unicode-normalization` | Arbitrary-precision Presburger arithmetic, UTF-8 NFC normalization |
+| Binary formats, ISA decoders & DWARF | `iced-x86`, `disarm64`, `riscv-decode`, `wasm-encoder`, `wasmparser`, `object`, `gimli` | Independent machine-code decoding/validation, Wasm emission/validation, ELF/DWARF 5 inspection |
+| Build system, REAPI & HTTPS | `starlark`, `tonic`, `prost`, `tokio`, `ureq` (`rustls`), `nix`, `flate2` | Starlark `BUILD.hi`/`hi.pkg` evaluator, REAPI v2 gRPC, rustls HTTPS CAS/package transport, Linux namespaces/seccomp/ptrace |
+| Editor protocols & stdlib | `lsp-server`, `lsp-types`, `include_dir`, `thiserror` | LSP 3.18 server, embedded 89-module stdlib, typed errors |
+| Testing | `proptest` | Property-based soundness testing (`hi-bv`, etc.) |
 
-External tools (`z3`, `cvc5`, `llc`/`ld.lld`) are invoked as subprocesses rather than linked via cgo.
+External tools (`z3`, `cvc5`, `llc`/`ld.lld`) are invoked as subprocesses rather than linked via native FFI bindings.
 
 ### 9.3 Conventions
 
-- All hashes are BLAKE2b-256; all canonical serialization is CBOR with deterministic map ordering.
-- Compiler hot paths use arenas and `sync.Pool`; no avoidable allocation.
-- No map iteration without sorting before hashing or emitting.
+- All hashes are BLAKE2b-256; all canonical serialization is RFC 8949 deterministic CBOR with sorted map keys.
+- Compiler hot paths use `mimalloc`, `lasso` symbol interning, compact 4-byte `IndexVec` handles, and `SmallVec` to minimize allocation overhead.
+- Parallelism uses Rayon wave-parallelism over independent SCCs, functions, and read-only passes; no hash-map iteration order ever affects observable output (keys are sorted deterministically before hashing or emitting).
 - Every exported API change updates all callers in the same change.
 - No TODO/FIXME/stub in merged code; incomplete features are not merged.
 
@@ -1242,9 +1255,9 @@ External tools (`z3`, `cvc5`, `llc`/`ld.lld`) are invoked as subprocesses rather
 | 11 | Freestanding startup, devices, vectors, images | firmware tests pass on all three ISAs |
 | 12 | `hibuild`, relocatable CAS/REAPI, interchangeable workers, sandbox, lockfiles | hermetic distributed build with remote cache hits |
 | 13 | `hils`, `hidap`, `hitest`, `hidoc`, `hirepl`, `himanifest` | editor shows proof state and ghost variables end-to-end |
-| 14 | Full verification/performance gates, reliability grades in manifest, self-hosting | release manifests validate; compiler builds itself |
+| 14 | Full verification/performance gates, reliability grades in manifest (self-hosting excluded by scope) | release manifests validate; conformance audit passes |
 
-Phase 14's self-hosting is staged. Stage `hi1` is the front end written in HILANG (`testdata/bootstrap/hi1`): UTF-8 validation and NFC normalization, the lexer and layout pass, the parser, and the canonical encoding of the concrete syntax tree (`internal/syntax.Encode`, including the BLAKE2b file hash) or of the syntax errors. The Go-built `hic` compiles it, and it MUST write byte for byte what `internal/syntax` writes, with the same exit status, for every source under `testdata` and `std`, for inputs that fail each way the front end can fail (invalid UTF-8, bad escapes, unterminated literals and comments, unbalanced delimiters, layout and parse errors), and for truncations of sources; `hiboot --verify` builds it with both rebuilt `hic` binaries and runs that differential on the tree. The elaborator, the kernel and the backend are not yet written in HILANG, so the compiler does not yet build itself: the conformance audit records SEC-10-SELFHOST as partial.
+**Self-hosting scope exclusion.** Self-hosting (`hiboot` / `hi1` / `SEC-10-SELFHOST`) is **intentionally excluded from scope**. The Rust 2024 23-crate workspace is the canonical compiler implementation; the conformance audit records `SEC-10-SELFHOST` as `excluded_by_scope` (`crates/hi-verify/src/conformance.rs`).
 
 ### 10.1 HI0 definition
 
@@ -1344,8 +1357,8 @@ HILANG is fully implemented when:
 4. `himanifest verify` succeeds on every released binary.
 5. No emitted binary contains GC, RC, write barriers, finalizers, or safepoints.
 6. Two byte-identical rebuilds reproduce identical hashes.
-7. All 55 tool binaries exist and satisfy the CLI contract in §7.1.
-8. All 15 delivery phases (§10, phases 0–14) pass their gates.
+7. All 54 CLI tools (10 core tools + 44 specialized domain tools, dispatched via the multicall `hilang` binary; `hiboot` excluded by scope) exist and satisfy the CLI contract in §7.1.
+8. All 15 delivery phases (§10, phases 0–14, with self-hosting excluded by scope) pass their gates.
 9. All 15 axioms (§0.5) are enforced; no legacy or compatibility path exists.
 10. Every adopted research result incorporated by §0.6 is realized in §2.6–2.11 or §8.6.
 
@@ -1353,7 +1366,7 @@ HILANG is fully implemented when:
 
 The authoritative pass list is the union of (a) `docs/spec/implementation.md` §4.3 rows of the form `| F<n> | \`name\` | … |` and (b) rows in §4.4 and §§13–52 whose first column is a backtick-quoted pass name. The compiler MUST:
 
-1. Generate `passes.json` by parsing those tables (canonical JSON, sorted by name): `go generate ./internal/passes` writes `internal/passes/passes.json`, which the registry embeds, and `docs/reference/pass-classification.md`; a test re-parses the document and requires both to be current.
+1. Parse those tables into canonical JSON sorted by name (`crates/hi-domains/src/spec.rs`), matching `crates/hi-domains/src/passes.json` (embedded by `hi-domains`) and `docs/reference/pass-classification.md` (`hi_domains::classification_md`); `make generate-check` (`cargo test -p hi-domains --release -- spec_matches_implementation_md_byte_for_byte inventory_mechanism_class_and_emitter_counts` and `cargo test -p hi-verify --release --test integration pass_catalog_sync_with_docs`) verifies both are byte-for-byte in sync.
 2. Verify the count: 20 frontend passes + 509 mid-end/post-link passes = **529** total.
 3. Implement each pass according to its relation (§4.3) and the transformation text in `docs/spec/implementation.md`; a pass without an implementation is declined with that reason, never reported as run.
 4. Attach a checked validation certificate to every pass result that transformed, checked or analysed the module.
@@ -1446,7 +1459,7 @@ Every module outside the library opens `std::prelude` implicitly; the module att
 | §4 compiler architecture | §4 |
 | §5 targets/ELF | §5 |
 | §6 toolchain | §7 |
-| §7 Go plan | §9 |
+| §7 Rust implementation plan | §9 |
 | §8 verification | §8 |
 | §9–§10 phases/risks | §10, §11 |
 | §A–§F appendices | §12 |

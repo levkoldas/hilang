@@ -7,3 +7,56 @@ module std::lens where
   structure Lens (s : Type) (a : Type) where
     get : s -> a
     put : s -> a -> s
+
+  /// A pair of values.
+  structure Pair (a : Type) (b : Type) where
+    fst : a
+    snd : b
+
+  /// Read the focus of a lens.
+  total fn view (l : Lens s a) (x : s) : a = l.get x
+
+  /// Replace the focus of a lens.
+  total fn set (l : Lens s a) (v : a) (x : s) : s = l.put x v
+
+  /// Modify the focus of a lens by a function.
+  total fn over (l : Lens s a) (f : a -> a) (x : s) : s = l.put x (f (l.get x))
+
+  /// Compose an outer lens `w -> m` with an inner lens `m -> v`.
+  total fn compose (outer : Lens w m) (inner : Lens m v) : Lens w v
+    = { get := fn (x : w) => inner.get (outer.get x),
+        put := fn (x : w) (y : v) => outer.put x (inner.put (outer.get x) y) }
+
+  /// Identity lens getter and setter.
+  total fn idGet (x : w) : w = x
+  total fn idPut (x : w) (y : w) : w = y
+
+  /// First-component lens getter and setter.
+  total fn fstGet (pr : Pair p q) : p = pr.fst
+  total fn fstPut (pr : Pair p q) (y : p) : Pair p q = { fst := y, snd := pr.snd }
+
+  /// Second-component lens getter and setter.
+  total fn sndGet (pr : Pair p q) : q = pr.snd
+  total fn sndPut (pr : Pair p q) (y : q) : Pair p q = { fst := pr.fst, snd := y }
+
+  /// The identity lens focusing on the entire value.
+  total fn idLens : Lens w w = { get := idGet, put := idPut }
+
+  /// Lens focusing on the first component of a pair.
+  total fn fstLens : Lens (Pair p q) p = { get := fstGet, put := fstPut }
+
+  /// Lens focusing on the second component of a pair.
+  total fn sndLens : Lens (Pair p q) q = { get := sndGet, put := sndPut }
+
+  // ---- Lens laws (GetPut, PutGet, PutPut) ----
+
+  theorem idLens_getPut (x : s) : idPut x (idGet x) = x := by { simp }
+  theorem idLens_putGet (x : s) (v : s) : idGet (idPut x v) = v := by { simp }
+  theorem idLens_putPut (x : s) (v1 : s) (v2 : s) : idPut (idPut x v1) v2 = idPut x v2 := by { simp }
+  theorem view_set (x : s) (v : s) : idGet (idPut x v) = v := by { simp }
+  theorem fstLens_getPut (p : Pair a b) : fstPut p (fstGet p) = p := by { cases p; simp }
+  theorem fstLens_putGet (p : Pair a b) (v : a) : fstGet (fstPut p v) = v := by { cases p; simp }
+  theorem fstLens_putPut (p : Pair a b) (v1 : a) (v2 : a) : fstPut (fstPut p v1) v2 = fstPut p v2 := by { cases p; simp }
+  theorem sndLens_getPut (p : Pair a b) : sndPut p (sndGet p) = p := by { cases p; simp }
+  theorem sndLens_putGet (p : Pair a b) (v : b) : sndGet (sndPut p v) = v := by { cases p; simp }
+  theorem sndLens_putPut (p : Pair a b) (v1 : b) (v2 : b) : sndPut (sndPut p v1) v2 = sndPut p v2 := by { cases p; simp }

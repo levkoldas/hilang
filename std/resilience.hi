@@ -55,3 +55,68 @@ module std::resilience where
     // The dynamic-update point: the program switches to the new code.
     upgrade : Unit -> Unit
   }
+
+  /// Decidable equality on supervision restart strategies.
+  total fn strategyEq (a : Strategy) (b : Strategy) : Bool
+    = match a with
+      | OneForOne => (match b with | OneForOne => true | OneForAll => false | RestForOne => false)
+      | OneForAll => (match b with | OneForOne => false | OneForAll => true | RestForOne => false)
+      | RestForOne => (match b with | OneForOne => false | OneForAll => false | RestForOne => true)
+
+  /// Return `target` together with every child started after it (for RestForOne).
+  total fn childrenFrom (children : List String) (target : String) : List String
+    = match children with
+      | Nil => Nil
+      | Cons c rest => if string_eq c target then Cons c rest else childrenFrom rest target
+
+  /// The exact list of children a supervisor restarts when `crashed` fails.
+  total fn affectedChildren (sup : Supervisor) (crashed : String) : List String
+    = match sup.strategy with
+      | OneForOne => if elem crashed sup.children then Cons crashed Nil else Nil
+      | OneForAll => sup.children
+      | RestForOne => childrenFrom sup.children crashed
+
+  /// Count crash timestamps falling inside the closed window `[start, start + window]`.
+  total fn crashesInWindow (times : List Nat) (start : Nat) (window : Nat) : Nat
+    = match times with
+      | Nil => 0
+      | Cons t rest =>
+        let hit = if t ≥ start then (if t ≤ start + window then 1 else 0) else 0 in
+        hit + crashesInWindow rest start window
+
+  /// Whether a supervisor stays within its restart budget over `[start, start + sup.window]`.
+  total fn supervisorWithinBudget (sup : Supervisor) (times : List Nat) (start : Nat) : Bool
+    = crashesInWindow times start sup.window ≤ sup.maxRestarts
+
+  /// Conservative additive composition of relative error bounds (in ppm) across stages.
+  total fn pipelineErrorPpm (stages : List Stage) : Nat
+    = match stages with
+      | Nil => 0
+      | Cons s rest => s.errorPpm + pipelineErrorPpm rest
+
+  /// Independent composition of two stage reliabilities (both in ppm).
+  total fn composeReliabilityPpm (r1 : Nat) (r2 : Nat) : Nat
+    = (r1 * r2) / 1000000
+
+  /// Composed reliability (in ppm) of an approximate pipeline (1000000 for an empty pipeline).
+  total fn pipelineReliabilityPpm (stages : List Stage) : Nat
+    = match stages with
+      | Nil => 1000000
+      | Cons s rest => composeReliabilityPpm s.reliabilityPpm (pipelineReliabilityPpm rest)
+
+  /// Whether a pipeline satisfies both the error and reliability bounds of a QoS contract.
+  total fn pipelineMeetsQoS (stages : List Stage) (q : QoS) : Bool
+    = if pipelineErrorPpm stages ≤ q.maxErrorPpm then
+        pipelineReliabilityPpm stages ≥ q.minReliabilityPpm
+      else false
+
+  /// Whether a single measured relative error (in ppm) satisfies the QoS contract.
+  total fn observationWithinQoS (observedPpm : Nat) (q : QoS) : Bool
+    = observedPpm ≤ q.maxErrorPpm
+
+  theorem strategy_eq_refl (s : Strategy) : strategyEq s s = true := by { cases s }
+  theorem children_from_length_le (cs : List String) (t : String) : length (childrenFrom cs t) ≤ length cs := by { induction cs }
+  theorem crashes_in_window_le_total (times : List Nat) (start : Nat) (window : Nat) : crashesInWindow times start window ≤ length times := by { induction times }
+  theorem pipeline_error_nil : pipelineErrorPpm Nil = 0 := by { simp }
+  theorem pipeline_error_append (a : List Stage) (b : List Stage) : pipelineErrorPpm (append a b) = pipelineErrorPpm a + pipelineErrorPpm b := by { induction a }
+  theorem pipeline_reliability_nil : pipelineReliabilityPpm Nil = 1000000 := by { simp }

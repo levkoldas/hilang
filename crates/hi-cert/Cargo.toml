@@ -1,0 +1,22 @@
+[package]
+name = "hi-cert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake2b_simd.workspace = true
+dashmap.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+hi-base.workspace = true
+hi-bv.workspace = true
+hi-hash.workspace = true
+hi-query.workspace = true
+hi-vg.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

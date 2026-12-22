@@ -9,6 +9,7 @@
 /// gate under `if b then … else q`, with b a measured bit, is classically
 /// controlled.
 module std::quantum where
+  @[open] import std::bool
   @[open] import std::list
 
   /// A qubit.
@@ -61,3 +62,84 @@ module std::quantum where
     link : Nat -> Nat -> Unit;
     entangle : Nat -> Nat -> Qubits
   }
+
+  /// Number of qubits covered by a Pauli string.
+  total fn pauliLen (p : PauliString) : Nat
+    = match p with
+      | Done => 0
+      | I rest => 1 + pauliLen rest
+      | X rest => 1 + pauliLen rest
+      | Y rest => 1 + pauliLen rest
+      | Z rest => 1 + pauliLen rest
+
+  /// Hamming weight of a Pauli string (count of non-identity X, Y, Z factors).
+  total fn pauliWeight (p : PauliString) : Nat
+    = match p with
+      | Done => 0
+      | I rest => pauliWeight rest
+      | X rest => 1 + pauliWeight rest
+      | Y rest => 1 + pauliWeight rest
+      | Z rest => 1 + pauliWeight rest
+
+  /// The n-qubit identity Pauli string `I⊗...⊗I`.
+  total fn pauliIdentity (n : Nat) : PauliString
+    decreases n
+    = if n = 0 then Done else I (pauliIdentity (n - 1))
+
+  /// Decidable equality on Pauli strings.
+  total fn pauliEq (a : PauliString) (b : PauliString) : Bool
+    = match a with
+      | Done => (match b with | Done => true | I r => false | X r => false | Y r => false | Z r => false)
+      | I ar => (match b with | I br => pauliEq ar br | Done => false | X r => false | Y r => false | Z r => false)
+      | X ar => (match b with | X br => pauliEq ar br | Done => false | I r => false | Y r => false | Z r => false)
+      | Y ar => (match b with | Y br => pauliEq ar br | Done => false | I r => false | X r => false | Z r => false)
+      | Z ar => (match b with | Z br => pauliEq ar br | Done => false | I r => false | X r => false | Y r => false)
+
+  /// Whether two Pauli strings anticommute (odd number of anticommuting qubit factors).
+  total fn pauliAnticommute (a : PauliString) (b : PauliString) : Bool
+    = match a with
+      | Done => false
+      | I ar => (match b with | Done => false | I br => pauliAnticommute ar br | X br => pauliAnticommute ar br | Y br => pauliAnticommute ar br | Z br => pauliAnticommute ar br)
+      | X ar => (match b with | Done => false | I br => pauliAnticommute ar br | X br => pauliAnticommute ar br | Y br => notb (pauliAnticommute ar br) | Z br => notb (pauliAnticommute ar br))
+      | Y ar => (match b with | Done => false | I br => pauliAnticommute ar br | X br => notb (pauliAnticommute ar br) | Y br => pauliAnticommute ar br | Z br => notb (pauliAnticommute ar br))
+      | Z ar => (match b with | Done => false | I br => pauliAnticommute ar br | X br => notb (pauliAnticommute ar br) | Y br => notb (pauliAnticommute ar br) | Z br => pauliAnticommute ar br)
+
+  /// Whether two Pauli strings commute (even number of anticommuting qubit factors).
+  total fn pauliCommute (a : PauliString) (b : PauliString) : Bool
+    = notb (pauliAnticommute a b)
+
+  /// Product of two Pauli strings modulo global phase (±1, ±i).
+  total fn pauliMul (a : PauliString) (b : PauliString) : PauliString
+    = match a with
+      | Done => b
+      | I ar => (match b with | Done => a | I br => I (pauliMul ar br) | X br => X (pauliMul ar br) | Y br => Y (pauliMul ar br) | Z br => Z (pauliMul ar br))
+      | X ar => (match b with | Done => a | I br => X (pauliMul ar br) | X br => I (pauliMul ar br) | Y br => Z (pauliMul ar br) | Z br => Y (pauliMul ar br))
+      | Y ar => (match b with | Done => a | I br => Y (pauliMul ar br) | X br => Z (pauliMul ar br) | Y br => I (pauliMul ar br) | Z br => X (pauliMul ar br))
+      | Z ar => (match b with | Done => a | I br => Z (pauliMul ar br) | X br => Y (pauliMul ar br) | Y br => X (pauliMul ar br) | Z br => I (pauliMul ar br))
+
+  /// Error syndrome of Pauli error `err` under stabilizer generators `stabs`:
+  /// one bit per generator (`true` iff the generator anticommutes with `err`).
+  total fn pauliSyndrome (stabs : List PauliString) (err : PauliString) : List Bool
+    = match stabs with
+      | Nil => Nil
+      | Cons s rest => Cons (pauliAnticommute s err) (pauliSyndrome rest err)
+
+  /// Number of physical qubits n of a stabilizer code (0 if no generators).
+  total fn codePhysicalQubits (c : QCode) : Nat
+    = match c.stabilizers with
+      | Nil => 0
+      | Cons s rest => pauliLen s
+
+  /// Number of logical qubits k encoded by a stabilizer code.
+  total fn codeLogicalQubits (c : QCode) : Nat = length c.logicalX
+
+  /// Maximum number of arbitrary single-qubit errors guaranteed correctable: ⌊(d - 1) / 2⌋.
+  total fn codeCorrectableErrors (c : QCode) : Nat
+    = if c.distance = 0 then 0 else (c.distance - 1) / 2
+
+  theorem pauli_weight_le_len (p : PauliString) : pauliWeight p ≤ pauliLen p := by { induction p }
+  theorem pauli_eq_refl (p : PauliString) : pauliEq p p = true := by { induction p }
+  theorem pauli_anticommute_self (p : PauliString) : pauliAnticommute p p = false := by { induction p }
+  theorem pauli_commute_self (p : PauliString) : pauliCommute p p = true := by { unfold pauliCommute; simp pauli_anticommute_self }
+  theorem pauli_mul_self_weight (p : PauliString) : pauliWeight (pauliMul p p) = 0 := by { induction p }
+  theorem pauli_syndrome_length (stabs : List PauliString) (err : PauliString) : length (pauliSyndrome stabs err) = length stabs := by { induction stabs }

@@ -1,0 +1,18 @@
+[package]
+name = "hi-bv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foldhash.workspace = true
+hashbrown.workspace = true
+index_vec.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

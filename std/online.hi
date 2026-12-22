@@ -33,3 +33,114 @@ module std::online where
     requests : List Int -> Unit;
     workingSet : WorkingSet -> Unit
   }
+
+  /// Whether a paging policy is offline (has full knowledge of future requests).
+  total fn isOfflinePolicy (p : Policy) : Bool
+    = match p with
+      | Belady => true
+      | Lru => false
+      | Fifo => false
+      | RandomMarking => false
+
+  /// Whether a paging policy is deterministic.
+  total fn isDeterministicPolicy (p : Policy) : Bool
+    = match p with
+      | RandomMarking => false
+      | Lru => true
+      | Fifo => true
+      | Belady => true
+
+  /// Whether a pager is strictly online (zero lookahead and not offline).
+  total fn isStrictlyOnline (p : Pager) : Bool
+    = if p.lookahead = 0 then (if isOfflinePolicy p.policy then false else true) else false
+
+  /// Upper bound on online page faults given offline optimum cost `optCost`.
+  total fn competitiveBound (p : Pager) (optCost : Nat) : Nat
+    = (p.ratioPermille * optCost) / 1000 + p.additive
+
+  /// Sleator–Tarjan deterministic competitive lower bound (in per mille) for cache size `k`.
+  total fn deterministicLowerBoundPermille (k : Nat) : Nat
+    = k * 1000
+
+  /// Whether a pager's claimed competitive ratio respects the deterministic lower bound.
+  total fn pagerMeetsDetLowerBound (p : Pager) : Bool
+    = if isDeterministicPolicy p.policy then
+        (if isOfflinePolicy p.policy then p.ratioPermille ≥ 1000
+         else p.ratioPermille ≥ deterministicLowerBoundPermille p.cacheSize)
+      else true
+
+  /// Whether a working set fits completely inside a cache of `cacheSize` pages.
+  total fn workingSetFitsCache (ws : WorkingSet) (cacheSize : Nat) : Bool
+    = ws.pages ≤ cacheSize
+
+  /// Whether `page` is currently resident in `cache`.
+  total fn cacheContains (cache : List Int) (page : Int) : Bool
+    = match cache with
+      | Nil => false
+      | Cons p ps => if p = page then true else cacheContains ps page
+
+  /// Remove the first occurrence of `page` from `cache`.
+  total fn removePage (cache : List Int) (page : Int) : List Int
+    = match cache with
+      | Nil => Nil
+      | Cons p ps => if p = page then ps else Cons p (removePage ps page)
+
+  /// Evict the oldest (last) entry from `cache`.
+  total fn evictLast (cache : List Int) : List Int
+    = match cache with
+      | Nil => Nil
+      | Cons p ps =>
+        match ps with
+        | Nil => Nil
+        | Cons q qs => Cons p (evictLast ps)
+
+  /// Advance an LRU cache (most-recently-used at head) by one page request.
+  total fn lruStep (cache : List Int) (capacity : Nat) (page : Int) : List Int
+    = if capacity = 0 then Nil
+      else if cacheContains cache page then Cons page (removePage cache page)
+      else if length cache < capacity then Cons page cache
+      else Cons page (evictLast cache)
+
+  /// Count LRU page faults over `reqs` starting from initial cache contents `cache`.
+  total fn lruFaultsFrom (cache : List Int) (capacity : Nat) (reqs : List Int) : Nat
+    = match reqs with
+      | Nil => 0
+      | Cons r rs =>
+        let fault = if cacheContains cache r then 0 else 1 in
+        fault + lruFaultsFrom (lruStep cache capacity r) capacity rs
+
+  /// Total LRU page faults on `reqs` starting from an empty cache of `capacity`.
+  total fn lruFaults (capacity : Nat) (reqs : List Int) : Nat
+    = lruFaultsFrom Nil capacity reqs
+
+  /// Advance a FIFO cache (newest at head) by one page request.
+  total fn fifoStep (cache : List Int) (capacity : Nat) (page : Int) : List Int
+    = if capacity = 0 then Nil
+      else if cacheContains cache page then cache
+      else if length cache < capacity then Cons page cache
+      else Cons page (evictLast cache)
+
+  /// Count FIFO page faults over `reqs` starting from initial cache contents `cache`.
+  total fn fifoFaultsFrom (cache : List Int) (capacity : Nat) (reqs : List Int) : Nat
+    = match reqs with
+      | Nil => 0
+      | Cons r rs =>
+        let fault = if cacheContains cache r then 0 else 1 in
+        fault + fifoFaultsFrom (fifoStep cache capacity r) capacity rs
+
+  /// Total FIFO page faults on `reqs` starting from an empty cache of `capacity`.
+  total fn fifoFaults (capacity : Nat) (reqs : List Int) : Nat
+    = fifoFaultsFrom Nil capacity reqs
+
+  /// Additive constant β of a pager's competitive guarantee.
+  total fn pagerAdditive (p : Pager) : Nat = p.additive
+
+  theorem belady_is_offline : isOfflinePolicy Belady = true := by { simp }
+  theorem lru_is_online : isOfflinePolicy Lru = false := by { simp }
+  theorem competitive_bound_zero (p : Pager) : competitiveBound p 0 = pagerAdditive p := by { unfold competitiveBound; unfold pagerAdditive }
+  theorem lru_faults_nil (capacity : Nat) : lruFaults capacity Nil = 0 := by { simp }
+  theorem fifo_faults_nil (capacity : Nat) : fifoFaults capacity Nil = 0 := by { simp }
+  theorem lru_step_zero_capacity (cache : List Int) (page : Int) : lruStep cache 0 page = Nil := by { simp }
+  theorem fifo_step_zero_capacity (cache : List Int) (page : Int) : fifoStep cache 0 page = Nil := by { simp }
+  theorem remove_page_length_le (cache : List Int) (page : Int) : length (removePage cache page) ≤ length cache := by { induction cache }
+  theorem evict_last_length_le (cache : List Int) : length (evictLast cache) ≤ length cache := by { induction cache }

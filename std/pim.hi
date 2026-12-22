@@ -40,3 +40,91 @@ module std::pim where
 
   /// `offload p` declares the program the pim passes split (`pim<Location>`).
   effect PIM { offload : PimProgram -> Unit }
+
+  /// Decidable equality on execution sides.
+  total fn sideEq (a : Side) (b : Side) : Bool
+    = match a with
+      | Host => (match b with | Host => true | InMemory => false)
+      | InMemory => (match b with | Host => false | InMemory => true)
+
+  /// The opposite side (Host <-> InMemory).
+  total fn oppositeSide (s : Side) : Side
+    = match s with
+      | Host => InMemory
+      | InMemory => Host
+
+  /// Look up a PIM array by name.
+  total fn findPimArray (arrays : List PimArray) (name : String) : Option PimArray
+    = match arrays with
+      | Nil => None
+      | Cons a rest => if string_eq a.name name then Some a else findPimArray rest name
+
+  /// Size in bytes of the named array (0 if not declared).
+  total fn arrayBytesByName (arrays : List PimArray) (name : String) : Nat
+    = match findPimArray arrays name with
+      | None => 0
+      | Some a => a.bytes
+
+  /// Total footprint in bytes of all declared PIM arrays.
+  total fn totalPimBytes (arrays : List PimArray) : Nat
+    = match arrays with
+      | Nil => 0
+      | Cons a rest => a.bytes + totalPimBytes rest
+
+  /// Byte count of a PIM array.
+  total fn pimArrayBytes (a : PimArray) : Nat = a.bytes
+
+  /// Initial home side of a PIM array.
+  total fn pimArrayHome (a : PimArray) : Side = a.home
+
+  /// Bytes attributed to `target` for a single array of `bytes` living on `home`.
+  total fn sideBytesContribution (bytes : Nat) (home : Side) (target : Side) : Nat
+    = if sideEq home target then bytes else 0
+
+  /// Total bytes of arrays whose initial home is `side`.
+  total fn bytesOnSide (arrays : List PimArray) (side : Side) : Nat
+    = match arrays with
+      | Nil => 0
+      | Cons a rest => sideBytesContribution (pimArrayBytes a) (pimArrayHome a) side + bytesOnSide rest side
+
+  /// Total operation count across a list of kernels.
+  total fn totalKernelOps (kernels : List Kernel) : Nat
+    = match kernels with
+      | Nil => 0
+      | Cons k rest => k.ops + totalKernelOps rest
+
+  /// Bytes that must cross the host-memory link for `names` to execute on `target`.
+  total fn transferBytesFor (arrays : List PimArray) (names : List String) (target : Side) : Nat
+    = match names with
+      | Nil => 0
+      | Cons n rest =>
+        let cost = match findPimArray arrays n with
+          | None => 0
+          | Some a => if sideEq a.home target then 0 else a.bytes
+        in cost + transferBytesFor arrays rest target
+
+  /// Ceiling division: compute or transfer latency in µs given work and rate.
+  total fn ceilingMicros (work : Nat) (rate : Nat) : Nat
+    = if work = 0 then 0
+      else if rate = 0 then work
+      else
+        let q = (work + rate - 1) / rate in
+        if q < 0 then 0 else q
+
+  /// Compute latency (in µs) of running `k` on `side` of machine `m`.
+  total fn kernelComputeMicros (m : PimMachine) (k : Kernel) (side : Side) : Nat
+    = match side with
+      | Host => ceilingMicros k.ops m.hostOps
+      | InMemory => ceilingMicros k.ops m.pimOps
+
+  /// Whether data movement `moved` stays within the machine's movement budget (0 = unlimited).
+  total fn movementWithinBudget (m : PimMachine) (moved : Nat) : Bool
+    = if m.movement = 0 then true else moved ≤ m.movement
+
+  theorem side_eq_refl (s : Side) : sideEq s s = true := by { cases s }
+  theorem opposite_side_involutive (s : Side) : oppositeSide (oppositeSide s) = s := by { cases s }
+  theorem side_bytes_partition (b : Nat) (h : Side) : sideBytesContribution b h Host + sideBytesContribution b h InMemory = b := by { cases h }
+  theorem total_pim_bytes_append (a : List PimArray) (b : List PimArray) : totalPimBytes (append a b) = totalPimBytes a + totalPimBytes b := by { induction a }
+  theorem total_kernel_ops_append (a : List Kernel) (b : List Kernel) : totalKernelOps (append a b) = totalKernelOps a + totalKernelOps b := by { induction a }
+  theorem bytes_partition_total (arrays : List PimArray) : bytesOnSide arrays Host + bytesOnSide arrays InMemory = totalPimBytes arrays := by { induction arrays; have (side_bytes_partition (pimArrayBytes arrays.1) (pimArrayHome arrays.1)) }
+  theorem ceiling_micros_zero (rate : Nat) : ceilingMicros 0 rate = 0 := by { simp }

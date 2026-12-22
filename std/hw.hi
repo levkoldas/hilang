@@ -33,3 +33,70 @@ module std::hw where
     cols : Nat
     regs : Nat
     memCols : Nat
+
+  // ---- Executable hardware target defaults, capacity, and validation helpers ----
+
+  /// Default HLS datapath functional units: 1 of each, 2-cycle multiplier.
+  total fn defaultUnits : Units
+    = { add := { count := 1, latency := 1 },
+        sub := { count := 1, latency := 1 },
+        mul := { count := 1, latency := 2 },
+        logic := { count := 1, latency := 1 },
+        compare := { count := 1, latency := 1 },
+        select := { count := 1, latency := 1 } }
+
+  /// Default CGRA target: 4 × 4 mesh, 2 registers per PE, 1 memory column.
+  total fn defaultCgra : CgraTarget
+    = { rows := 4, cols := 4, regs := 2, memCols := 1 }
+
+  /// Total number of functional unit instances in an HLS datapath.
+  total fn totalUnitCount (u : Units) : Nat
+    = u.add.count + u.sub.count + u.mul.count + u.logic.count + u.compare.count + u.select.count
+
+  /// Whether a single functional-unit class is non-empty with positive latency.
+  total fn unitValid (u : Unit) : Bool = if u.count > 0 then u.latency > 0 else false
+
+  /// Whether every operation class in an HLS target has at least one valid functional unit.
+  total fn unitsValid (u : Units) : Bool
+    = if unitValid u.add then
+        (if unitValid u.sub then
+          (if unitValid u.mul then
+            (if unitValid u.logic then
+              (if unitValid u.compare then unitValid u.select else false)
+             else false)
+           else false)
+         else false)
+      else false
+
+  /// Total processing elements (PEs) in a CGRA mesh.
+  total fn cgraPeCount (t : CgraTarget) : Nat = t.rows * t.cols
+
+  /// Total register file capacity across the entire CGRA mesh.
+  total fn cgraTotalRegs (t : CgraTarget) : Nat = cgraPeCount t * t.regs
+
+  /// Number of memory-capable PEs (capped at rows × cols).
+  total fn cgraMemPeCount (t : CgraTarget) : Nat
+    = t.rows * (if t.memCols ≤ t.cols then t.memCols else t.cols)
+
+  /// Whether a CGRA target has valid non-zero dimensions and memCols ≤ cols.
+  total fn cgraValid (t : CgraTarget) : Bool
+    = if t.rows > 0 then
+        (if t.cols > 0 then
+          (if t.regs > 0 then (if t.memCols > 0 then t.memCols ≤ t.cols else false) else false)
+         else false)
+      else false
+
+  /// Resource-constrained minimum initiation interval (ceil(ops / unitCount)).
+  total fn minIiForOps (ops : Nat) (unitCount : Nat) : Nat
+    = if unitCount = 0 then 0
+      else (let q = (ops + unitCount - 1) / unitCount in if q ≥ 0 then q else 0)
+
+  // ---- Laws ----
+
+  theorem mul_le_mul_left_nat (r : Nat) (a : Nat) (b : Nat) (h : {p : Prop | a ≤ b}) : r * a ≤ r * b := by { induction r }
+  theorem defaultUnits_valid : unitsValid defaultUnits = true := by { simp }
+  theorem defaultUnits_count : totalUnitCount defaultUnits = 6 := by { simp }
+  theorem defaultCgra_valid : cgraValid defaultCgra = true := by { simp }
+  theorem defaultCgra_peCount : cgraPeCount defaultCgra = 16 := by { simp }
+  theorem defaultCgra_totalRegs : cgraTotalRegs defaultCgra = 32 := by { simp }
+  theorem cgraMemPeCount_le_peCount (t : CgraTarget) : cgraMemPeCount t ≤ cgraPeCount t := by { cases t; unfold cgraMemPeCount cgraPeCount; have (mul_le_mul_left_nat t.1 t.4 t.2); have (mul_le_mul_left_nat t.1 t.2 t.2) }

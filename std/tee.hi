@@ -3,6 +3,7 @@
 /// `Enclave` interface; the compiler checks information flow across the
 /// enclave boundary and lowers the interface to a platform.
 module std::tee where
+  @[open] import std::bool
   @[open] import std::list
 
   /// The TEE platforms the unified interface lowers to.
@@ -56,3 +57,77 @@ module std::tee where
 
   /// AMD SEV-SNP: MSG_KEY_REQ sealing, MSG_REPORT_REQ.
   effect Snp { msgKeyReq : Int -> Int; msgReportReq : Int -> Int }
+
+  /// Decidable equality on TEE hardware platforms.
+  total fn platformEq (a : Platform) (b : Platform) : Bool
+    = match a with
+      | SGX => (match b with | SGX => true | TrustZone => false | SevSnp => false)
+      | TrustZone => (match b with | SGX => false | TrustZone => true | SevSnp => false)
+      | SevSnp => (match b with | SGX => false | TrustZone => false | SevSnp => true)
+
+  /// Human-readable name of a TEE platform.
+  total fn platformName (p : Platform) : String
+    = match p with
+      | SGX => "SGX"
+      | TrustZone => "TrustZone"
+      | SevSnp => "SEV-SNP"
+
+  /// Look up the digest of component `comp` in a list of measurements.
+  total fn findMeasurementDigest (ms : List Measurement) (comp : String) : Option Nat
+    = match ms with
+      | Nil => None
+      | Cons m rest => if string_eq m.component comp then Some m.digest else findMeasurementDigest rest comp
+
+  /// Whether `evidence` contains a measurement for `expected.component` with matching digest.
+  total fn measurementMatches (expected : Measurement) (evidence : List Measurement) : Bool
+    = match findMeasurementDigest evidence expected.component with
+      | None => false
+      | Some d => d = expected.digest
+
+  /// Whether every expected measurement in `expected` is matched by `evidence`.
+  total fn allMeasurementsMatch (expected : List Measurement) (evidence : List Measurement) : Bool
+    = match expected with
+      | Nil => true
+      | Cons m rest => if measurementMatches m evidence then allMeasurementsMatch rest evidence else false
+
+  /// Whether an attestation's verifier evidence matches all of its bound measurements.
+  total fn attestationEvidenceValid (a : Attestation) : Bool
+    = allMeasurementsMatch a.measured a.evidence
+
+  /// Whether the attestation chain contains a direct link `parent -> child`.
+  total fn chainHasLink (links : List Link) (parent : String) (child : String) : Bool
+    = match links with
+      | Nil => false
+      | Cons l rest =>
+        if (if string_eq l.parent parent then string_eq l.child child else false) then true
+        else chainHasLink rest parent child
+
+  /// Look up the immediate parent attester of `child` in `links`.
+  total fn findAttester (links : List Link) (child : String) : Option String
+    = match links with
+      | Nil => None
+      | Cons l rest => if string_eq l.child child then Some l.parent else findAttester rest child
+
+  /// Check whether `node` chains up to trust root `root` within `fuel` hops.
+  total fn reachesTrustRoot (links : List Link) (node : String) (root : String) (fuel : Nat) : Bool
+    decreases fuel
+    = if string_eq node root then true
+      else if fuel = 0 then false
+      else
+        match findAttester links node with
+        | None => false
+        | Some parent => reachesTrustRoot links parent root (fuel - 1)
+
+  /// Check whether `target` chains up to hardware root `"hw"` in attestation `a`.
+  total fn chainRootedAtHw (a : Attestation) (target : String) : Bool
+    = reachesTrustRoot a.chain target "hw" (length a.chain)
+
+  /// Length of an attestation's trust chain.
+  total fn attestationChainDepth (a : Attestation) : Nat = length a.chain
+
+  theorem platform_eq_refl (p : Platform) : platformEq p p = true := by { cases p }
+  theorem platform_eq_symm (a : Platform) (b : Platform) : platformEq a b = platformEq b a := by { cases a; cases b }
+  theorem all_measurements_match_nil (ev : List Measurement) : allMeasurementsMatch Nil ev = true := by { simp }
+  theorem all_measurements_match_append (a : List Measurement) (b : List Measurement) (ev : List Measurement) : allMeasurementsMatch (append a b) ev = andb (allMeasurementsMatch a ev) (allMeasurementsMatch b ev) := by { induction a }
+  theorem chain_has_link_nil (p : String) (c : String) : chainHasLink Nil p c = false := by { simp }
+  theorem chain_has_link_append (a : List Link) (b : List Link) (p : String) (c : String) : chainHasLink (append a b) p c = orb (chainHasLink a p c) (chainHasLink b p c) := by { induction a }

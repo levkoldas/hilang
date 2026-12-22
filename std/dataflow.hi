@@ -33,3 +33,105 @@ module std::dataflow where
 
   /// `run d` declares the dataflow a program executes (`dataflow<Timestamp>`).
   effect Flow { run : Dataflow -> Unit }
+
+  // ---- Executable dataflow graph and trace analyzers ----
+
+  /// Number of feedback operators in an operator list.
+  total fn feedbackCount (ops : List Operator) : Nat
+    = match ops with
+      | Nil => 0
+      | Cons node rest => (if node.feedback then 1 else 0) + feedbackCount rest
+
+  /// Total number of operators in a dataflow.
+  total fn operatorCount (d : Dataflow) : Nat = length d.operators
+
+  /// Total number of recorded execution steps.
+  total fn stepCount (d : Dataflow) : Nat = length d.steps
+
+  /// Epoch or iteration timestamp associated with a flow step.
+  total fn stepEpoch (s : FlowStep) : Nat
+    = match s with
+      | Message src dst e => e
+      | Deliver node e => e
+      | Notify node e => e
+      | Update col key diff e => e
+      | Take col key e => e
+      | Iteration n keys totalKeys => n
+
+  /// Maximum epoch observed across a trace of steps.
+  total fn maxEpoch (steps : List FlowStep) : Nat
+    = match steps with
+      | Nil => 0
+      | Cons s rest => let m = maxEpoch rest in let e = stepEpoch s in if e ≥ m then e else m
+
+  /// Number of Message steps in a trace.
+  total fn countMessages (steps : List FlowStep) : Nat
+    = match steps with
+      | Nil => 0
+      | Cons s rest => (match s with
+                        | Message src dst e => 1
+                        | Deliver node e => 0
+                        | Notify node e => 0
+                        | Update col key diff e => 0
+                        | Take col key e => 0
+                        | Iteration n keys totalKeys => 0) + countMessages rest
+
+  /// Number of Deliver steps in a trace.
+  total fn countDeliveries (steps : List FlowStep) : Nat
+    = match steps with
+      | Nil => 0
+      | Cons s rest => (match s with
+                        | Message src dst e => 0
+                        | Deliver node e => 1
+                        | Notify node e => 0
+                        | Update col key diff e => 0
+                        | Take col key e => 0
+                        | Iteration n keys totalKeys => 0) + countDeliveries rest
+
+  /// Number of differential Update steps in a trace.
+  total fn countUpdates (steps : List FlowStep) : Nat
+    = match steps with
+      | Nil => 0
+      | Cons s rest => (match s with
+                        | Message src dst e => 0
+                        | Deliver node e => 0
+                        | Notify node e => 0
+                        | Update col key diff e => 1
+                        | Take col key e => 0
+                        | Iteration n keys totalKeys => 0) + countUpdates rest
+
+  /// Number of differential Take (consumption) steps in a trace.
+  total fn countTakes (steps : List FlowStep) : Nat
+    = match steps with
+      | Nil => 0
+      | Cons s rest => (match s with
+                        | Message src dst e => 0
+                        | Deliver node e => 0
+                        | Notify node e => 0
+                        | Update col key diff e => 0
+                        | Take col key e => 1
+                        | Iteration n keys totalKeys => 0) + countTakes rest
+
+  /// Net multiplicity delta summed across all differential Update steps.
+  total fn netUpdateDelta (steps : List FlowStep) : Int
+    = match steps with
+      | Nil => 0
+      | Cons s rest => (match s with
+                        | Message src dst e => 0
+                        | Deliver node e => 0
+                        | Notify node e => 0
+                        | Update col key diff e => diff
+                        | Take col key e => 0
+                        | Iteration n keys totalKeys => 0) + netUpdateDelta rest
+
+  /// Whether every differential update has a matching consumption count.
+  total fn updatesBalanced (d : Dataflow) : Bool = countUpdates d.steps = countTakes d.steps
+
+  // ---- Laws ----
+
+  theorem feedbackCount_le_length (ops : List Operator) : feedbackCount ops ≤ length ops := by { induction ops }
+  theorem feedbackCount_append (a : List Operator) (b : List Operator) : feedbackCount (append a b) = feedbackCount a + feedbackCount b := by { induction a }
+  theorem countMessages_le_length (steps : List FlowStep) : countMessages steps ≤ length steps := by { induction steps }
+  theorem countUpdates_append (a : List FlowStep) (b : List FlowStep) : countUpdates (append a b) = countUpdates a + countUpdates b := by { induction a }
+  theorem netUpdateDelta_append (a : List FlowStep) (b : List FlowStep) : netUpdateDelta (append a b) = netUpdateDelta a + netUpdateDelta b := by { induction a }
+  theorem maxEpoch_nil : maxEpoch Nil = 0 := by { simp }

@@ -1,4 +1,4 @@
-.PHONY: all build vet generate-check test test-cross test-matrix test-ab test-perf test-domains repro verify-manifests conformance release ci clean
+.PHONY: all build check clippy generate-check test test-cross test-matrix test-ab test-perf test-domains repro verify-manifests conformance release ci clean
 
 BIN_DIR ?= dist/bin
 RELEASE_DIR ?= dist/release
@@ -7,23 +7,28 @@ all: build
 
 build:
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o $(BIN_DIR)/ ./cmd/...
+	cargo build --release --bin hilang
+	cp -f target/release/hilang $(BIN_DIR)/hilang
+	$(BIN_DIR)/hilang install-links $(BIN_DIR)
 
-vet:
-	go vet ./...
+check:
+	cargo check --workspace --all-targets
+
+clippy:
+	cargo clippy --workspace --all-targets -- -D warnings
 
 generate-check:
-	go generate ./internal/passes
-	git diff --exit-code internal/passes/passes.json docs/reference/pass-classification.md
+	RUST_MIN_STACK=33554432 cargo test -p hi-domains --release -- spec_matches_implementation_md_byte_for_byte inventory_mechanism_class_and_emitter_counts
+	RUST_MIN_STACK=33554432 cargo test -p hi-verify --release --test integration pass_catalog_sync_with_docs
 
 test:
-	go test -p 4 -parallel 4 -timeout 180m ./...
+	RUST_MIN_STACK=33554432 cargo test --workspace --release
 
 test-cross: build
 	$(BIN_DIR)/hitest --suite testdata --cross all --mode cross
 
-test-matrix:
-	go test -v ./internal/verify -run 'TestBPF|TestFreestanding|TestDifferentialExecutionMatrix'
+test-matrix: build
+	$(BIN_DIR)/hitest --suite testdata --mode matrix
 
 test-ab: build
 	$(BIN_DIR)/hitest --suite benchmarks --mode ab
@@ -36,7 +41,6 @@ test-domains: build
 
 repro: build
 	$(BIN_DIR)/hitest --suite testdata --mode repro
-	go test ./internal/verify -run TestReproMatrixAllActiveTargets
 
 verify-manifests: build
 	@set -eu; \
@@ -62,13 +66,13 @@ verify-manifests: build
 	$(BIN_DIR)/himanifest verify "$$out/fact.llvm.elf"
 
 conformance: build
-	$(BIN_DIR)/hitest --suite testdata --mode conformance
+	$(BIN_DIR)/hitest --suite . --mode conformance
 
-release:
+release: build
 	./scripts/release.sh $(RELEASE_DIR)
 
-ci: vet generate-check test build verify-manifests test-cross test-domains repro test-ab test-perf conformance release
+ci: clippy generate-check test build verify-manifests test-cross test-domains repro test-ab test-perf conformance release
 
 clean:
-	go clean ./...
+	cargo clean
 	rm -rf dist

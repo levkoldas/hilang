@@ -15,6 +15,9 @@
 /// `Boundary` between the `@[domain("…")]`s of caller and callee
 /// (`capability-boundary-check`).
 module std::secure where
+  @[open] import std::bool
+  @[open] import std::list
+
   /// The context's side of a component's interface.
   effect Oracle {
     ask : Int -> Int
@@ -29,3 +32,55 @@ module std::secure where
   structure Boundary where
     inner : String
     outer : String
+
+  /// Number of distinct oracle answer sequences of length `asks` in context family `c`.
+  total fn contextFamilySize (c : Contexts) (asks : Nat) : Nat
+    decreases asks
+    = if asks = 0 then 1 else c.responses * contextFamilySize c (asks - 1)
+
+  /// Retrieve the `idx`-th oracle response from a context's answer sequence (0 if past end).
+  total fn contextAnswerAt (answers : List Int) (idx : Nat) : Int
+    = match answers with
+      | Nil => 0
+      | Cons a rest => if idx = 0 then a else contextAnswerAt rest (idx - 1)
+
+  /// Whether a single oracle answer `ans` falls in `0 .. c.responses - 1`.
+  total fn answerInFamily (c : Contexts) (ans : Int) : Bool
+    = if ans ≥ 0 then ans < c.responses else false
+
+  /// Whether every answer in `answers` belongs to context family `c`.
+  total fn contextInFamily (c : Contexts) (answers : List Int) : Bool
+    = match answers with
+      | Nil => true
+      | Cons a rest => if answerInFamily c a then contextInFamily c rest else false
+
+  /// Observational equality of two component interaction traces.
+  total fn tracesEqual (t1 : List Int) (t2 : List Int) : Bool
+    = match t1 with
+      | Nil => (match t2 with | Nil => true | Cons y ys => false)
+      | Cons x xs => (match t2 with | Nil => false | Cons y ys => if x = y then tracesEqual xs ys else false)
+
+  /// Whether a call between `callerDomain` and `calleeDomain` crosses trust boundary `b`
+  /// in either direction.
+  total fn boundaryCrossed (b : Boundary) (callerDomain : String) (calleeDomain : String) : Bool
+    = if (if string_eq b.inner callerDomain then string_eq b.outer calleeDomain else false) then true
+      else if string_eq b.outer callerDomain then string_eq b.inner calleeDomain
+      else false
+
+  /// Whether a call between `callerDomain` and `calleeDomain` crosses any boundary in `bs`.
+  total fn anyBoundaryCrossed (bs : List Boundary) (callerDomain : String) (calleeDomain : String) : Bool
+    = match bs with
+      | Nil => false
+      | Cons b rest => if boundaryCrossed b callerDomain calleeDomain then true else anyBoundaryCrossed rest callerDomain calleeDomain
+
+  /// Whether passing a capability from `callerDomain` to `calleeDomain` is permitted
+  /// under the declared trust boundaries `bs`.
+  total fn capabilityTransferAllowed (bs : List Boundary) (callerDomain : String) (calleeDomain : String) : Bool
+    = notb (anyBoundaryCrossed bs callerDomain calleeDomain)
+
+  theorem context_family_zero_asks (c : Contexts) : contextFamilySize c 0 = 1 := by { simp }
+  theorem traces_equal_refl (t : List Int) : tracesEqual t t = true := by { induction t }
+  theorem context_in_family_nil (c : Contexts) : contextInFamily c Nil = true := by { simp }
+  theorem context_in_family_append (c : Contexts) (a : List Int) (b : List Int) : contextInFamily c (append a b) = andb (contextInFamily c a) (contextInFamily c b) := by { induction a }
+  theorem any_boundary_crossed_nil (src : String) (dst : String) : anyBoundaryCrossed Nil src dst = false := by { simp }
+  theorem any_boundary_crossed_append (a : List Boundary) (b : List Boundary) (src : String) (dst : String) : anyBoundaryCrossed (append a b) src dst = orb (anyBoundaryCrossed a src dst) (anyBoundaryCrossed b src dst) := by { induction a }

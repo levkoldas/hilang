@@ -27,3 +27,79 @@ module std::heap where
   structure Spec where
     pre : Assert
     post : Assert
+
+  // ---- Executable separation-logic assertion builders and analyzers ----
+
+  /// Whether a location is the nil pointer.
+  total fn locIsNull (l : Loc) : Bool
+    = match l with
+      | Null => true
+      | Var x => false
+
+  /// Structural equality on symbolic locations.
+  total fn locEq (a : Loc) (b : Loc) : Bool
+    = match a with
+      | Null => (match b with
+                 | Null => true
+                 | Var y => false)
+      | Var x => (match b with
+                  | Null => false
+                  | Var y => string_eq x y)
+
+  /// AST node count of a symbolic-heap assertion.
+  total fn assertSize (a : Assert) : Nat
+    = match a with
+      | Emp => 1
+      | PointsTo p v => 1
+      | Lseg h t => 1
+      | Star p q => 1 + assertSize p + assertSize q
+      | Distinct x y => 1
+
+  /// Number of explicit single-cell PointsTo spatial atoms in an assertion.
+  total fn pointsToCount (a : Assert) : Nat
+    = match a with
+      | Emp => 0
+      | PointsTo p v => 1
+      | Lseg h t => 0
+      | Star p q => pointsToCount p + pointsToCount q
+      | Distinct x y => 0
+
+  /// Number of list-segment spatial atoms in an assertion.
+  total fn lsegCount (a : Assert) : Nat
+    = match a with
+      | Emp => 0
+      | PointsTo p v => 0
+      | Lseg h t => 1
+      | Star p q => lsegCount p + lsegCount q
+      | Distinct x y => 0
+
+  /// Whether an assertion owns no heap cells (Emp and pure disequalities only).
+  total fn isPureAssert (a : Assert) : Bool
+    = match a with
+      | Emp => true
+      | PointsTo p v => false
+      | Lseg h t => false
+      | Star p q => if isPureAssert p then isPureAssert q else false
+      | Distinct x y => true
+
+  /// Smart separating conjunction that eliminates `Emp` units.
+  total fn starSmart (p : Assert) (q : Assert) : Assert
+    = match p with
+      | Emp => q
+      | PointsTo a b => (match q with | Emp => p | _ => Star p q)
+      | Lseg a b => (match q with | Emp => p | _ => Star p q)
+      | Star a b => (match q with | Emp => p | _ => Star p q)
+      | Distinct a b => (match q with | Emp => p | _ => Star p q)
+
+  /// Apply the separation-logic frame rule to a specification.
+  total fn frameSpec (s : Spec) (frm : Assert) : Spec
+    = { pre := starSmart s.pre frm, post := starSmart s.post frm }
+
+  // ---- Laws ----
+
+  theorem assertSize_pos (a : Assert) : assertSize a ≥ 1 := by { induction a }
+  theorem starSmart_emp_left (q : Assert) : starSmart Emp q = q := by { simp }
+  theorem starSmart_emp_right (p : Assert) : starSmart p Emp = p := by { cases p; simp }
+  theorem pointsToCount_star (p : Assert) (q : Assert) : pointsToCount (Star p q) = pointsToCount p + pointsToCount q := by { simp }
+  theorem pointsToCount_starSmart (p : Assert) (q : Assert) : pointsToCount (starSmart p q) = pointsToCount p + pointsToCount q := by { cases p; cases q; simp }
+  theorem isPureAssert_emp : isPureAssert Emp = true := by { simp }

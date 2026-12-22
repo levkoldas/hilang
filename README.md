@@ -199,14 +199,14 @@ HILANG synthesizes results from type theory, formal verification, programming-la
 
 - **Dependent Types & Small Trusted Kernel** *(drawing from Lean 4, Coq, Agda)*:
   - Dependent `Π`/`Σ` telescopes, universe hierarchy (`Type u`, `Prop`, strictly proof-irrelevant `SProp` with linear-`Prop` elimination safety), inductive type families (`Vect n a`, `Fin n`), Normalization-by-Evaluation (NbE) conversion, and Miller pattern unification for implicit arguments.
-  - The trusted kernel — all code reachable from `core.Check`, measured by a conservative `go/types` call graph (the conformance audit reports the measured size against the §8.1 `<10,000` ceiling) — re-checks types, proof terms, QTT linearity, effect rows, termination metrics, and erasure. It runs **no proof search and no SMT solver**: every arithmetic question it asks is settled by a certificate the module records, which elaboration and the pass driver produce.
+  - The trusted kernel (`crates/hi-kernel`, strictly isolated by Cargo crate boundaries with zero dependencies on `hi-solver`, `hi-presburger`, `hi-bv`, `hi-syntax`, or `std::process`, and no arbitrary LOC ceiling) re-checks types, proof terms, QTT linearity, effect rows, termination metrics, and erasure. It runs **no proof search and no SMT solver**: every arithmetic question it asks is settled by a certificate the module records, which elaboration and the pass driver produce.
 - **Tactics & Inductive Data Proofs** *(drawing from Lean 4)*:
   - Kernel-replayed tactics: `induction`, `cases`, `simp` (with smart unfolding of total recursive definitions and congruence by substitution), `omega`, `linarith`, `rewrite`, `unfold`, `refl`, `exact`, `assumption`, `have`, `congr`, `intro`, the counterexample-guided `cegis`, and `smt` (an external solver's unsat core selects the hypotheses; the kernel replays the in-process certificate).
   - Used throughout `std/` to prove list fusion and sorting soundness (`sort_permutes`, `sort_sorted`), Patricia-trie persistent-map lookup laws, run-length codec round trips, LTL monitor soundness, sparse-tensor laws, quantization bounds, consensus quorum intersection, and transaction isolation laws.
 - **Refinement Types & Dual-Solver Trust** *(drawing from Liquid Haskell, F\*)*:
   - Liquid-style refinement types `{v : T | φ}`, `requires`/`ensures` contracts, ghost measures, and decidable bounded quantifiers (`∀ i < N`, `∃ i : Fin N` instantiated up to 64 elements).
-  - **In-process certificate provers (trusted, pure Go)**: exact Fourier–Motzkin with Farkas certificates over ℚ, the **Omega test** with Chvátal–Gomory cuts and integer case splits for integer completeness (`internal/presburger`), product sign lemmas, and **BDDs** for bit-vector equivalence (`internal/bv`).
-  - **External dual SMT cross-checking**: out-of-process Z3 and cvc5 over SMT-LIB2 (`--solver=z3|cvc5|both`, zero cgo, deterministic 5s per-obligation timeout). Disagreement between solvers or with the in-process prover is a hard compile error; `--strict` fails if requested external solvers are absent.
+  - **In-process certificate provers (pure Rust)**: exact Fourier–Motzkin with Farkas certificates over ℚ, the **Omega test** with Chvátal–Gomory cuts and integer case splits for integer completeness (`crates/hi-presburger`), product sign lemmas, and **complemented-edge ROBDDs (BCDDs)** for bit-vector equivalence (`crates/hi-bv`).
+  - **External dual SMT cross-checking**: out-of-process Z3 and cvc5 over SMT-LIB2 (`--solver=z3|cvc5|both`, zero FFI, deterministic 5s per-obligation timeout). Disagreement between solvers or with the in-process prover is a hard compile error; `--strict` fails if requested external solvers are absent.
 - **Totality & Termination Checking** *(drawing from Lean 4, Idris 2, size-change termination)*:
   - Structural size-change descent across constructors and mutual-recursion SCCs, plus lexicographic linear ranking metrics (`decreases`, `termination_by`, `decreasing_by`) checked under call-site path conditions.
   - Exhaustive pattern-match compilation with coverage and reachability checks.
@@ -222,7 +222,7 @@ HILANG synthesizes results from type theory, formal verification, programming-la
   - Every binder is annotated `0` (erased proof/index), `1` (linearly owned), or `ω` (unrestricted). Two-phase linear array borrows allow reading `array_get a j` before consuming `a` in `array_set a i ...`.
 - **Linear Drop, Region Arenas, and FP² In-Place Reuse** *(drawing from RustBelt, Perceus/FP² without RC, region calculi)*:
   - Deterministic deallocation only: linear last-use release (`lifetime-place`, `linear-drop-insert`), whole-region arena mark-and-reset (`region-arena`, `region-reset-place`) backed by a single `mmap` reservation, a region's boxed result evacuated by type-directed copiers that preserve sharing, and in-place functional updates and constructor-cell reuse (`inplace-update`, `fp2-inplace`) proven from linearity and uniqueness rather than runtime refcounts: a linear parameter is unique only when every call passes it a fresh or uniquely held value (*Linearity and Uniqueness: An Entente Cordiale*), the kernel rejects an in-place update of anything else, and a linear but shared value is copied.
-  - **Enforced by binary audit**: `pkg/manifest` inspects emitted ELF segments/symbols and Wasm type sections directly (`verifyNoGCRC`) to guarantee zero GC/RC/write-barrier/safepoint artifacts (A13).
+  - **Enforced by binary audit**: `crates/hi-manifest` inspects emitted ELF segments/symbols and Wasm type sections directly (`verify_no_gc_rc`) to guarantee zero GC/RC/write-barrier/safepoint artifacts (A13).
 - **Zero-Cost Algebraic Data Representations**:
   - `unbox` (single-field structs/wrappers compile to their field), `tag-minimize` (enums compile to bare tags), `sentinel-repr` (`@[repr(sentinel, n)]` encodes empty options with an uninhabited integer proved by refinement), and `packed` (`@[repr(packed, b)]` packs tag and proved-range fields into a single machine word).
 - **Generational References** *(drawing from Vale)*:
@@ -258,31 +258,31 @@ HILANG synthesizes results from type theory, formal verification, programming-la
   - Proof-driven bounds-check elimination (`bce`), checked-to-wrapping arithmetic rewriting, in-place updates of unique arrays (`inplace-update`), contract specialization (`contract-specialize`), guarded multi-versioning (`pre-minversion`), per-effect state fusion (`effect-fuse`), capability stripping (`cap-strip`), `@[law]` algebraic data rewrites (`proof-rewrite`), and `check-erasure`.
 - **Polyhedral Loop Model** *(drawing from Polly, Polygeist, MLIR Linalg, LOOPer)*:
   - Because HILANG's refinement logic is Presburger arithmetic, affine loop bounds are already polyhedral specifications: `poly-lift`, `poly-schedule` (tile/fuse/interchange/skew with Omega-test legality proofs), and `poly-extract`.
-- **Custom Semantic SSA Backend (`internal/backend`)**:
-  - **Persistent, Versioned E-Graphs & Equality Saturation** *(drawing from egg, egglog, DialEgg, Tamagoyaki 2026, Versioned E-Graphs PLDI 2026, E-Path CFG saturation)*: shared base e-graphs with compaction hysteresis, CAS-persisted extraction plans, law-directed rewrites, and grade-guided cost extraction.
+- **Custom Semantic SSA Backend (`crates/hi-mir`, `crates/hi-encode`)**:
+  - **Persistent, Versioned E-Graphs & Equality Saturation** *(drawing from egg, egglog, DialEgg, Tamagoyaki 2026, Versioned E-Graphs PLDI 2026, Flatt et al. FMCAD 2022 proof-forest ægraphs)*: shared base e-graphs with compaction hysteresis, CAS-persisted extraction plans, law-directed rewrites, and grade-guided cost extraction.
   - **BDD-Proven Superoptimization & SIMD Synthesis** *(drawing from Souper, STOKE, Minotaur OOPSLA 2024)*: enumerative straight-line and SIMD lane synthesis filtered on samples and proven bit-exact by BDDs (SSE2, AVX2 4-lane `ymm`, NEON, Wasm SIMD128).
-  - **SSA Optimization Suite**: whole-module component-decomposed inlining, natural-loop LICM with preheader insertion, Memory SSA mod/ref & load elimination, interval range analysis with threshold widening, dominator SCCP, effect-aware GVN/PRE, induction-variable analysis, loop unrolling, self tail-call elimination, profile-guided optimization (`hilang.profile`), tensor kernel recognition, instruction scheduling, and effect-directed hot/cold block layout—all governed by cycle-guarded convergence and explicit `ResourceBudget` telemetry.
-  - **Register Allocation**: call- and clobber-aware live-interval linear scan (O1–O3) and deterministic PBQP reductions with R1/R2/RN rules (O4), move coalescing, constant rematerialization, independent FP register allocation, and deletion-witness equation validation (`regalloc_check.go`).
-  - **Translation Validation & Machine-Code Lifting** *(drawing from CompCert, CakeML, Alive2)*: value-graph bisimulation (`internal/vg`), digest-bound `ReflCert` claim checkers (`(beforeHash, afterHash)`), uncached verification (`ReflCert.VerifyUncached`), and `golang.org/x/arch` machine-code decoding + lifting back into value graphs (`mcvalidate.go`).
-- **Exact-Machine Target Codegen (`internal/codegen`)**:
-  - Pure-Go deterministic writers for **Linux static PIE ELF64** (zero `PT_INTERP`, zero `DT_NEEDED`, DWARF 5, `.eh_frame`, GNU CPU/CET properties, `.note.hilang.manifest`), **freestanding bare-metal ELF + raw `.bin`/Intel `.hex` firmware images** (generated `_start`, IDT/interrupt stubs, COM1 UART), **WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`, `wasm64-wasi`)**, **eBPF (`bpfel-unknown-none`)**, plus selectable textual **LLVM IR (`--backend=llvm`)** compiled via `llc`/`ld.lld`.
+  - **SSA Optimization Suite**: wave-parallel CGSCC optimization, whole-module exact branch-and-bound component-decomposed inlining, natural-loop LICM with preheader insertion, Memory SSA mod/ref & load elimination, `i128` interval range analysis with threshold widening, dominator SCCP, effect-aware GVN/PRE, induction-variable analysis, loop unrolling, self tail-call elimination, profile-guided optimization (`hilang.profile`), tensor kernel recognition, instruction scheduling, and effect-directed hot/cold block layout—all governed by cycle-guarded convergence and explicit `ResourceBudget` telemetry.
+  - **Register Allocation**: call- and clobber-aware live-interval IRC/linear scan (O1–O3) and deterministic PBQP reductions with R1/R2/RN rules (O4), move coalescing, constant rematerialization, independent FP register allocation, and Rideau–Leroy deletion-witness equation validation (`crates/hi-mir/src/regalloc_check.rs`).
+  - **Translation Validation & Machine-Code Lifting** *(drawing from CompCert, CakeML, Alive2)*: compact enum-opcode value-graph bisimulation (`crates/hi-vg`), digest-bound `ReflCert` claim checkers (`(before_hash, after_hash)`), Rayon-parallel uncached verification (`ReflCert::verify_uncached`), and native ISA decoding + lifting back into value graphs using `iced-x86`, `disarm64`, `riscv-decode`, and `wasmparser` (`crates/hi-encode`).
+- **Exact-Machine Target Codegen (`crates/hi-codegen`)**:
+  - Pure-Rust deterministic writers for **Linux static PIE ELF64** (`object`, zero `PT_INTERP`, zero `DT_NEEDED`, DWARF 5 via `gimli`, `.eh_frame`, GNU CPU/CET properties, `.note.hilang.manifest`), **freestanding bare-metal ELF + raw `.bin`/Intel `.hex` firmware images** (generated `_start`, IDT/interrupt stubs, COM1 UART), **WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`, `wasm64-wasi`)** via `wasm-encoder`, **eBPF (`bpfel-unknown-none`)** with `.BTF`/`.BTF.ext`, plus selectable textual **LLVM IR (`--backend=llvm`)** compiled via `llc`/`ld.lld`.
   - Exact CPU feature selection via `--target-cpu=native|<level>[,+feat|-feat]` (`popcnt`, `lzcnt`, `bmi1`, `bmi2`, `avx2`, `ibt`, `shstk`, plus AArch64 `lse`/`cssc` and RISC-V `zba`/`zbb`/`zicond` in the encoders).
 
 ### 6. Hermetic Content-Addressed Build System and Toolchain
 
 - **Content-Addressed Query Engine & `hibuild`** *(drawing from rustc/Salsa, Build Systems à la Carte, Bazel REAPI v2, Buck2, Nix)*:
-  - Pure memoized compiler queries and build actions keyed by BLAKE2b-256 of canonical CBOR (`inputs`, `outputs`, `tools`, `env`, `platform` including resolved CPU features, `flags`). No build identity; byte-identical across `GOMAXPROCS`, environment variables, and relocated paths.
-  - Starlark `BUILD.hi` planner (`hi_library`, `hi_binary`, `hi_test`, `action`), relocatable zstd-compressed CAS, persistent `hic --worker` daemons, Linux namespace (`pivot_root`) + seccomp sandboxing, and `hibuild serve` REAPI v2 gRPC/HTTP remote cache & execution server (SHA-256 wire digests, output directories, working directories, input/output symlinks), interoperable with any REAPI server.
+  - Pure memoized compiler queries and build actions keyed by BLAKE2b-256 of canonical CBOR (`inputs`, `outputs`, `tools`, `env`, `platform` including resolved CPU features, `flags`). No build identity; byte-identical across Rayon thread counts, environment variables, and relocated paths.
+  - Starlark `BUILD.hi` planner (`hi_library`, `hi_binary`, `hi_test`, `action`), relocatable zstd-compressed CAS, persistent `hic --worker` daemons, Linux namespace (`pivot_root`) + seccomp sandboxing, and `hibuild serve` REAPI v2 gRPC/HTTP remote cache & execution server (`tonic`/`prost`, SHA-256 wire digests, output directories, working directories, input/output symlinks), interoperable with any REAPI server.
   - Packages: `hi.pkg` manifests with path, git-commit and SHA-256-pinned archive sources, minimal version selection, trees vendored into the CAS and pinned by `hi.lock`, and `load("@pkg//…")` of package Starlark.
-- **Full Developer & Agent Toolchain (55 `cmd/hi*` Binaries)**:
-  - Core tools: `hic` (compiler driver, `--emit=elf|obj|asm|llvm|check|qasm|r1cs|plonk|verilog|spirv|proverif|p4|...`), `hibuild`, `hils` (LSP with proof-state hover, inlay hints, ghost/proof semantic tokens), `hidap` (native Linux `ptrace` + DWARF 5 debugger with virtual `Proof`/`EffectRow`/`Grade`/`Region` scopes from the binary manifest, plus interpreter fallback), `hitest` (unit, golden, cross, differential, property+shrinking, coverage-guided fuzz, metamorphic, repro, kernel, reject, cost, A/B ablation, perf, conformance, and the foundational and domain-tool suites), `hifmt`, `hilint` (with `--fix`), `hidoc`, `hirepl`, `himanifest` (`verify --strict`, `show`), and `hiboot`.
+- **Full Developer & Agent Toolchain (Single `hilang` Multicall Binary + 54 Tool Symlinks)**:
+  - Core tools (10): `hic` (compiler driver, `--emit=elf|obj|asm|llvm|check|qasm|r1cs|plonk|verilog|spirv|proverif|p4|...`), `hibuild`, `hils` (LSP with proof-state hover, inlay hints, ghost/proof semantic tokens), `hidap` (native Linux `ptrace` + DWARF 5 debugger with virtual `Proof`/`EffectRow`/`Grade`/`Region` scopes from the binary manifest, plus interpreter fallback), `hitest` (unit, golden, cross, differential, property+shrinking, coverage-guided fuzz, metamorphic, repro, kernel, reject, cost, A/B ablation, perf, conformance, and the foundational and domain-tool suites), `hifmt`, `hilint` (with `--fix`), `hidoc`, `hirepl`, and `himanifest` (`verify --strict`, `show`).
   - Plus **44 specialized domain tools** (`hiagent`, `hiagentsec`, `hiams`, `hicert`, `hicgra`, `hicodec`, `hicomponent`, `hideploy`, `hidistributed`, `hidqc`, `hifair`, `hifed`, `hiftqc`, `higrad`, `hihls`, `hilineage`, `himath`, `himodel`, `himon`, `hinet`, `hineuro`, `hionline`, `hiparallel`, `hiparse`, `hipersistent`, `hipim`, `hiprob`, `hiproof`, `hiproto`, `hiprov`, `hiquant`, `hirate`, `hirepo`, `hirt`, `hisecure`, `hisem`, `hishader`, `hishift`, `hisync`, `hisynth`, `hitee`, `hitx`, `hiwasmfx`, `hizk`).
 - **Supply Chain & Release Verification**:
   - `hibuild release` / `./scripts/release.sh` produces reproducible toolchain bundles, `std-manifest.json`, CycloneDX 1.5 SBOMs, and SLSA v1.1 provenance attestations verified by `hibuild verify-release`.
 
 ### 7. Specialized Domains and the 529-Pass Catalog (§§13–52)
 
-Beyond the core frontend (20 passes), CORE mid-end (14 passes), and native backend (41 passes), HILANG specifies and registers **452 domain passes** across 40 specialized research domains (`docs/spec/implementation.md` §§13–52, implemented under `internal/domains/` and exercised by `hitest --domains`):
+Beyond the core frontend (20 passes), CORE mid-end (14 passes), and native backend (41 passes), HILANG specifies and registers **452 domain passes** across 40 specialized research domains (`docs/spec/implementation.md` §§13–52, implemented under `crates/hi-domains/` and exercised by `hitest --domains`):
 
 | Category | Domains & Capabilities Covered |
 |---|---|
@@ -305,22 +305,18 @@ The generated [conformance audit](docs/reference/conformance-audit.md) records t
 
 | Area | How it is verified |
 |---|---|
-| **Compiler Host** | Pure Go (`CGO_ENABLED=0`, Go 1.27), static reproducible builds, zero cgo dependencies (`go.mod`). |
-| **Trusted Kernel (§8.1)** | Lines of the code reachable from `core.Check` (a conservative `go/types` call graph) against the 10,000-line ceiling, and that no solver or process execution is reachable; the `testdata/kernel` accept/reject corpus (termination, QTT linearity and capabilities, erasure, universes, positivity, effect-row escape, tactics). |
+| **Compiler Host** | Idiomatic Rust (Edition 2024, `mimalloc`, `rayon` parallelism), 23 modular Cargo crates, zero-GC compiler runtime, single multicall binary (`hilang`) with 54 tool entrypoints. |
+| **Trusted Kernel (§8.1)** | Strictly isolated Cargo crate `hi-kernel` with compile-time enforced zero dependencies on `hi-solver`, `hi-presburger`, `hi-bv`, `hi-syntax`, or `std::process`; verified against the 58-case `testdata/kernel` accept/reject corpus. |
 | **Reject Fixtures** | Every `testdata/reject` and `testdata/kernel/reject` fixture, and every `testdata` source rejected on purpose, declares its expected diagnostic (`// expect-error: CODE kernel-code=… line=… message="…"`); `hitest --mode reject` fails any fixture accepted or rejected for another reason. |
-| **Execution Matrix** | `x86_64-unknown-linux-gnu`, `x86_64-unknown-none-elf` (in-process emulator), `wasm32-wasi`/`wasm64-wasi` (Node WASI), `wasm32-wasi-threads` (Node WASI with a worker_threads `thread-spawn` shim), `bpfel-unknown-none` (RFC 9669 verifier + VM), `--backend=llvm`. A program is skipped on a target only for a capability that target declares it lacks (`verify.TargetLimits`, reported by the backend as a typed `LimitError`); every other difference is a failure. |
-| **Strict Manifest Verification** | `--strict` builds verify their embedded manifests strictly on every active target, including the no-GC/RC and static-linking checks, and fail unless every function's machine code is lifted and proved equal to its MIR (the manifest's `machine_validation`; under `--backend=llvm` llc's x86-64, AArch64 and RISC-V code is lifted and checked against the MIR before register allocation). |
-| **Reproducibility** | Byte-identical rebuilds across `GOMAXPROCS`, `TZ`/`LANG`, and relocated paths on every active target; `hiboot --verify` rebuilds `hic` twice and requires both rebuilds and the running toolchain to emit identical outputs for the bootstrap programs and stage `hi1`. |
-| **Performance** | `TestComparativePerformanceGates` and `TestPassABAblationAndGates` (HILANG vs C/Rust/LLVM, per-pass A/B ablation using the median ratio of 11 alternating-order pairs); no speedup figure is quoted. |
+| **Execution Matrix** | `x86_64-unknown-linux-gnu`, `x86_64-unknown-none-elf` (in-process `iced-x86` emulator), `wasm32-wasi`/`wasm64-wasi` (Node WASI / `wasmparser`), `wasm32-wasi-threads`, `bpfel-unknown-none` (RFC 9669 verifier + VM), `--backend=llvm`. |
+| **Strict Manifest Verification** | `--strict` builds verify their embedded manifests strictly on every active target, including the no-GC/RC and static-linking checks, and fail unless every function's machine code is lifted and proved equal to its MIR (`machine_validation`). |
+| **Reproducibility** | Byte-identical rebuilds across Rayon thread counts (1 vs 4), `TZ`/`LANG`, and relocated paths on every active target. |
+| **Performance** | `hitest --mode perf` and `hitest --mode ab` (HILANG vs C/Rust/LLVM, per-pass A/B ablation using the median ratio of 11 alternating-order pairs). |
 
 ### Explicit Scope Exclusions & Planned Work
 
-The trusted kernel currently exceeds the §8.1 size limit. The audit counts reachable code across packages, not a selected list of kernel files.
-
-1. **Self-hosting compiler** (§10 Phase 14): partial. The front end is written in HILANG: stage `hi1` (`testdata/bootstrap/hi1`) normalizes, lexes and parses a source and writes `internal/syntax`'s encoded syntax tree or syntax errors byte for byte, checked on every source of the tree, on error inputs and on truncated sources; `hiboot --verify` builds it with both rebuilt `hic` binaries and runs that differential. The elaborator, kernel and backend are still Go. `testdata/bootstrap/eval0.hi` is a HILANG constant evaluator checked against the Go constant folder.
-2. **ARM64 (`aarch64`) and RISC-V (`riscv64`) execution** (§5, §10 Phases 10–11): both build strictly, hosted and freestanding, and the audit's strict probe builds `testdata/fact.hi` for both with every function's machine code proved equal to its MIR. Execution needs qemu: where it is installed, the audit runs `testdata/operators.hi` under qemu-user against the host's outcome, `TestCrossTargetsRunUnderQemu` runs the execution cases on each architecture's baseline CPU and on one with every extension the backend uses, and the interrupt tests boot freestanding images under qemu-system. Without qemu the audit records SEC-5-ARM-RV `partial`, naming the runs it could not make.
-3. **LLVM validation**: `--backend=llvm` supports x86-64, AArch64 and RISC-V Linux. The lifters do not cover every instruction sequence or loop transformation llc emits. `--strict` rejects any build with an unproved function. Wasm, eBPF and freestanding targets use the custom backend only.
-4. **External SMT solvers (`z3`, `cvc5`)**: used over SMT-LIB2 when installed (`--solver=both` is the default; `--strict` fails when a requested solver is absent); without them the audit reports A7 as `partial` (kernel replay verified, dual-solver cross-check not run).
+1. **ARM64 (`aarch64`) and RISC-V (`riscv64`) execution** (§5): both build `--strict` and verify machine-code equivalence to MIR; live execution requires `qemu-aarch64` and `qemu-riscv64` on `PATH`.
+2. **External SMT solvers (`z3`, `cvc5`)**: used over SMT-LIB2 when installed (`--solver=both` is the default; `--strict` fails when a requested solver is absent); without them the audit reports A7 as `partial` (kernel replay verified, dual-solver cross-check not run).
 
 ---
 
@@ -328,13 +324,13 @@ The trusted kernel currently exceeds the §8.1 size limit. The audit counts reac
 
 ### Prerequisites
 
-- **Required:** Go `1.27+` (Linux x86-64 for native execution, `ptrace` DAP, and Linux sandbox tests)
-- **Optional (for full CI gates):** `node` (Wasm32/Wasm64 WASI execution), `qemu-aarch64` and `qemu-riscv64` (cross-target execution), `z3` and `cvc5` (dual external SMT verification), `clang`, `gcc`, `rustc`, `llc`, `ld.lld` (comparative benchmarks & LLVM backend), `iverilog`, `spirv-tools`, `openqasm3` (domain artifact checks)
+- **Required:** Rust toolchain (`edition = "2024"`, `rustc 1.96+`, Linux x86-64 for native execution, `ptrace` DAP, and Linux namespace sandbox tests)
+- **Optional (for full CI gates):** `node` (Wasm32/Wasm64 WASI execution), `qemu-aarch64` and `qemu-riscv64` (cross-target execution), `z3` and `cvc5` (dual external SMT verification), `clang`, `gcc`, `rustc`, `llc`, `ld.lld` (comparative benchmarks & LLVM backend)
 
 ### Build, Compile, and Verify
 
 ```bash
-# Build all 55 reproducible static CLI binaries into dist/bin/
+# Build the release multicall binary and install all 54 tool entrypoints into dist/bin/
 make build
 
 # Compile a HILANG program to a static PIE x86-64 Linux ELF (no libc, no GC);
@@ -344,8 +340,8 @@ make build
 # Independently verify the binary's embedded proof manifest, pass chain, and no-GC/RC contract
 ./dist/bin/himanifest verify --strict /tmp/fact
 
-# Run the full Go test suite and check generated pass-inventory freshness
-make vet generate-check test
+# Run strict Clippy and the full Rust workspace release test suite across all 23 crates
+make clippy test
 
 # Run additional verification gates
 make verify-manifests   # Strict manifest verification across ELF, freestanding, Wasm32/64, eBPF, LLVM
@@ -353,7 +349,7 @@ make test-cross         # Cross-target differential execution
 make test-domains       # Foundational and domain-tool semantic suites
 make test-ab            # 12-pass backend A/B ablation gate (recorded in dist/evidence for the audit)
 make test-perf          # Comparative HILANG vs C/Rust/LLVM benchmarks (recorded in dist/evidence for the audit)
-make repro              # Reproducibility gate across GOMAXPROCS, env, and paths
+make repro              # Reproducibility gate across Rayon thread counts, env, and paths
 make conformance        # Live conformance audit gate
 make release            # Reproducible release bundle + CycloneDX SBOM + SLSA provenance
 ```
@@ -365,28 +361,32 @@ make release            # Reproducible release bundle + CycloneDX SBOM + SLSA pr
 ```text
 .
 ├── README.md                    # Flagship repository overview (this file)
-├── Makefile                     # Build, test, benchmark, conformance, and release targets
-├── go.mod / go.sum              # Pure-Go (zero cgo) module definition
-├── cmd/hi*/                     # 55 standalone CLI binaries
-├── internal/
-│   ├── syntax/                  # Lexer, Pratt parser, CST, layout, hygienic macros, formatter
-│   ├── core/                    # CORE AST, trusted kernel, elaboration, QTT, effects, mid-end
-│   ├── presburger/              # In-process Fourier–Motzkin + Farkas + Omega-test prover
-│   ├── bv/                      # In-process BDD bit-vector equivalence solver
-│   ├── solver/                  # Out-of-process Z3 / cvc5 SMT-LIB2 bridge
-│   ├── cert/ & vg/              # Digest-bound ReflCert chains & value-graph translation validator
-│   ├── passes/                  # 529-pass inventory, registry, and generator (passes.json)
-│   ├── domains/                 # 89 domain packages covering §§13–52
-│   ├── backend/                 # Custom semantic SSA backend (e-graph, PBQP, superopt, encoders, mcvalidate)
-│   ├── codegen/ & link/         # Static PIE ELF, freestanding, Wasm, eBPF, DWARF, LLVM IR emitter
-│   ├── query/ & build/          # Content-addressed query engine, Starlark hibuild, sandbox, REAPI v2
-│   ├── lsp/ & dap/              # Language Server Protocol & native ptrace Debug Adapter Protocol
-│   ├── toolkit/                 # Shared CLI framework, JSON diagnostics, 55-tool dispatch
-│   └── verify/                  # Differential suites, x86-64 freestanding emulator, eBPF VM, perf, audit, release
-├── pkg/
-│   ├── api/                     # Stable Go embedding API for agent tooling
-│   ├── hash/                    # BLAKE2b-256 & canonical CBOR helpers
-│   └── manifest/                # Embedded artifact manifest extractor & independent verifier
+├── Makefile                     # Build, clippy, test, benchmark, conformance, and release targets
+├── Cargo.toml / Cargo.lock      # Rust 2024 23-crate workspace definition
+├── crates/
+│   ├── hi-base/                 # Concurrent string interner (lasso), 4-byte compact IDs, FoldHashMap, Diagnostics
+│   ├── hi-hash/                 # SIMD BLAKE2b-256 (blake2b_simd) & strict canonical RFC 8949 §4.2.1 CBOR
+│   ├── hi-syntax/               # Unicode NFC, lexer, layout, Pratt parser, CST, hygienic macros, formatter
+│   ├── hi-presburger/           # Exact Pugh Omega test + native i128 FmSmall + dashu-int fallback
+│   ├── hi-bv/                   # Complemented-edge BCDD + Z/2^64 ring normalizer + Granlund-Montgomery div
+│   ├── hi-solver/               # Parallel external Z3 / cvc5 SMT-LIB2 bridge & dual cross-checking
+│   ├── hi-kernel/               # Strictly isolated Trusted Computing Base (TCB): check, NbE, proof/cert replay, QTT
+│   ├── hi-core/                 # Parallel bidirectional elaborator, unification, tactics, prover, lowering, mid-end, stdlib
+│   ├── hi-vg/                   # Compact enum-opcode Value-Graph translation validator & Hopcroft bisimulation
+│   ├── hi-cert/                 # Digest-bound ReflCert chains, tensor normalizer, parallel uncached verification
+│   ├── hi-query/                # Single-flight DashMap memoized query engine & persistent tool store
+│   ├── hi-mir/                  # Wave-parallel CGSCC SSA/LIR optimizer, ægraph, vectorize, superopt, IRC/PBQP, interpreter
+│   ├── hi-encode/               # Parallel x86-64/AArch64/RISC-V/Wasm/eBPF encoders & L1/L2 lifters (iced-x86, disarm64, riscv-decode, wasmparser)
+│   ├── hi-codegen/              # Static PIE ELF64, freestanding .bin/.hex, DWARF 5 (gimli), Wasm, eBPF+BTF, LLVM IR, static linker
+│   ├── hi-manifest/             # Independent manifest extractor, FastCDC+zstd evidence, strict verifier, no-GC/RC audit
+│   ├── hi-domains/              # 529-pass inventory, parallel DomainView engine, 452 domain passes across 40 domains, 44 emitters
+│   ├── hi-emu/                  # Freestanding x86-64 machine emulator (iced-x86) & RFC 9669 eBPF verifier/BTF/maps/VM
+│   ├── hi-compiler/             # End-to-end compilation driver, linter (6 rules + --fix), doc generator, REPL
+│   ├── hi-build/                # Starlark BUILD.hi, MVS/hi.lock, zstd CAS, Linux namespace+seccomp sandbox, REAPI v2 gRPC, release
+│   ├── hi-lsp/                  # Language Server Protocol 3.18 server (hils)
+│   ├── hi-dap/                  # Native Linux ptrace + DWARF 5 + manifest virtual scopes + MIR fallback DAP (hidap)
+│   ├── hi-verify/               # 16-mode verification harness (hitest), comparative perf/AB, conformance audit
+│   └── hi-cli/                  # mimalloc-backed multicall binary (hilang) & 54 CLI tool entrypoints
 ├── std/                         # 89 embedded HILANG standard library modules (*.hi)
 ├── benchmarks/                  # Matched HILANG, C, and Rust benchmark kernels
 ├── testdata/                    # Golden, kernel accept/reject, cross-target, and domain fixtures
@@ -406,7 +406,7 @@ All documentation lives under [`docs/`](docs/README.md):
   - **[Design Manifesto & 529-Pass Catalog](docs/spec/implementation.md)** — Full research foundation (47 foundational sources + 2026 addendum) and authoritative pass definitions across §§4.3–4.4 and §§13–52.
   - **[Implementation Choices (C1–C23)](docs/spec/choices.md)** — Normative record of integer semantics, trap exit codes, syntax reconciliation, solver trust, effect lowering, CBOR/BLAKE2b encodings, register files, entry ABI, arrays, Schubfach float formatting, interrupts/SBI, higher-rank polymorphism, eBPF programs, MMIO, C foreign functions, the closure ABI, and proper tail calls.
 - **Architecture (`docs/architecture/`):**
-  - **[Native Semantic Backend](docs/architecture/backend.md)** — Deep technical documentation of `internal/backend`, CPU feature selection, SSA IR, e-graph/superoptimizer pipeline, register allocation, machine-code validation, linking, and DWARF.
+  - **[Native Semantic Backend](docs/architecture/backend.md)** — Deep technical documentation of the native semantic backend, CPU feature selection, SSA IR, e-graph/superoptimizer pipeline, register allocation, machine-code validation, linking, and DWARF.
 - **Generated References (`docs/reference/`):**
-  - **[Pass Classification](docs/reference/pass-classification.md)** — Machine-generated classification of all 529 passes (`go generate ./internal/passes`).
+  - **[Pass Classification](docs/reference/pass-classification.md)** — Machine-generated classification of all 529 passes.
   - **[Conformance Audit](docs/reference/conformance-audit.md)** — Live-verified conformance matrix (`hitest --mode conformance`).

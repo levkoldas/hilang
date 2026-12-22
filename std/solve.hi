@@ -6,6 +6,7 @@
 /// operation by the solution it checked against every constraint) and
 /// reports the search effort (search-grade).
 module std::solve where
+  @[open] import std::bool
   @[open] import std::list
 
   /// coeff · var.
@@ -43,3 +44,95 @@ module std::solve where
     budget : Nat
 
   effect Solve { solve : Problem -> List Int }
+
+  /// Cardinality of the integer interval `[lo, hi]` (0 when `lo > hi`).
+  total fn intervalWidth (lo : Int) (hi : Int) : Nat
+    = if lo ≤ hi then hi - lo + 1 else 0
+
+  /// Whether a variable domain `[lo, hi]` contains at least one integer value.
+  total fn domainNonEmpty (d : Domain) : Bool = d.lo ≤ d.hi
+
+  /// Number of integer values in a variable's domain.
+  total fn domainSize (d : Domain) : Nat = intervalWidth d.lo d.hi
+
+  /// Whether integer `v` belongs to domain `d`.
+  total fn valueInDomain (d : Domain) (v : Int) : Bool
+    = if d.lo ≤ v then v ≤ d.hi else false
+
+  /// Whether candidate assignment `vals` matches `ds` in length and stays within every domain.
+  total fn assignmentInDomains (ds : List Domain) (vals : List Int) : Bool
+    = match ds with
+      | Nil => (match vals with | Nil => true | Cons v vs => false)
+      | Cons d drest =>
+        match vals with
+        | Nil => false
+        | Cons v vrest => if valueInDomain d v then assignmentInDomains drest vrest else false
+
+  /// Look up the value assigned to variable `name` (0 if unbound).
+  total fn lookupVarValue (ds : List Domain) (vals : List Int) (name : String) : Int
+    = match ds with
+      | Nil => 0
+      | Cons d drest =>
+        match vals with
+        | Nil => 0
+        | Cons v vrest => if string_eq d.name name then v else lookupVarValue drest vrest name
+
+  /// Extract assigned values for a list of variable names.
+  total fn lookupVarValues (ds : List Domain) (vals : List Int) (names : List String) : List Int
+    = match names with
+      | Nil => Nil
+      | Cons n rest => Cons (lookupVarValue ds vals n) (lookupVarValues ds vals rest)
+
+  /// Evaluate a linear expression `Σ coeff · var` under assignment `(ds, vals)`.
+  total fn evalLinear (ds : List Domain) (vals : List Int) (terms : List Coef) : Int
+    = match terms with
+      | Nil => 0
+      | Cons c rest => c.coeff * lookupVarValue ds vals c.var + evalLinear ds vals rest
+
+  /// Check whether `lhs` satisfies `rel` against `bound`.
+  total fn relationHolds (rel : Relation) (lhs : Int) (bound : Int) : Bool
+    = match rel with
+      | Equal => lhs = bound
+      | AtMost => lhs ≤ bound
+      | Below => lhs < bound
+      | Differ => if lhs = bound then false else true
+
+  /// Whether `x` is absent from `xs`.
+  total fn intNotInList (x : Int) (xs : List Int) : Bool
+    = match xs with
+      | Nil => true
+      | Cons y rest => if x = y then false else intNotInList x rest
+
+  /// Whether all elements of `xs` are pairwise distinct.
+  total fn allPairwiseDifferent (xs : List Int) : Bool
+    = match xs with
+      | Nil => true
+      | Cons x rest => if intNotInList x rest then allPairwiseDifferent rest else false
+
+  /// Evaluate a single constraint under assignment `(ds, vals)`.
+  total fn constraintHolds (ds : List Domain) (vals : List Int) (c : Constraint) : Bool
+    = match c with
+      | Linear terms rel bound => relationHolds rel (evalLinear ds vals terms) bound
+      | AllDifferent names => allPairwiseDifferent (lookupVarValues ds vals names)
+
+  /// Check whether every constraint in `cs` holds under assignment `(ds, vals)`.
+  total fn allConstraintsHold (ds : List Domain) (vals : List Int) (cs : List Constraint) : Bool
+    = match cs with
+      | Nil => true
+      | Cons c rest => if constraintHolds ds vals c then allConstraintsHold ds vals rest else false
+
+  /// Check whether `vals` is a complete feasible solution to problem `p`.
+  total fn isValidSolution (p : Problem) (vals : List Int) : Bool
+    = if assignmentInDomains p.domains vals then allConstraintsHold p.domains vals p.constraints else false
+
+  /// Objective value of assignment `vals` for problem `p`.
+  total fn objectiveValue (p : Problem) (vals : List Int) : Int
+    = evalLinear p.domains vals p.minimize
+
+  theorem interval_width_singleton (x : Int) : intervalWidth x x = 1 := by { unfold intervalWidth }
+  theorem interval_width_empty (lo : Int) (hi : Int) (h : {p : Prop | hi < lo}) : intervalWidth lo hi = 0 := by { unfold intervalWidth }
+  theorem eval_linear_nil (ds : List Domain) (vals : List Int) : evalLinear ds vals Nil = 0 := by { simp }
+  theorem eval_linear_append (ds : List Domain) (vals : List Int) (a : List Coef) (b : List Coef) : evalLinear ds vals (append a b) = evalLinear ds vals a + evalLinear ds vals b := by { induction a }
+  theorem relation_equal_refl (x : Int) : relationHolds Equal x x = true := by { simp }
+  theorem relation_atmost_refl (x : Int) : relationHolds AtMost x x = true := by { simp }
+  theorem all_constraints_hold_append (ds : List Domain) (vals : List Int) (a : List Constraint) (b : List Constraint) : allConstraintsHold ds vals (append a b) = andb (allConstraintsHold ds vals a) (allConstraintsHold ds vals b) := by { induction a }

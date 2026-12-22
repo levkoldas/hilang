@@ -89,3 +89,55 @@ module std::math where
   theorem lt_irrefl (x : Int) : ¬ (x < x) := by { omega }
   theorem gcd_zero_left (b : Nat) : gcd 0 b = b := by { simp }
   theorem gcd_zero_right (a : Nat) : gcd a 0 = a := by { simp }
+
+  // ---- Arithmetic and number-theory combinators ----
+
+  /// Absolute value.
+  total fn abs (x : Int) : {v : Int | v ≥ 0 ∧ (v = x ∨ v = 0 - x)} = if x ≥ 0 then x else 0 - x
+
+  /// Minimum of two integers.
+  total fn minVal (a : Int) (b : Int) : {v : Int | v ≤ a ∧ v ≤ b ∧ (v = a ∨ v = b)} = if a ≤ b then a else b
+
+  /// Maximum of two integers.
+  total fn maxVal (a : Int) (b : Int) : {v : Int | v ≥ a ∧ v ≥ b ∧ (v = a ∨ v = b)} = if a ≥ b then a else b
+
+  /// Clamp x into [lo, hi].
+  total fn clamp (lo : Int) (hi : {v : Int | v ≥ lo}) (x : Int) : {v : Int | lo ≤ v ∧ v ≤ hi}
+    = if x < lo then lo else if x > hi then hi else x
+
+  /// Least common multiple of two naturals.
+  total fn lcm (a : Nat) (b : Nat) : Nat
+    = if a = 0 then 0
+      else if b = 0 then 0
+      else (let g = gcd a b in if g = 0 then 0 else (let q = (a * b) / g in if q ≥ 0 then q else 0))
+
+  /// Whether n is even.
+  total fn even (n : Int) : Bool = n % 2 = 0
+
+  /// Whether n is odd.
+  total fn odd (n : Int) : Bool = n % 2 ≠ 0
+
+  /// Whether d divides n.
+  total fn divides (d : Int) (n : Int) : Bool = if d = 0 then n = 0 else n % d = 0
+
+  // ---- Additional arithmetic & number-theory laws ----
+
+  theorem abs_nonneg (x : Int) : abs x ≥ 0 := by { unfold abs }
+  theorem abs_neg (x : Int) : abs (0 - x) = abs x := by { unfold abs }
+  theorem abs_idemp (x : Int) : abs (abs x) = abs x := by { unfold abs }
+  theorem min_le_left (a : Int) (b : Int) : minVal a b ≤ a := by { unfold minVal }
+  theorem min_le_right (a : Int) (b : Int) : minVal a b ≤ b := by { unfold minVal }
+  theorem min_comm (a : Int) (b : Int) : minVal a b = minVal b a := by { unfold minVal }
+  theorem max_ge_left (a : Int) (b : Int) : maxVal a b ≥ a := by { unfold maxVal }
+  theorem max_ge_right (a : Int) (b : Int) : maxVal a b ≥ b := by { unfold maxVal }
+  theorem max_comm (a : Int) (b : Int) : maxVal a b = maxVal b a := by { unfold maxVal }
+  theorem min_add_max (a : Int) (b : Int) : minVal a b + maxVal a b = a + b := by { unfold minVal }
+  theorem clamp_bounds (lo : Int) (hi : {v : Int | v ≥ lo}) (x : Int) : lo ≤ clamp lo hi x ∧ clamp lo hi x ≤ hi := by { unfold clamp }
+  theorem gcd_refl (a : Nat) : gcd a a = a := by { cases a; unfold (gcd (a + 1) (a + 1)); simp }
+  theorem lcm_zero_left (b : Nat) : lcm 0 b = 0 := by { simp }
+  theorem lcm_zero_right (a : Nat) : lcm a 0 = 0 := by { simp }
+  theorem mul_nonneg_step (a : Nat) (x : Int) (h : {p : Prop | x ≥ 0}) : a * x ≥ 0 := by { induction a }
+  theorem power_succ (b : Int) (e : Nat) : power b (e + 1) = b * power b e := by { unfold (power b (e + 1)) }
+  theorem power_nonneg (b : Nat) (e : Nat) : power b e ≥ 0 := by { induction e; have (mul_nonneg_step b (power b e)) }
+  theorem power_one_base (e : Nat) : power 1 e = 1 := by { induction e }
+  theorem power_zero_succ (e : Nat) : power 0 (e + 1) = 0 := by { simp }

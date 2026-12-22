@@ -1,0 +1,18 @@
+[package]
+name = "hi-presburger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dashu-int.workspace = true
+foldhash.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

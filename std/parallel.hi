@@ -53,3 +53,80 @@ module std::parallel where
     microbatches : Nat
     reshards : List Reshard
     maxBubble : Nat
+
+  /// Total FLOPs across a list of operations.
+  total fn totalFlops (ops : List Op) : Nat
+    = match ops with
+      | Nil => 0
+      | Cons o rest => o.flops + totalFlops rest
+
+  /// Total per-microbatch activation bytes across a list of operations.
+  total fn totalActivationBytes (ops : List Op) : Nat
+    = match ops with
+      | Nil => 0
+      | Cons o rest => o.activation + totalActivationBytes rest
+
+  /// Aggregate device memory (in bytes) across a cluster.
+  total fn totalDeviceMemory (devs : List Device) : Nat
+    = match devs with
+      | Nil => 0
+      | Cons d rest => d.memory + totalDeviceMemory rest
+
+  /// Aggregate compute throughput (FLOPs per µs) across a cluster.
+  total fn totalDeviceSpeed (devs : List Device) : Nat
+    = match devs with
+      | Nil => 0
+      | Cons d rest => d.speed + totalDeviceSpeed rest
+
+  /// Aggregate link bandwidth (bytes per µs) across a topology.
+  total fn totalLinkBandwidth (links : List Link) : Nat
+    = match links with
+      | Nil => 0
+      | Cons l rest => l.bandwidth + totalLinkBandwidth rest
+
+  /// Decidable equality on tensor sharding layouts.
+  total fn shardingEq (a : Sharding) (b : Sharding) : Bool
+    = match a with
+      | Shard0 => (match b with | Shard0 => true | Shard1 => false | Replicated => false | PartialSum => false)
+      | Shard1 => (match b with | Shard0 => false | Shard1 => true | Replicated => false | PartialSum => false)
+      | Replicated => (match b with | Shard0 => false | Shard1 => false | Replicated => true | PartialSum => false)
+      | PartialSum => (match b with | Shard0 => false | Shard1 => false | Replicated => false | PartialSum => true)
+
+  /// Whether a reshard specification is a no-op (before and after layouts match).
+  total fn reshardIsNoOp (r : Reshard) : Bool = shardingEq r.before r.after
+
+  /// Count layout changes that require a collective communication step.
+  total fn nonTrivialReshards (rs : List Reshard) : Nat
+    = match rs with
+      | Nil => 0
+      | Cons r rest => (if reshardIsNoOp r then 0 else 1) + nonTrivialReshards rest
+
+  /// Lower bound on the pipeline bubble fraction (in ppm) for `stages` stages
+  /// and `microbatches` micro-batches: (p - 1) / (m + p - 1).
+  total fn pipelineBubblePpm (stages : Nat) (microbatches : Nat) : Nat
+    = if stages ≤ 1 then 0
+      else if microbatches = 0 then 1000000
+      else
+        let q = ((stages - 1) * 1000000) / (microbatches + stages - 1) in
+        if q < 0 then 0 else q
+
+  /// Whether a workload's pipeline bubble meets its `maxBubble` budget.
+  total fn bubbleWithinBudget (w : Workload) : Bool
+    = pipelineBubblePpm w.stages w.microbatches ≤ w.maxBubble
+
+  /// Activation memory required when `inFlight` micro-batches are live on a stage.
+  total fn stageActivationMemory (ops : List Op) (inFlight : Nat) : Nat
+    = totalActivationBytes ops * inFlight
+
+  /// Basic structural well-formedness check on a pipeline workload.
+  total fn workloadWellFormed (w : Workload) : Bool
+    = if w.stages ≥ 1 then
+        (if w.microbatches ≥ 1 then length w.devices ≥ w.stages else false)
+      else false
+
+  theorem total_flops_append (a : List Op) (b : List Op) : totalFlops (append a b) = totalFlops a + totalFlops b := by { induction a }
+  theorem total_activation_append (a : List Op) (b : List Op) : totalActivationBytes (append a b) = totalActivationBytes a + totalActivationBytes b := by { induction a }
+  theorem total_device_memory_append (a : List Device) (b : List Device) : totalDeviceMemory (append a b) = totalDeviceMemory a + totalDeviceMemory b := by { induction a }
+  theorem sharding_eq_refl (s : Sharding) : shardingEq s s = true := by { cases s }
+  theorem bubble_single_stage (m : Nat) : pipelineBubblePpm 1 m = 0 := by { simp }
+  theorem nontrivial_reshards_le_length (rs : List Reshard) : nonTrivialReshards rs ≤ length rs := by { induction rs }

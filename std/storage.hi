@@ -52,3 +52,88 @@ module std::storage where
     repair : RepairPlan -> Unit;
     workload : Workload -> Unit
   }
+
+  /// Number of data shards `k` of an erasure code.
+  total fn codeDataShards (c : Code) : Nat
+    = match c with
+      | ReedSolomon n k => k
+      | LocalRepair k groups globals => k
+      | AnyCode k tolerance => k
+
+  /// Total number of shards (data + parity) of an erasure code.
+  total fn codeTotalShards (c : Code) : Nat
+    = match c with
+      | ReedSolomon n k => n
+      | LocalRepair k groups globals => k + groups + globals
+      | AnyCode k tolerance => k + tolerance
+
+  /// Number of parity shards of an erasure code.
+  total fn codeParityShards (c : Code) : Nat
+    = match c with
+      | ReedSolomon n k => if k ≤ n then n - k else 0
+      | LocalRepair k groups globals => groups + globals
+      | AnyCode k tolerance => tolerance
+
+  /// Worst-case number of arbitrary shard erasures guaranteed recoverable.
+  total fn codeMaxErasures (c : Code) : Nat
+    = match c with
+      | ReedSolomon n k => if k ≤ n then n - k else 0
+      | LocalRepair k groups globals => if groups > 0 then globals + 1 else globals
+      | AnyCode k tolerance => tolerance
+
+  /// Whether an erasure code has valid GF(2⁸) parameters (`k > 0`, `n ≥ k`, `n ≤ 255`).
+  total fn codeValidParams (c : Code) : Bool
+    = let k = codeDataShards c in
+      let n = codeTotalShards c in
+      if k > 0 then (if k ≤ n then n ≤ 255 else false) else false
+
+  /// Storage overhead ratio `n / k` expressed in per mille (0 if `k = 0`).
+  total fn storageOverheadPermille (c : Code) : Nat
+    = let k = codeDataShards c in
+      let n = codeTotalShards c in
+      if k = 0 then 0
+      else
+        let q = (n * 1000) / k in
+        if q < 0 then 0 else q
+
+  /// Count how many shards in `ps` are placed on rack `rackId`.
+  total fn shardsOnRack (ps : List Placement) (rackId : Nat) : Nat
+    = match ps with
+      | Nil => 0
+      | Cons p rest => (if p.rack = rackId then 1 else 0) + shardsOnRack rest rackId
+
+  /// Maximum number of shards co-located on any single rack represented in `check`.
+  total fn maxRackLoadOver (all : List Placement) (check : List Placement) : Nat
+    = match check with
+      | Nil => 0
+      | Cons p rest =>
+        let load = shardsOnRack all p.rack in
+        let m = maxRackLoadOver all rest in
+        if load ≥ m then load else m
+
+  /// Worst-case shard count on a single rack across placement `ps`.
+  total fn maxShardsPerRack (ps : List Placement) : Nat
+    = maxRackLoadOver ps ps
+
+  /// Number of helper shards read by a repair plan.
+  total fn repairHelperCount (rp : RepairPlan) : Nat = length rp.helpers
+
+  /// Whether `target` appears in a list of shard indices.
+  total fn shardIndexIn (target : Int) (xs : List Int) : Bool
+    = match xs with
+      | Nil => false
+      | Cons x rest => if x = target then true else shardIndexIn target rest
+
+  /// Whether a repair plan excludes the lost shard from its helper list.
+  total fn repairExcludesLost (rp : RepairPlan) : Bool
+    = if shardIndexIn rp.lostShard rp.helpers then false else true
+
+  /// Sum of workload optimization weights (in per mille).
+  total fn workloadWeightsSum (w : Workload) : Nat
+    = w.reads + w.repairs + w.overhead
+
+  theorem rs_data_plus_parity (n : Nat) (k : Nat) (h : {p : Prop | k ≤ n}) : codeDataShards (ReedSolomon n k) + codeParityShards (ReedSolomon n k) = codeTotalShards (ReedSolomon n k) := by { unfold codeDataShards; unfold codeParityShards; unfold codeTotalShards }
+  theorem lrc_data_plus_parity (k : Nat) (g : Nat) (gl : Nat) : codeDataShards (LocalRepair k g gl) + codeParityShards (LocalRepair k g gl) = codeTotalShards (LocalRepair k g gl) := by { simp }
+  theorem any_data_plus_parity (k : Nat) (t : Nat) : codeDataShards (AnyCode k t) + codeParityShards (AnyCode k t) = codeTotalShards (AnyCode k t) := by { simp }
+  theorem shards_on_rack_le_total (ps : List Placement) (r : Nat) : shardsOnRack ps r ≤ length ps := by { induction ps }
+  theorem shards_on_rack_append (a : List Placement) (b : List Placement) (r : Nat) : shardsOnRack (append a b) r = shardsOnRack a r + shardsOnRack b r := by { induction a }

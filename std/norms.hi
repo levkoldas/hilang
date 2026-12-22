@@ -61,3 +61,84 @@ module std::norms where
     establish : Institution -> Unit;
     does : Act -> Unit
   }
+
+  // ---- Executable normative-institution evaluators and compliance checkers ----
+
+  /// Whether a modality forbids an action.
+  total fn modalityIsForbidden (m : Modality) : Bool
+    = match m with
+      | May => false
+      | MustNot => true
+      | Must deadline => false
+
+  /// Whether a modality imposes an obligation with a deadline.
+  total fn modalityIsObligation (m : Modality) : Bool
+    = match m with
+      | May => false
+      | MustNot => false
+      | Must deadline => true
+
+  /// Whether an act performed at `atTime` complies with modality `m`.
+  total fn modalitySatisfiedAt (m : Modality) (atTime : Nat) : Bool
+    = match m with
+      | May => true
+      | MustNot => false
+      | Must deadline => atTime ≤ deadline
+
+  /// Whether at least one agent is assigned to `roleName`.
+  total fn roleStaffed (roleName : String) (asgns : List Assignment) : Bool
+    = match asgns with
+      | Nil => false
+      | Cons a rest => if string_eq roleName a.role then true else roleStaffed roleName rest
+
+  /// Whether every mission in `ms` has at least one assigned agent.
+  total fn allMissionsStaffed (ms : List Mission) (asgns : List Assignment) : Bool
+    = match ms with
+      | Nil => true
+      | Cons m rest => if roleStaffed m.role asgns then allMissionsStaffed rest asgns else false
+
+  /// Whether every mission in an institution is staffed.
+  total fn institutionStaffed (inst : Institution) : Bool
+    = allMissionsStaffed inst.missions inst.agents
+
+  /// Whether `agentName` holds `roleName`.
+  total fn agentHasRole (agentName : String) (roleName : String) (asgns : List Assignment) : Bool
+    = match asgns with
+      | Nil => false
+      | Cons a rest => if string_eq agentName a.agent then (if string_eq roleName a.role then true else agentHasRole agentName roleName rest)
+                       else agentHasRole agentName roleName rest
+
+  /// Whether `overRole` has declared precedence over `underRole`.
+  total fn roleTakesPrecedence (overRole : String) (underRole : String) (precs : List Precedence) : Bool
+    = match precs with
+      | Nil => false
+      | Cons p rest => if string_eq overRole p.over then (if string_eq underRole p.under then true else roleTakesPrecedence overRole underRole rest)
+                       else roleTakesPrecedence overRole underRole rest
+
+  /// Whether an unfulfilled obligation for `(roleName, actionName)` has a sanction defined.
+  total fn hasSanction (roleName : String) (actionName : String) (sancs : List Sanction) : Bool
+    = match sancs with
+      | Nil => false
+      | Cons s rest => if string_eq roleName s.role then (if string_eq actionName s.action then true else hasSanction roleName actionName rest)
+                       else hasSanction roleName actionName rest
+
+  /// Number of obligation (`Must`) norms in a norm list.
+  total fn countObligations (ns : List Norm) : Nat
+    = match ns with
+      | Nil => 0
+      | Cons n rest => (if modalityIsObligation n.modality then 1 else 0) + countObligations rest
+
+  /// Number of prohibition (`MustNot`) norms in a norm list.
+  total fn countProhibitions (ns : List Norm) : Nat
+    = match ns with
+      | Nil => 0
+      | Cons n rest => (if modalityIsForbidden n.modality then 1 else 0) + countProhibitions rest
+
+  // ---- Laws ----
+
+  theorem modalitySatisfiedAt_may (t : Nat) : modalitySatisfiedAt May t = true := by { simp }
+  theorem modalitySatisfiedAt_mustNot (t : Nat) : modalitySatisfiedAt MustNot t = false := by { simp }
+  theorem modalitySatisfiedAt_deadline (d : Nat) : modalitySatisfiedAt (Must d) d = true := by { unfold modalitySatisfiedAt }
+  theorem allMissionsStaffed_nil (asgns : List Assignment) : allMissionsStaffed Nil asgns = true := by { simp }
+  theorem countObligations_le_length (ns : List Norm) : countObligations ns ≤ length ns := by { induction ns }
+  theorem countProhibitions_append (a : List Norm) (b : List Norm) : countProhibitions (append a b) = countProhibitions a + countProhibitions b := by { induction a }

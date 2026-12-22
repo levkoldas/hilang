@@ -99,3 +99,87 @@ module std::rt where
     // The tokens the channel buffers may hold in total.
     memory : Nat -> Unit
   }
+
+  /// Whether a criticality level is high-criticality (`Hi`).
+  total fn isHiCriticality (c : Criticality) : Bool
+    = match c with
+      | Lo => false
+      | Hi => true
+
+  /// A task's WCET in the selected operating mode (`hiMode = true` for HI mode).
+  total fn taskWcetInMode (t : RtTask) (hiMode : Bool) : Nat
+    = if hiMode then t.wcetHi else t.wcetLo
+
+  /// Whether a task has a constrained deadline (`deadline ≤ period`).
+  total fn taskDeadlineConstrained (t : RtTask) : Bool
+    = t.deadline ≤ t.period
+
+  /// Whether a task's HI-mode WCET is at least its LO-mode WCET.
+  total fn taskWcetMonotone (t : RtTask) : Bool
+    = t.wcetLo ≤ t.wcetHi
+
+  /// Whether a task's timing-enforcer budget covers its LO-mode WCET (0 = unenforced).
+  total fn taskBudgetSufficient (t : RtTask) : Bool
+    = if t.budget = 0 then true else t.wcetLo ≤ t.budget
+
+  /// Processor utilization of a task in per mille (`wcet * 1000 / period`, 0 if `period = 0`).
+  total fn taskUtilPermille (wcet : Nat) (period : Nat) : Nat
+    = if period = 0 then 0
+      else
+        let q = (wcet * 1000) / period in
+        if q < 0 then 0 else q
+
+  /// Total processor utilization (in per mille) of a task set in LO or HI mode.
+  total fn totalUtilPermille (tasks : List RtTask) (hiMode : Bool) : Nat
+    = match tasks with
+      | Nil => 0
+      | Cons t rest => taskUtilPermille (taskWcetInMode t hiMode) t.period + totalUtilPermille rest hiMode
+
+  /// Worst-case control-flow path cost across a task's paths (0 if no paths).
+  total fn maxPathCost (paths : List (List Int)) : Int
+    = match paths with
+      | Nil => 0
+      | Cons p rest =>
+        let c = sum p in
+        match rest with
+        | Nil => c
+        | Cons q qs => maxOf c (maxPathCost rest)
+
+  /// Whether a linear continuous signal `x(t) = init + rate * t` crosses `threshold`
+  /// within `bound` microseconds.
+  total fn crossingWithinBound (c : Crossing) : Bool
+    = let endVal = c.init + c.rate * c.bound in
+      if c.rate > 0 then endVal ≥ c.threshold
+      else if c.rate < 0 then endVal ≤ c.threshold
+      else c.init = c.threshold
+
+  /// Whether an overflow strategy guarantees zero dropped tokens.
+  total fn overflowIsLossless (o : Overflow) : Bool
+    = match o with
+      | Block => true
+      | DropOldest => false
+      | Fail => false
+
+  /// Whether an SDF channel's initial tokens fit its capacity and its overflow strategy
+  /// respects its `lossless` requirement.
+  total fn channelValid (ch : Channel) : Bool
+    = if ch.initial ≤ ch.capacity then
+        (if ch.lossless then overflowIsLossless ch.overflow else true)
+      else false
+
+  /// Total token buffer capacity summed over all SDF channels.
+  total fn totalChannelMemory (chs : List Channel) : Nat
+    = match chs with
+      | Nil => 0
+      | Cons ch rest => ch.capacity + totalChannelMemory rest
+
+  /// Effective sampling period of a derived clock given its base clock's period.
+  total fn derivedClockPeriod (c : Clock) (basePeriod : Nat) : Nat
+    = c.every * basePeriod
+
+  theorem total_channel_memory_nil : totalChannelMemory Nil = 0 := by { simp }
+  theorem total_channel_memory_append (a : List Channel) (b : List Channel) : totalChannelMemory (append a b) = totalChannelMemory a + totalChannelMemory b := by { induction a }
+  theorem total_util_append (a : List RtTask) (b : List RtTask) (hi : Bool) : totalUtilPermille (append a b) hi = totalUtilPermille a hi + totalUtilPermille b hi := by { induction a }
+  theorem block_overflow_is_lossless : overflowIsLossless Block = true := by { simp }
+  theorem drop_oldest_is_lossy : overflowIsLossless DropOldest = false := by { simp }
+  theorem derived_clock_period_zero (c : Clock) : derivedClockPeriod c 0 = 0 := by { unfold derivedClockPeriod }

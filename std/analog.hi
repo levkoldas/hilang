@@ -48,3 +48,61 @@ module std::analog where
 
   /// `hybrid m` declares the model the program runs.
   effect Analog { hybrid : Hybrid -> Unit }
+
+  // ---- Executable hybrid-model analysis helpers ----
+
+  /// Whether an interval is non-empty (lo ≤ hi).
+  total fn intervalValid (iv : Interval) : Bool = iv.lo ≤ iv.hi
+
+  /// Width of an interval (0 if inverted).
+  total fn intervalWidth (iv : Interval) : Nat = if iv.hi ≥ iv.lo then iv.hi - iv.lo else 0
+
+  /// Whether continuous state x lies inside interval iv (inclusive).
+  total fn inInterval (x : Int) (iv : Interval) : Bool = if iv.lo ≤ x then x ≤ iv.hi else false
+
+  /// Whether two intervals have no point in common.
+  total fn intervalsDisjoint (a : Interval) (b : Interval) : Bool = if a.hi < b.lo then true else b.hi < a.lo
+
+  /// Whether x belongs to at least one interval in ivs.
+  total fn inAnyInterval (x : Int) (ivs : List Interval) : Bool
+    = match ivs with
+      | Nil => false
+      | Cons iv rest => if inInterval x iv then true else inAnyInterval x rest
+
+  /// Whether x satisfies every refinement bound interval.
+  total fn allBoundsSatisfied (x : Int) (bounds : List Interval) : Bool
+    = match bounds with
+      | Nil => true
+      | Cons iv rest => if inInterval x iv then allBoundsSatisfied x rest else false
+
+  /// Whether state x satisfies all refinement bounds and avoids every unsafe set.
+  total fn stateSafe (x : Int) (m : Hybrid) : Bool
+    = if allBoundsSatisfied x m.bounds then (if inAnyInterval x m.unsafe then false else true) else false
+
+  /// Single explicit Euler step for x' = rhs(x) / 1000.
+  total fn eulerStep (rhs : Int -> Int) (x : Int) : Int = x + rhs x / 1000
+
+  /// Count of cross-domain signal crossings that lack a synchronizer.
+  total fn unsyncCrossingCount (cs : List Crossing) : Nat
+    = match cs with
+      | Nil => 0
+      | Cons c rest => (if c.src ≠ c.dst then (if c.synchronized then 0 else 1) else 0) + unsyncCrossingCount rest
+
+  /// Whether every inter-domain clock crossing passes through a synchronizer.
+  total fn allCrossingsSynchronized (cs : List Crossing) : Bool = unsyncCrossingCount cs = 0
+
+  /// Highest clock frequency (Hz) among the declared clock domains.
+  total fn maxClockHertz (cs : List Clock) : Nat
+    = match cs with
+      | Nil => 0
+      | Cons c rest => let m = maxClockHertz rest in if c.hertz ≥ m then c.hertz else m
+
+  // ---- Laws ----
+
+  theorem intervalWidth_nonneg (iv : Interval) : intervalWidth iv ≥ 0 := by { cases iv; unfold intervalWidth }
+  theorem intervalsDisjoint_symm (a : Interval) (b : Interval) : intervalsDisjoint a b = intervalsDisjoint b a := by { cases a; cases b; unfold intervalsDisjoint }
+  theorem allBoundsSatisfied_nil (x : Int) : allBoundsSatisfied x Nil = true := by { simp }
+  theorem inAnyInterval_nil (x : Int) : inAnyInterval x Nil = false := by { simp }
+  theorem unsyncCrossingCount_le_length (cs : List Crossing) : unsyncCrossingCount cs ≤ length cs := by { induction cs }
+  theorem unsyncCrossingCount_append (a : List Crossing) (b : List Crossing) : unsyncCrossingCount (append a b) = unsyncCrossingCount a + unsyncCrossingCount b := by { induction a }
+  theorem allCrossingsSynchronized_nil : allCrossingsSynchronized Nil = true := by { simp }

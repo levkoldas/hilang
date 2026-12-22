@@ -1,0 +1,37 @@
+[package]
+name = "hi-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+hex.workspace = true
+hi-base.workspace = true
+hi-build.workspace = true
+hi-cert.workspace = true
+hi-codegen.workspace = true
+hi-core.workspace = true
+hi-domains.workspace = true
+hi-encode.workspace = true
+hi-hash.workspace = true
+hi-kernel.workspace = true
+hi-manifest.workspace = true
+hi-mir.workspace = true
+hi-query.workspace = true
+hi-solver.workspace = true
+hi-syntax.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gimli.workspace = true
+hi-emu.workspace = true
+object.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

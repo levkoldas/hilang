@@ -9,3 +9,57 @@ module std::replay where
   structure Recording where
     inputs : List Int
     fails : List Int -> Bool
+
+  /// Number of recorded input events.
+  total fn recordingLength (r : Recording) : Nat = length r.inputs
+
+  /// Whether the recorded input trace reproduces the failure predicate.
+  total fn recordingReproduces (r : Recording) : Bool = r.fails r.inputs
+
+  /// Remove the event at index `idx` from a recorded trace (no-op if out of bounds).
+  total fn dropEventAt (xs : List Int) (idx : Nat) : List Int
+    = match xs with
+      | Nil => Nil
+      | Cons x rest => if idx = 0 then rest else Cons x (dropEventAt rest (idx - 1))
+
+  /// Whether dropping event `idx` from `r.inputs` still triggers `r.fails`.
+  total fn canDropEvent (r : Recording) (idx : Nat) : Bool
+    = r.fails (dropEventAt r.inputs idx)
+
+  /// Check that no event in indices `i .. i + rem - 1` can be dropped while still failing.
+  total fn noDropFailsRange (r : Recording) (i : Nat) (rem : Nat) : Bool
+    decreases rem
+    = if rem = 0 then true
+      else if canDropEvent r i then false
+      else noDropFailsRange r (i + 1) (rem - 1)
+
+  /// Whether `r` is a 1-minimal failing reproducer: it fails, and removing any single
+  /// input event causes the failure predicate to stop holding.
+  total fn isOneMinimal (r : Recording) : Bool
+    = if recordingReproduces r then noDropFailsRange r 0 (length r.inputs) else false
+
+  /// Try deleting one event at a time from index `i` for `rem` positions; return the
+  /// first strictly shorter failing trace, or `xs` if none fails.
+  total fn shrinkOnceFrom (pred : List Int -> Bool) (xs : List Int) (i : Nat) (rem : Nat) : List Int
+    decreases rem
+    = if rem = 0 then xs
+      else
+        let candidate = dropEventAt xs i in
+        if pred candidate then candidate
+        else shrinkOnceFrom pred xs (i + 1) (rem - 1)
+
+  /// Iteratively minimize a failing input trace for up to `rounds` single-event deletions.
+  total fn minimizeTrace (pred : List Int -> Bool) (xs : List Int) (rounds : Nat) : List Int
+    decreases rounds
+    = if rounds = 0 then xs
+      else minimizeTrace pred (shrinkOnceFrom pred xs 0 (length xs)) (rounds - 1)
+
+  /// Whether the prefix of the first `k` recorded inputs already triggers the failure.
+  total fn replayPrefixFails (r : Recording) (k : Nat) : Bool
+    = r.fails (take k r.inputs)
+
+  theorem drop_event_nil (idx : Nat) : dropEventAt Nil idx = Nil := by { simp }
+  theorem drop_event_zero_cons (x : Int) (xs : List Int) : dropEventAt (Cons x xs) 0 = xs := by { simp }
+  theorem drop_event_length_le (xs : List Int) (idx : Nat) : length (dropEventAt xs idx) ≤ length xs := by { induction xs idx; have (ih (idx - 1)) }
+  theorem shrink_once_zero (pred : List Int -> Bool) (xs : List Int) (i : Nat) : shrinkOnceFrom pred xs i 0 = xs := by { simp }
+  theorem minimize_trace_zero (pred : List Int -> Bool) (xs : List Int) : minimizeTrace pred xs 0 = xs := by { simp }
