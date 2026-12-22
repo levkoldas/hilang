@@ -13,6 +13,7 @@ use crate::ops::{eval_op, for_each_term_use, for_each_use, max_vreg};
 use crate::types::{Cond, Function, Inst, Opcode, Report, RuleClaim, Value};
 
 const MAX_SUPEROPT_INPUTS: usize = 4;
+const SUPEROPT_BDD_LIMIT: usize = 8192;
 
 const SUPEROPT_BIN_OPS: &[Opcode] = &[
     Opcode::Add,
@@ -208,6 +209,36 @@ fn eval_samples(expr: &hi_bv::Expr) -> [u64; 9] {
     out
 }
 
+/// Collects extra concrete witness vectors from immediates appearing in `win`
+/// (plus deterministic 64-bit pseudo-random vectors) so constant comparisons
+/// like `x == 17` or `x < 194` reject false-positive candidates in nanoseconds
+/// before invoking the BDD prover.
+fn build_witness_samples(win: &[Inst]) -> Vec<[u64; 4]> {
+    let mut out = vec![
+        [0x1357_9BDF_2468_ACE0, 0xFEDC_BA98_7654_3210, 42, 999_999],
+        [17, 13, 21, 39],
+        [127, 128, 191, 255],
+        [0x7FFF_FFFF_FFFF_FFFE, 0x8000_0000_0000_0001, 0xFFFF_FFFF, 63],
+    ];
+    let mut seen: Vec<u64> = Vec::new();
+    for inst in win {
+        for v in [inst.a, inst.b, inst.c, inst.d] {
+            if let Some(c) = v.as_imm()
+                && !seen.contains(&c)
+            {
+                seen.push(c);
+                out.push([c, c, c, c]);
+                out.push([c.wrapping_sub(1), c, c.wrapping_add(1), 0]);
+                out.push([c.wrapping_add(1), c.wrapping_sub(1), c, 1]);
+                if seen.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Searches for a strictly shorter (0-op, 1-op, or 2-op when `win_len >= 3`)
 /// sequence equivalent to `target_expr`, verified by `hi_bv::equivalent`.
 #[allow(clippy::too_many_arguments)]
@@ -216,6 +247,7 @@ fn synthesize_shorter(
     free_vals: &[Value],
     dst: Value,
     win_len: usize,
+    witnesses: &[[u64; 4]],
     next_reg: &mut u32,
     candidate_budget: usize,
     allow_andn: bool,
@@ -229,8 +261,13 @@ fn synthesize_shorter(
                  cand_insts: Vec<Inst>,
                  rep: &mut Report|
      -> Option<(Vec<Inst>, RuleClaim)> {
+        for w in witnesses {
+            if hi_bv::eval(target_expr, w) != hi_bv::eval(cand_expr, w) {
+                return None;
+            }
+        }
         let (cl, cr, _) = hi_bv::canonical(target_expr, cand_expr);
-        if let Some(rel) = hi_bv::equivalent(&cl, &cr, hi_bv::CLAIM_LIMIT) {
+        if let Some(rel) = hi_bv::equivalent(&cl, &cr, SUPEROPT_BDD_LIMIT) {
             let claim = RuleClaim::pair(rel.as_str(), hi_bv::encode(&cl), hi_bv::encode(&cr));
             rep.superopt_rewrites += 1;
             return Some((cand_insts, claim));
@@ -537,11 +574,13 @@ pub fn superoptimize_blocks_for_cpu(
                     continue;
                 }
                 if let Some((expr, free_vals)) = build_window_expr(win)
+                    && let witnesses = build_witness_samples(win)
                     && let Some((new_insts, claim)) = synthesize_shorter(
                         &expr,
                         &free_vals,
                         win[win_len - 1].dst,
                         win_len,
+                        &witnesses,
                         &mut next_reg,
                         candidate_budget,
                         allow_andn,

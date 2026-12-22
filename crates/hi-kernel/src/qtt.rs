@@ -1121,18 +1121,23 @@ pub(crate) fn memory_free(ty: Option<&Term>) -> bool {
         )
 }
 
-/// Computes the greatest fixed point of `(param_is_unique, return_is_unique)` across the module.
-pub fn compute_uniqueness(md: &ModuleData, env: &KEnv<'_>) -> UniqueTable {
-    let mut fns: DetHashMap<String, UniqueFn> = det_map();
+/// Computes the set of functions in `md` that may be called outside direct
+/// saturated calls within function bodies (entry points, exports, exposing
+/// attributes, instances, address-taken/partially-applied functions, or
+/// functions referenced in handler clauses). Theorems and lemmas are erased
+/// at runtime and never expose a function.
+pub fn exposed_functions(md: &ModuleData) -> DetHashSet<String> {
+    let mut fn_arities: DetHashMap<String, usize> = det_map();
     let mut exposed: DetHashSet<String> = det_set();
 
     for d in &md.decls {
         if d.kind != "fn" || d.body.is_none() {
             continue;
         }
-        let is_exposed = d.name == "main"
+        let is_exposed = matches!(d.name.as_str(), "main" | "hi_main" | "@main")
             || d.has_modifier("pub")
             || d.has_modifier("export")
+            || d.has_modifier("extern")
             || d.has_modifier("instance")
             || d.attributes.iter().any(|a| {
                 let name = a.split('(').next().unwrap_or(a.as_str()).trim();
@@ -1152,47 +1157,53 @@ pub fn compute_uniqueness(md: &ModuleData, env: &KEnv<'_>) -> UniqueTable {
         if is_exposed {
             exposed.insert(d.name.clone());
         }
+        fn_arities.insert(d.name.clone(), d.params.len());
+    }
+
+    // Mark functions used as values, partially applied, or referenced outside direct calls as exposed.
+    for d in &md.decls {
+        if d.kind == "theorem" || d.kind == "lemma" {
+            continue;
+        }
+        let mut locals: DetHashSet<String> = d.params.iter().map(|p| p.name.clone()).collect();
+        if let Some(b) = d.body.as_deref() {
+            if d.kind == "fn" {
+                mark_non_direct_uses(b, &fn_arities, &mut locals, &mut exposed);
+            } else {
+                mark_all_fn_refs(b, &fn_arities, &mut locals, &mut exposed);
+            }
+        }
+        for cl in &d.clauses {
+            if let Some(b) = cl.body.as_deref() {
+                let mut cl_locals = locals.clone();
+                for pat in cl.patterns.iter().flatten() {
+                    pattern_names(pat, &mut cl_locals);
+                }
+                cl_locals.insert("k".to_string());
+                mark_all_fn_refs(b, &fn_arities, &mut cl_locals, &mut exposed);
+            }
+        }
+    }
+
+    exposed
+}
+
+/// Computes the greatest fixed point of `(param_is_unique, return_is_unique)` across the module.
+pub fn compute_uniqueness(md: &ModuleData, env: &KEnv<'_>) -> UniqueTable {
+    let exposed = exposed_functions(md);
+    let mut fns: DetHashMap<String, UniqueFn> = det_map();
+
+    for d in &md.decls {
+        if d.kind != "fn" || d.body.is_none() {
+            continue;
+        }
+        let is_exposed = exposed.contains(&d.name);
         let params: Vec<bool> = d
             .params
             .iter()
             .map(|b| !is_exposed && b.mult == Mult::Linear)
             .collect();
         fns.insert(d.name.clone(), UniqueFn { params, ret: true });
-    }
-
-    // Mark functions used as values, partially applied, or referenced outside direct calls as exposed.
-    for d in &md.decls {
-        let mut mark_term = |t: &Term| {
-            mark_non_direct_uses(t, &fns, &mut exposed);
-        };
-        if let Some(b) = d.body.as_deref() {
-            if d.kind == "fn" {
-                mark_term(b);
-            } else {
-                visit_terms(b, &mut |t| {
-                    if t.kind == TermKind::Var && fns.contains_key(&t.name) {
-                        exposed.insert(t.name.clone());
-                    }
-                    true
-                });
-            }
-        }
-        for cl in &d.clauses {
-            if let Some(b) = cl.body.as_deref() {
-                visit_terms(b, &mut |t| {
-                    if t.kind == TermKind::Var && fns.contains_key(&t.name) {
-                        exposed.insert(t.name.clone());
-                    }
-                    true
-                });
-            }
-        }
-    }
-
-    for name in &exposed {
-        if let Some(uf) = fns.get_mut(name) {
-            uf.params.fill(false);
-        }
     }
 
     // Greatest fixed-point iteration until stabilization.
@@ -1245,35 +1256,92 @@ pub fn compute_uniqueness(md: &ModuleData, env: &KEnv<'_>) -> UniqueTable {
     UniqueTable { fns }
 }
 
+fn mark_all_fn_refs(
+    t: &Term,
+    fn_arities: &DetHashMap<String, usize>,
+    locals: &mut DetHashSet<String>,
+    exposed: &mut DetHashSet<String>,
+) {
+    if t.kind == TermKind::Var && !locals.contains(&t.name) && fn_arities.contains_key(&t.name) {
+        exposed.insert(t.name.clone());
+    }
+    let mut inner = locals.clone();
+    for b in &t.binds {
+        inner.insert(b.name.clone());
+    }
+    for a in &t.args {
+        mark_all_fn_refs(a, fn_arities, &mut inner, exposed);
+    }
+    for cs in &t.cases {
+        let mut arm = inner.clone();
+        if let Some(ref p) = cs.pattern {
+            pattern_names(p, &mut arm);
+        }
+        if let Some(b) = cs.body.as_deref() {
+            mark_all_fn_refs(b, fn_arities, &mut arm, exposed);
+        }
+    }
+}
+
 fn mark_non_direct_uses(
     t: &Term,
-    fns: &DetHashMap<String, UniqueFn>,
+    fn_arities: &DetHashMap<String, usize>,
+    locals: &mut DetHashSet<String>,
     exposed: &mut DetHashSet<String>,
 ) {
     match t.kind {
         TermKind::Var => {
-            if fns.contains_key(&t.name) {
+            if !locals.contains(&t.name) && fn_arities.contains_key(&t.name) {
                 exposed.insert(t.name.clone());
             }
         }
         TermKind::App if !t.args.is_empty() && t.args[0].kind == TermKind::Var => {
             let head = &t.args[0].name;
-            if let Some(uf) = fns.get(head)
-                && t.args.len() - 1 != uf.params.len()
+            if !locals.contains(head)
+                && let Some(&arity) = fn_arities.get(head)
+                && t.args.len() - 1 != arity
             {
                 exposed.insert(head.clone());
             }
             for a in &t.args[1..] {
-                mark_non_direct_uses(a, fns, exposed);
+                mark_non_direct_uses(a, fn_arities, locals, exposed);
+            }
+        }
+        TermKind::Let if t.args.len() >= 2 && !t.binds.is_empty() => {
+            mark_non_direct_uses(&t.args[0], fn_arities, locals, exposed);
+            let mut inner = locals.clone();
+            for b in &t.binds {
+                inner.insert(b.name.clone());
+            }
+            mark_non_direct_uses(&t.args[1], fn_arities, &mut inner, exposed);
+        }
+        TermKind::Match if !t.args.is_empty() => {
+            mark_non_direct_uses(&t.args[0], fn_arities, locals, exposed);
+            for cs in &t.cases {
+                let mut arm = locals.clone();
+                if let Some(ref p) = cs.pattern {
+                    pattern_names(p, &mut arm);
+                }
+                if let Some(b) = cs.body.as_deref() {
+                    mark_non_direct_uses(b, fn_arities, &mut arm, exposed);
+                }
             }
         }
         _ => {
+            let mut inner = locals.clone();
+            for b in &t.binds {
+                inner.insert(b.name.clone());
+            }
             for a in &t.args {
-                mark_non_direct_uses(a, fns, exposed);
+                mark_non_direct_uses(a, fn_arities, &mut inner, exposed);
             }
             for cs in &t.cases {
+                let mut arm = inner.clone();
+                if let Some(ref p) = cs.pattern {
+                    pattern_names(p, &mut arm);
+                }
                 if let Some(b) = cs.body.as_deref() {
-                    mark_non_direct_uses(b, fns, exposed);
+                    mark_non_direct_uses(b, fn_arities, &mut arm, exposed);
                 }
             }
         }

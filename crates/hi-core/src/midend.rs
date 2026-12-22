@@ -18,7 +18,7 @@ use hi_kernel::formula::{
     monomial_factors, mul_lin, negate_formula, parse_formula, parse_num, range_facts, split_app,
     subst_formula,
 };
-use hi_kernel::qtt::{UniqueTable, compute_uniqueness};
+use hi_kernel::qtt::{UniqueFn, UniqueTable, compute_uniqueness, exposed_functions};
 use hi_kernel::{KEnv, ReplayOnlyHooks, check_module};
 use rayon::prelude::*;
 
@@ -173,6 +173,10 @@ pub fn apply_midend_pass_raw(name: &str, mut md: ModuleData) -> (ModuleData, Mid
 
     if name == "proof-rewrite" {
         rewrite_with_laws(&mut md, &mut rep);
+    }
+
+    if name == "inplace-update" {
+        split_shared_calls(&mut md);
     }
 
     let need_uniq = matches!(name, "inplace-update" | "lifetime-place" | "atom-linearize");
@@ -650,6 +654,335 @@ fn bind_unique_pattern(
             }
         }
         _ => {}
+    }
+}
+
+const SHARED_CLONE_SUFFIX: &str = "$shared";
+
+/// Specializes functions by caller argument uniqueness: any call to a non-exposed
+/// function that passes a shared (non-unique) value to a linear parameter is
+/// redirected to a `$shared` clone so the original keeps unique linear parameters
+/// for its linear callers (e.g., `std::vec::push` / `std::hashmap::insert`).
+fn split_shared_calls(md: &mut ModuleData) {
+    let (ctor_info, ctor_names, exposed, base_uniq) = {
+        let env = KEnv::build(md, det_map(), &ReplayOnlyHooks);
+        let ut = compute_uniqueness(md, &env);
+        let ci = env.ctor_info.clone();
+        let cn: DetHashSet<String> = env.ctors.keys().cloned().collect();
+        let exp = exposed_functions(md);
+        (ci, cn, exp, ut)
+    };
+
+    let mut orig_decls: DetHashMap<String, Decl> = det_map();
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut opt_fns: DetHashMap<String, UniqueFn> = det_map();
+
+    for d in &md.decls {
+        if d.kind != "fn" || d.body.is_none() {
+            continue;
+        }
+        orig_decls.insert(d.name.clone(), d.clone());
+        fn_names.push(d.name.clone());
+        let params: Vec<bool> = if exposed.contains(&d.name) {
+            base_uniq
+                .fns
+                .get(&d.name)
+                .map(|u| u.params.clone())
+                .unwrap_or_else(|| vec![false; d.params.len()])
+        } else {
+            d.params.iter().map(|b| b.mult == Mult::Linear).collect()
+        };
+        opt_fns.insert(d.name.clone(), UniqueFn { params, ret: true });
+    }
+    fn_names.sort_unstable();
+
+    // Compute optimistic return uniqueness (shared-arg calls go to `$shared` clones).
+    loop {
+        let mut changed = false;
+        let opt_table = UniqueTable {
+            fns: opt_fns.clone(),
+        };
+        for name in &fn_names {
+            let d = &orig_decls[name];
+            let mut locals: DetHashMap<String, bool> = det_map();
+            let uf = &opt_table.fns[name];
+            for (i, b) in d.params.iter().enumerate() {
+                locals.insert(b.name.clone(), uf.params.get(i).copied().unwrap_or(false));
+            }
+            let r = is_unique_term_local(
+                d.body.as_deref().unwrap(),
+                &locals,
+                &opt_table,
+                &ctor_info,
+                &ctor_names,
+            );
+            if let Some(slot) = opt_fns.get_mut(name)
+                && slot.ret
+                && !r
+            {
+                slot.ret = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let opt = UniqueTable { fns: opt_fns };
+    let mut cloned_set: DetHashSet<String> = md.decls.iter().map(|d| d.name.clone()).collect();
+    let mut work: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut new_clones: Vec<Decl> = Vec::new();
+
+    // Redirect calls in original functions under their optimistic parameter uniqueness.
+    for d in &mut md.decls {
+        if d.kind != "fn" || d.body.is_none() {
+            continue;
+        }
+        let mut locals: DetHashMap<String, bool> = det_map();
+        if let Some(uf) = opt.fns.get(&d.name) {
+            for (i, b) in d.params.iter().enumerate() {
+                locals.insert(b.name.clone(), uf.params.get(i).copied().unwrap_or(false));
+            }
+        }
+        if let Some(body) = d.body.as_deref() {
+            let (nb, did) = redirect_shared_calls(
+                body,
+                &locals,
+                &opt,
+                &exposed,
+                &ctor_info,
+                &ctor_names,
+                &orig_decls,
+                &mut cloned_set,
+                &mut work,
+            );
+            if did {
+                d.body = Some(Box::new(nb));
+            }
+        }
+    }
+
+    // Materialize `$shared` clones and redirect their own calls under all-shared parameters.
+    while let Some(orig_name) = work.pop_front() {
+        let Some(orig) = orig_decls.get(&orig_name) else {
+            continue;
+        };
+        let mut clone_decl = orig.clone();
+        clone_decl.name = format!("{orig_name}{SHARED_CLONE_SUFFIX}");
+        let mut locals: DetHashMap<String, bool> = det_map();
+        for b in &clone_decl.params {
+            locals.insert(b.name.clone(), false);
+        }
+        if let Some(body) = clone_decl.body.as_deref() {
+            let (nb, _) = redirect_shared_calls(
+                body,
+                &locals,
+                &opt,
+                &exposed,
+                &ctor_info,
+                &ctor_names,
+                &orig_decls,
+                &mut cloned_set,
+                &mut work,
+            );
+            clone_decl.body = Some(Box::new(nb));
+        }
+        new_clones.push(clone_decl);
+    }
+
+    if !new_clones.is_empty() {
+        md.decls.extend(new_clones);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn redirect_shared_calls(
+    t: &Term,
+    locals: &DetHashMap<String, bool>,
+    opt: &UniqueTable,
+    exposed: &DetHashSet<String>,
+    ctor_info: &DetHashMap<String, CtorInfo>,
+    ctor_names: &DetHashSet<String>,
+    orig_decls: &DetHashMap<String, Decl>,
+    cloned_set: &mut DetHashSet<String>,
+    work: &mut std::collections::VecDeque<String>,
+) -> (Term, bool) {
+    match t.kind {
+        TermKind::Let if t.args.len() == 2 && !t.binds.is_empty() => {
+            let (rhs, c0) = redirect_shared_calls(
+                &t.args[0],
+                locals,
+                opt,
+                exposed,
+                ctor_info,
+                ctor_names,
+                orig_decls,
+                cloned_set,
+                work,
+            );
+            let u = t.binds[0].mult == Mult::Linear
+                && is_unique_term_local(&t.args[0], locals, opt, ctor_info, ctor_names);
+            let mut inner = locals.clone();
+            inner.insert(t.binds[0].name.clone(), u);
+            let (body, c1) = redirect_shared_calls(
+                &t.args[1],
+                &inner,
+                opt,
+                exposed,
+                ctor_info,
+                ctor_names,
+                orig_decls,
+                cloned_set,
+                work,
+            );
+            if !c0 && !c1 {
+                return (t.clone(), false);
+            }
+            let mut out = t.clone();
+            out.args = vec![rhs, body];
+            (out, true)
+        }
+        TermKind::Match if !t.args.is_empty() => {
+            let (scrut, mut changed) = redirect_shared_calls(
+                &t.args[0],
+                locals,
+                opt,
+                exposed,
+                ctor_info,
+                ctor_names,
+                orig_decls,
+                cloned_set,
+                work,
+            );
+            let scrut_u = is_unique_term_local(&t.args[0], locals, opt, ctor_info, ctor_names);
+            let mut out = t.clone();
+            out.args[0] = scrut;
+            for cs in &mut out.cases {
+                let mut inner = locals.clone();
+                if let Some(ref p) = cs.pattern {
+                    bind_unique_pattern(p, scrut_u, ctor_info, &mut inner);
+                }
+                if let Some(b) = cs.body.as_deref() {
+                    let (nb, c) = redirect_shared_calls(
+                        b,
+                        &inner,
+                        opt,
+                        exposed,
+                        ctor_info,
+                        ctor_names,
+                        orig_decls,
+                        cloned_set,
+                        work,
+                    );
+                    if c {
+                        cs.body = Some(Box::new(nb));
+                        changed = true;
+                    }
+                }
+            }
+            (out, changed)
+        }
+        TermKind::App if !t.args.is_empty() && t.args[0].kind == TermKind::Var => {
+            let mut changed = false;
+            let mut new_args = Vec::with_capacity(t.args.len());
+            new_args.push(t.args[0].clone());
+            for a in &t.args[1..] {
+                let (na, c) = redirect_shared_calls(
+                    a,
+                    locals,
+                    opt,
+                    exposed,
+                    ctor_info,
+                    ctor_names,
+                    orig_decls,
+                    cloned_set,
+                    work,
+                );
+                changed |= c;
+                new_args.push(na);
+            }
+            let head = &t.args[0].name;
+            if !locals.contains_key(head)
+                && !exposed.contains(head)
+                && !head.ends_with(SHARED_CLONE_SUFFIX)
+                && let Some(uf) = opt.fns.get(head)
+                && t.args.len() - 1 == uf.params.len()
+                && orig_decls.contains_key(head)
+            {
+                let has_shared_arg = t.args[1..].iter().enumerate().any(|(i, a)| {
+                    uf.params.get(i).copied().unwrap_or(false)
+                        && !is_unique_term_local(a, locals, opt, ctor_info, ctor_names)
+                });
+                if has_shared_arg {
+                    let cname = format!("{head}{SHARED_CLONE_SUFFIX}");
+                    if cloned_set.insert(cname.clone()) {
+                        work.push_back(head.clone());
+                    }
+                    new_args[0].name = cname;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return (t.clone(), false);
+            }
+            let mut out = t.clone();
+            out.args = new_args;
+            (out, true)
+        }
+        _ => {
+            let mut inner = locals.clone();
+            for b in &t.binds {
+                inner.insert(b.name.clone(), false);
+            }
+            let mut changed = false;
+            let mut new_args = Vec::with_capacity(t.args.len());
+            for a in &t.args {
+                let (na, c) = redirect_shared_calls(
+                    a,
+                    &inner,
+                    opt,
+                    exposed,
+                    ctor_info,
+                    ctor_names,
+                    orig_decls,
+                    cloned_set,
+                    work,
+                );
+                changed |= c;
+                new_args.push(na);
+            }
+            let mut out = t.clone();
+            out.args = new_args;
+            for cs in &mut out.cases {
+                let mut arm = inner.clone();
+                if let Some(ref p) = cs.pattern {
+                    let mut pnames = det_set();
+                    pattern_names(p, &mut pnames);
+                    for pn in pnames {
+                        arm.insert(pn, false);
+                    }
+                }
+                if let Some(b) = cs.body.as_deref() {
+                    let (nb, c) = redirect_shared_calls(
+                        b,
+                        &arm,
+                        opt,
+                        exposed,
+                        ctor_info,
+                        ctor_names,
+                        orig_decls,
+                        cloned_set,
+                        work,
+                    );
+                    if c {
+                        cs.body = Some(Box::new(nb));
+                        changed = true;
+                    }
+                }
+            }
+            (out, changed)
+        }
     }
 }
 

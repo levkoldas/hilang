@@ -28,7 +28,10 @@ use crate::postopt::{
     verify_reclaim, verify_regions, verify_size_budgets,
 };
 use crate::ranges::optimize_ranges;
-use crate::reference::{encode_build_payload, prove_against_reference, reference_module};
+use crate::reference::{
+    encode_build_inputs_b64, encode_build_payload_with_b64,
+    prove_against_reference_with_summaries, reference_module_cached,
+};
 use crate::regalloc::{
     allocate, check_allocation, encode_witness, validate_allocated_locations,
 };
@@ -100,8 +103,9 @@ pub fn lower(md: ModuleData, core_hash: Hash, opts: &Options) -> Result<(Module,
     let mut rep = Report::default();
 
     // Non-vacuous STAGE_BUILD (`reference-lowering`): rebuild syntax-directed
-    // reference module from `core_bytes` and prove each function equivalent via VG!
-    let ref_mod = reference_module(&build_inputs)?;
+    // reference module from `core_bytes` once and prove each function equivalent via VG!
+    let (ref_mod, ref_calls) = reference_module_cached(&build_inputs)?;
+    let inputs_b64 = encode_build_inputs_b64(&build_inputs);
     let build_records: Vec<PassValidation> = m
         .functions
         .par_iter()
@@ -110,9 +114,14 @@ pub fn lower(md: ModuleData, core_hash: Hash, opts: &Options) -> Result<(Module,
             let h = f.hash();
             let mut v = PassValidation::new(STAGE_BUILD, &f.name, core_hash, h);
             if let Some(ref_fn) = ref_mod.function(&f.name)
-                && prove_against_reference(ref_fn, f, &ref_mod, opts.budget.vg_node_budget)
+                && prove_against_reference_with_summaries(
+                    ref_fn,
+                    f,
+                    &ref_calls,
+                    opts.budget.vg_node_budget,
+                )
             {
-                let payload = encode_build_payload(&build_inputs, Some(&text));
+                let payload = encode_build_payload_with_b64(&inputs_b64, Some(&text));
                 v.add_claim(REL_REFERENCE, Some(payload));
             } else {
                 v.unverified = "reference-lowering: value-graph did not close".to_owned();

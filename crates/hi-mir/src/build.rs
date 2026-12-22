@@ -316,12 +316,10 @@ pub fn build_with_opts(
     let core_bytes = hi_kernel::encode_module_data(&md);
     let eg_laws = extract_eg_laws(&md);
 
-    // 1. Erase proofs, pad omitted implicit builtin type args, monomorphize,
-    //    re-run in-place uniqueness on monomorphized functions, and lower closures/handlers.
+    // 1. Erase proofs, pad omitted implicit builtin type args, monomorphize, and lower closures/handlers.
     let (mut erased, _) = hi_core::erase_proofs(md);
     pad_implicit_builtin_type_args(&mut erased);
     md = hi_core::monomorphize(erased)?;
-    let (md, _) = hi_core::apply_midend_pass_raw("inplace-update", md);
     let entry_name_pre = pick_entry(&md, target).map(|d| d.name.clone());
     let (md, closures, handlers_expanded) = lower_higher_order(md, entry_name_pre.as_deref())?;
 

@@ -533,7 +533,7 @@ impl<'a> DeclVcState<'a> {
                         arm = arm.with_formulas(&fs);
                     }
                     if is_int_type(t) {
-                        arm = arm.with_ints(&[pat.name.clone()]);
+                        arm = arm.with_ints(std::slice::from_ref(&pat.name));
                     }
                 }
                 arm
@@ -580,7 +580,7 @@ impl<'a> DeclVcState<'a> {
                             arm = arm.with_formulas(&fs);
                         }
                         if is_int_type(ft) {
-                            arm = arm.with_ints(&[fst_witness.clone()]);
+                            arm = arm.with_ints(std::slice::from_ref(&fst_witness));
                         }
                     }
                 }

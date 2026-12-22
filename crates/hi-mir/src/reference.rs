@@ -12,7 +12,7 @@
 //! rebuilds the reference module from `core_bytes`, and re-proves equivalence!
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
 use foldhash::fast::RandomState;
@@ -20,15 +20,18 @@ use hi_cert::CertError;
 use hi_hash::Hash;
 
 use crate::build::build_with_opts;
-use crate::effects::compute_call_summaries;
+use crate::effects::{CallSummaries, compute_call_summaries};
 use crate::stripmine::symbolic_prove;
 use crate::text::parse_function;
 use crate::types::{BuildInputs, Features, Function, MirError, Module, Target};
 use crate::validate::prove_value_graph;
 
-/// Process-local cache of syntax-directed reference modules keyed by
-/// `(core_hash, target, cpu_bits)`.
-static REF_MODULE_CACHE: LazyLock<DashMap<(Hash, Target, u64), Module, RandomState>> =
+type RefModuleEntry = (Arc<Module>, Arc<CallSummaries>);
+type RefModuleCache = DashMap<Hash, RefModuleEntry, RandomState>;
+
+/// Process-local cache of `(reference_module, call_summaries)` keyed by the
+/// canonical digest of `(core_bytes, target, cpu_bits, constants)`.
+static REF_MODULE_CACHE: LazyLock<RefModuleCache> =
     LazyLock::new(|| DashMap::with_hasher(RandomState::default()));
 
 /// Clears the cached reference-lowering modules.
@@ -273,19 +276,30 @@ fn lz_decompress(src: &[u8]) -> Result<Vec<u8>, MirError> {
     Ok(out)
 }
 
+/// Pre-encodes `BuildInputs` as `base64(LZ77(BuildInputs))` once per module so
+/// per-function `STAGE_BUILD` claim generation avoids repeating LZ77 compression.
+pub fn encode_build_inputs_b64(inputs: &BuildInputs) -> String {
+    let bin = encode_inputs_bin(inputs);
+    let comp = lz_compress(&bin);
+    b64_encode(&comp)
+}
+
+/// Encodes `(pre_encoded_inputs_b64, optional after_fn_text)` as a valid UTF-8 payload.
+pub fn encode_build_payload_with_b64(inputs_b64: &str, func_text: Option<&str>) -> Vec<u8> {
+    let txt = func_text.unwrap_or("");
+    let mut out = Vec::with_capacity(txt.len() + 1 + inputs_b64.len());
+    out.extend_from_slice(txt.as_bytes());
+    out.push(0);
+    out.extend_from_slice(inputs_b64.as_bytes());
+    out
+}
+
 /// Encodes `(BuildInputs, optional after_fn_text)` as a valid UTF-8 payload
 /// starting with `func_text` (so manifest/inspector tools can read the `func`
 /// header directly) followed by `\0` and base64(LZ77(`BuildInputs`)).
 pub fn encode_build_payload(inputs: &BuildInputs, func_text: Option<&str>) -> Vec<u8> {
-    let bin = encode_inputs_bin(inputs);
-    let comp = lz_compress(&bin);
-    let b64 = b64_encode(&comp);
-    let txt = func_text.unwrap_or("");
-    let mut out = Vec::with_capacity(txt.len() + 1 + b64.len());
-    out.extend_from_slice(txt.as_bytes());
-    out.push(0);
-    out.extend_from_slice(b64.as_bytes());
-    out
+    let b64 = encode_build_inputs_b64(inputs);
+    encode_build_payload_with_b64(&b64, func_text)
 }
 
 /// Decodes a payload produced by [`encode_build_payload`].
@@ -310,17 +324,14 @@ pub fn decode_build_payload(raw: &[u8]) -> Result<(BuildInputs, Option<String>),
 }
 
 /// Builds (or retrieves from cache) the syntax-directed reference MIR module
-/// corresponding to `inputs`.
-pub fn reference_module(inputs: &BuildInputs) -> Result<Module, MirError> {
-    let key = (
-        Hash::bytes(&inputs.core_bytes),
-        inputs.target,
-        inputs.cpu.bits(),
-    );
-    if inputs.constants.is_empty()
-        && let Some(cached) = REF_MODULE_CACHE.get(&key)
-    {
-        return Ok(cached.value().clone());
+/// and its precomputed call summaries corresponding to `inputs`.
+pub fn reference_module_cached(
+    inputs: &BuildInputs,
+) -> Result<(Arc<Module>, Arc<CallSummaries>), MirError> {
+    let key = Hash::bytes(&encode_inputs_bin(inputs));
+    if let Some(cached) = REF_MODULE_CACHE.get(&key) {
+        let (m, cs) = cached.value();
+        return Ok((Arc::clone(m), Arc::clone(cs)));
     }
     let md = hi_kernel::decode_module_data(&inputs.core_bytes)
         .map_err(|e| MirError::msg(format!("reference-lowering: decode CORE: {e}")))?;
@@ -339,13 +350,37 @@ pub fn reference_module(inputs: &BuildInputs) -> Result<Module, MirError> {
         freestanding,
         true,
     )?;
-    if inputs.constants.is_empty() {
-        if REF_MODULE_CACHE.len() > 32 {
-            REF_MODULE_CACHE.clear();
-        }
-        REF_MODULE_CACHE.insert(key, m.clone());
+    let cs = Arc::new(compute_call_summaries(&m));
+    let am = Arc::new(m);
+    if REF_MODULE_CACHE.len() > 64 {
+        REF_MODULE_CACHE.clear();
     }
-    Ok(m)
+    REF_MODULE_CACHE.insert(key, (Arc::clone(&am), Arc::clone(&cs)));
+    Ok((am, cs))
+}
+
+/// Builds (or retrieves from cache) the syntax-directed reference MIR module
+/// corresponding to `inputs`.
+pub fn reference_module(inputs: &BuildInputs) -> Result<Module, MirError> {
+    let (m, _) = reference_module_cached(inputs)?;
+    Ok((*m).clone())
+}
+
+/// Checks whether `built_fn` is equivalent to its syntax-directed `ref_fn` via
+/// hash equality, `hi_vg::prove`, or symbolic BV equivalence, reusing precomputed `calls`.
+pub fn prove_against_reference_with_summaries(
+    ref_fn: &Function,
+    built_fn: &Function,
+    calls: &CallSummaries,
+    budget: usize,
+) -> bool {
+    if ref_fn.hash() == built_fn.hash() {
+        return true;
+    }
+    if prove_value_graph(ref_fn, built_fn, Some(calls), budget).is_some() {
+        return true;
+    }
+    symbolic_prove(ref_fn, built_fn).is_some()
 }
 
 /// Checks whether `built_fn` is equivalent to its syntax-directed `ref_fn` via
@@ -360,10 +395,7 @@ pub fn prove_against_reference(
         return true;
     }
     let calls = compute_call_summaries(ref_mod);
-    if prove_value_graph(ref_fn, built_fn, Some(&calls), budget).is_some() {
-        return true;
-    }
-    symbolic_prove(ref_fn, built_fn).is_some()
+    prove_against_reference_with_summaries(ref_fn, built_fn, &calls, budget)
 }
 
 /// Independent, non-vacuous checker for `"reference-lowering"` (`STAGE_BUILD`) claims.
@@ -399,7 +431,8 @@ pub fn check_reference_lowering_payload(
         ));
     }
 
-    let ref_mod = reference_module(&inputs).map_err(|e| CertError::External(e.to_string()))?;
+    let (ref_mod, calls) =
+        reference_module_cached(&inputs).map_err(|e| CertError::External(e.to_string()))?;
     let ref_fn = ref_mod.function(&built.name).ok_or_else(|| {
         CertError::External(format!(
             "reference-lowering claim: function {:?} absent from reference module",
@@ -407,7 +440,7 @@ pub fn check_reference_lowering_payload(
         ))
     })?;
 
-    if prove_against_reference(ref_fn, &built, &ref_mod, hi_cert::VALUE_GRAPH_BUDGET) {
+    if prove_against_reference_with_summaries(ref_fn, &built, &calls, hi_cert::VALUE_GRAPH_BUDGET) {
         return Ok(());
     }
     Err(CertError::External(format!(
