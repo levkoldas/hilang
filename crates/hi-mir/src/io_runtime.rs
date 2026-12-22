@@ -1065,16 +1065,25 @@ fn emit_entry_formula_check(
 
 /// Registers required `.bss` buffers for I/O runtime functions and builds `name` if recognized.
 pub fn build_runtime_function(name: &str, rodata: &mut RodataPool) -> Option<Function> {
+    build_runtime_function_with(name, rodata, false)
+}
+
+/// Like [`build_runtime_function`], choosing thread-safe unbuffered locked I/O when `threaded` is true.
+pub fn build_runtime_function_with(
+    name: &str,
+    rodata: &mut RodataPool,
+    threaded: bool,
+) -> Option<Function> {
     match name {
         RT_PARSE_INT => Some(build_parse_int_runtime()),
         POW_WORKER => Some(build_pow_runtime()),
-        RT_WRITE_INT => Some(build_write_int_runtime(RT_WRITE_INT, rodata)),
-        RT_WRITE_INT_IO => Some(build_write_int_runtime(RT_WRITE_INT_IO, rodata)),
-        RT_WRITE_CHAR => Some(build_write_char_runtime(rodata)),
+        RT_WRITE_INT => Some(build_write_int_runtime_with(RT_WRITE_INT, rodata, threaded)),
+        RT_WRITE_INT_IO => Some(build_write_int_runtime_with(RT_WRITE_INT_IO, rodata, threaded)),
+        RT_WRITE_CHAR => Some(build_write_char_runtime_with(rodata, threaded)),
         RT_STR_EQ => Some(build_str_eq_runtime()),
         RT_STR_CONCAT => Some(build_str_concat_runtime()),
         RT_WRITE_ALL => Some(build_write_all_runtime()),
-        RT_OUT => Some(build_out_runtime(rodata)),
+        RT_OUT => Some(build_out_runtime_with(rodata, threaded)),
         RT_FLUSH => Some(build_flush_runtime(rodata)),
         RT_LOCK => Some(build_lock_runtime(rodata)),
         RT_UNLOCK => Some(build_unlock_runtime(rodata)),
@@ -1316,7 +1325,17 @@ pub fn build_pow_runtime() -> Function {
 /// `i64::MIN` safely by folding digits in negative space), appends `'\n'` if `newline != 0`,
 /// and writes via `Sys("write", fd, ptr, len)`.
 pub fn build_write_int_runtime(name: &str, rodata: &mut RodataPool) -> Function {
-    rodata.bss_symbol(DIGITS_BUFFER, 32);
+    build_write_int_runtime_with(name, rodata, false)
+}
+
+fn build_write_int_runtime_with(
+    name: &str,
+    rodata: &mut RodataPool,
+    threaded: bool,
+) -> Function {
+    if !threaded {
+        rodata.bss_symbol(DIGITS_BUFFER, 32);
+    }
     let mut f = Function {
         name: name.to_owned(),
         params: vec![Class::Int, Class::Int, Class::Int],
@@ -1339,12 +1358,16 @@ pub fn build_write_int_runtime(name: &str, rodata: &mut RodataPool) -> Function 
     entry.insts.push(Inst::new(Opcode::LoadParam, p_fd, Value::None, Value::Imm(0)));
     entry.insts.push(Inst::new(Opcode::LoadParam, p_val, Value::None, Value::Imm(1)));
     entry.insts.push(Inst::new(Opcode::LoadParam, p_nl, Value::None, Value::Imm(2)));
-    entry.insts.push(Inst {
-        op: Opcode::DataAddr,
-        dst: v_buf,
-        target: DIGITS_BUFFER.to_owned(),
-        ..Inst::default()
-    });
+    if threaded {
+        entry.insts.push(Inst::new(Opcode::Alloc, v_buf, Value::Imm(4), Value::None));
+    } else {
+        entry.insts.push(Inst {
+            op: Opcode::DataAddr,
+            dst: v_buf,
+            target: DIGITS_BUFFER.to_owned(),
+            ..Inst::default()
+        });
+    }
     entry.term = Term::if_branch(Cond::NZ, p_nl, Value::None, "with_nl", "no_nl");
 
     let mut with_nl = Block::new("with_nl");
@@ -1432,12 +1455,11 @@ pub fn build_write_int_runtime(name: &str, rodata: &mut RodataPool) -> Function 
     ));
     emit.insts.push(Inst::new(Opcode::Add, v_ptr, v_buf, v_start));
     emit.insts.push(Inst::new(Opcode::Sub, v_len, v_end0, v_start));
-    emit.insts.push(Inst {
-        op: Opcode::Sys,
-        target: "write".to_owned(),
-        args: SmallVec::from_slice(&[p_fd, v_ptr, v_len]),
-        ..Inst::default()
-    });
+    emit.insts.push(Inst::call(
+        Value::None,
+        RT_OUT,
+        SmallVec::from_slice(&[p_fd, v_ptr, v_len]),
+    ));
     emit.term = Term::ret(p_val);
 
     f.blocks = vec![entry, with_nl, no_nl, setup, digit_lp, sign_check, put_minus, emit];
@@ -1745,6 +1767,33 @@ pub fn build_flush_runtime(rodata: &mut RodataPool) -> Function {
 
 /// `hi%out(fd, ptr, len)` — buffers writes to fd 1 in `hi%stdout`, direct write for other fds.
 pub fn build_out_runtime(rodata: &mut RodataPool) -> Function {
+    build_out_runtime_with(rodata, false)
+}
+
+fn build_out_runtime_with(rodata: &mut RodataPool, threaded: bool) -> Function {
+    if threaded {
+        let mut f = Function {
+            name: RT_OUT.to_owned(),
+            params: vec![Class::Int, Class::Int, Class::Int],
+            result: Class::Int,
+            ..Function::default()
+        };
+        let (fd, ptr, len) = (Value::VReg(0), Value::VReg(1), Value::VReg(2));
+        let mut entry = Block::new("entry");
+        entry.insts.push(Inst::new(Opcode::LoadParam, fd, Value::None, Value::Imm(0)));
+        entry.insts.push(Inst::new(Opcode::LoadParam, ptr, Value::None, Value::Imm(1)));
+        entry.insts.push(Inst::new(Opcode::LoadParam, len, Value::None, Value::Imm(2)));
+        entry.insts.push(Inst::call(Value::None, RT_LOCK, SmallVec::new()));
+        entry.insts.push(Inst::call(
+            Value::None,
+            RT_WRITE_ALL,
+            SmallVec::from_slice(&[fd, ptr, len]),
+        ));
+        entry.insts.push(Inst::call(Value::None, RT_UNLOCK, SmallVec::new()));
+        entry.term = Term::ret(Value::Imm(0));
+        f.blocks = vec![entry];
+        return f;
+    }
     rodata.bss_symbol(STDOUT_BUFFER, 8 + STDOUT_CAPACITY);
     let mut f = Function {
         name: RT_OUT.to_owned(),
@@ -1841,7 +1890,13 @@ pub fn build_out_runtime(rodata: &mut RodataPool) -> Function {
 
 /// `hi%writeChar(fd, codepoint)`: encodes a Unicode scalar value in UTF-8 (1..4 bytes) and writes it.
 pub fn build_write_char_runtime(rodata: &mut RodataPool) -> Function {
-    rodata.bss_symbol(DIGITS_BUFFER, 32);
+    build_write_char_runtime_with(rodata, false)
+}
+
+fn build_write_char_runtime_with(rodata: &mut RodataPool, threaded: bool) -> Function {
+    if !threaded {
+        rodata.bss_symbol(DIGITS_BUFFER, 32);
+    }
     let mut f = Function {
         name: RT_WRITE_CHAR.to_owned(),
         params: vec![Class::Int, Class::Int],
@@ -1852,28 +1907,31 @@ pub fn build_write_char_runtime(rodata: &mut RodataPool) -> Function {
     let mut entry = Block::new("entry");
     entry.insts.push(Inst::new(Opcode::LoadParam, fd, Value::None, Value::Imm(0)));
     entry.insts.push(Inst::new(Opcode::LoadParam, cp, Value::None, Value::Imm(1)));
-    entry.insts.push(Inst {
-        op: Opcode::DataAddr,
-        dst: buf,
-        target: DIGITS_BUFFER.to_owned(),
-        ..Inst::default()
-    });
+    if threaded {
+        entry.insts.push(Inst::new(Opcode::Alloc, buf, Value::Imm(4), Value::None));
+    } else {
+        entry.insts.push(Inst {
+            op: Opcode::DataAddr,
+            dst: buf,
+            target: DIGITS_BUFFER.to_owned(),
+            ..Inst::default()
+        });
+    }
     entry.term = Term::if_branch(Cond::Lt, cp, Value::Imm(0x80), "utf8_1", "check_2");
 
     let mut utf8_1 = Block::new("utf8_1");
     let mut s0 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(0));
     s0.c = cp;
     utf8_1.insts.push(s0);
-    utf8_1.insts.push(Inst {
-        op: Opcode::Sys,
-        target: "write".to_owned(),
-        args: SmallVec::from_slice(&[fd, buf, Value::Imm(1)]),
-        ..Inst::default()
-    });
+    utf8_1.insts.push(Inst::call(
+        Value::None,
+        RT_OUT,
+        SmallVec::from_slice(&[fd, buf, Value::Imm(1)]),
+    ));
     utf8_1.term = Term::ret(Value::Imm(0));
 
     let mut check_2 = Block::new("check_2");
-    check_2.term = Term::if_branch(Cond::Lt, cp, Value::Imm(0x800), "utf8_2", "utf8_3");
+    check_2.term = Term::if_branch(Cond::Lt, cp, Value::Imm(0x800), "utf8_2", "check_3");
 
     let mut utf8_2 = Block::new("utf8_2");
     let (t1, b0, t2, b1) = (Value::VReg(3), Value::VReg(4), Value::VReg(5), Value::VReg(6));
@@ -1886,13 +1944,15 @@ pub fn build_write_char_runtime(rodata: &mut RodataPool) -> Function {
     let mut st1 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(1));
     st1.c = b1;
     utf8_2.insts.extend([st0, st1]);
-    utf8_2.insts.push(Inst {
-        op: Opcode::Sys,
-        target: "write".to_owned(),
-        args: SmallVec::from_slice(&[fd, buf, Value::Imm(2)]),
-        ..Inst::default()
-    });
+    utf8_2.insts.push(Inst::call(
+        Value::None,
+        RT_OUT,
+        SmallVec::from_slice(&[fd, buf, Value::Imm(2)]),
+    ));
     utf8_2.term = Term::ret(Value::Imm(0));
+
+    let mut check_3 = Block::new("check_3");
+    check_3.term = Term::if_branch(Cond::Lt, cp, Value::Imm(0x10000), "utf8_3", "utf8_4");
 
     let mut utf8_3 = Block::new("utf8_3");
     let (s12, c0, s6, m6, c1, m0, c2) = (
@@ -1913,15 +1973,45 @@ pub fn build_write_char_runtime(rodata: &mut RodataPool) -> Function {
     let mut q2 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(2));
     q2.c = c2;
     utf8_3.insts.extend([q0, q1, q2]);
-    utf8_3.insts.push(Inst {
-        op: Opcode::Sys,
-        target: "write".to_owned(),
-        args: SmallVec::from_slice(&[fd, buf, Value::Imm(3)]),
-        ..Inst::default()
-    });
+    utf8_3.insts.push(Inst::call(
+        Value::None,
+        RT_OUT,
+        SmallVec::from_slice(&[fd, buf, Value::Imm(3)]),
+    ));
     utf8_3.term = Term::ret(Value::Imm(0));
 
-    f.blocks = vec![entry, utf8_1, check_2, utf8_2, utf8_3];
+    let mut utf8_4 = Block::new("utf8_4");
+    let (u18, d0, u12, m12, d1, u6, m6b, d2, m0b, d3) = (
+        Value::VReg(14), Value::VReg(15), Value::VReg(16), Value::VReg(17), Value::VReg(18),
+        Value::VReg(19), Value::VReg(20), Value::VReg(21), Value::VReg(22), Value::VReg(23),
+    );
+    utf8_4.insts.push(Inst::new(Opcode::Sar, u18, cp, Value::Imm(18)));
+    utf8_4.insts.push(Inst::new(Opcode::Or, d0, u18, Value::Imm(0xF0)));
+    utf8_4.insts.push(Inst::new(Opcode::Sar, u12, cp, Value::Imm(12)));
+    utf8_4.insts.push(Inst::new(Opcode::And, m12, u12, Value::Imm(0x3F)));
+    utf8_4.insts.push(Inst::new(Opcode::Or, d1, m12, Value::Imm(0x80)));
+    utf8_4.insts.push(Inst::new(Opcode::Sar, u6, cp, Value::Imm(6)));
+    utf8_4.insts.push(Inst::new(Opcode::And, m6b, u6, Value::Imm(0x3F)));
+    utf8_4.insts.push(Inst::new(Opcode::Or, d2, m6b, Value::Imm(0x80)));
+    utf8_4.insts.push(Inst::new(Opcode::And, m0b, cp, Value::Imm(0x3F)));
+    utf8_4.insts.push(Inst::new(Opcode::Or, d3, m0b, Value::Imm(0x80)));
+    let mut r0 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(0));
+    r0.c = d0;
+    let mut r1 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(1));
+    r1.c = d1;
+    let mut r2 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(2));
+    r2.c = d2;
+    let mut r3 = Inst::new(Opcode::StoreByte, Value::None, buf, Value::Imm(3));
+    r3.c = d3;
+    utf8_4.insts.extend([r0, r1, r2, r3]);
+    utf8_4.insts.push(Inst::call(
+        Value::None,
+        RT_OUT,
+        SmallVec::from_slice(&[fd, buf, Value::Imm(4)]),
+    ));
+    utf8_4.term = Term::ret(Value::Imm(0));
+
+    f.blocks = vec![entry, utf8_1, check_2, utf8_2, check_3, utf8_3, utf8_4];
     f
 }
 

@@ -462,6 +462,24 @@ fn discharged_labels(
                 out.insert(l.clone());
             }
         }
+        // An effect label `E`, `E<...>`, or `state<E>` is discharged when the handler
+        // covers every operation declared by effect `E`.
+        let inner_eff = l
+            .strip_prefix("state<")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(l.as_str());
+        let eff_name = effect_base(inner_eff);
+        if let Some(ops) = env.effects.get(eff_name)
+            && !ops.is_empty()
+            && ops.iter().all(|op| {
+                clause_ops.iter().any(|c| {
+                    let (ceff, cop) = split_label(c);
+                    cop == op.name && (ceff.is_empty() || effect_base(ceff) == eff_name)
+                })
+            })
+        {
+            out.insert(l.clone());
+        }
     }
     out
 }

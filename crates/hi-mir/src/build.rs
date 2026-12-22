@@ -26,7 +26,7 @@ use crate::evacuate::{
 use crate::io_runtime::{
     POW_WORKER, RT_ARGS, RT_CLOCK, RT_ENVIRON, RT_OPEN, RT_OUT, RT_PUT, RT_READ_ALL, RT_READ_DIR,
     RT_SLEEP, RT_STAT, RT_STR_CONCAT, RT_STR_EQ, RT_UNLINK, RT_WRITE_CHAR, RT_WRITE_INT,
-    RT_WRITE_INT_IO, build_entry_wrapper_c18, build_runtime_function, entry_of,
+    RT_WRITE_INT_IO, build_entry_wrapper_c18, build_runtime_function_with, entry_of,
 };
 use crate::ops::{eval_op, is_set_op, safe_divisor};
 use crate::tensor::{MatShape, TensorGraph, TensorOp};
@@ -452,11 +452,18 @@ pub fn build_with_opts(
         lowered_workers.push(fn_mir);
     }
 
-    // Check if any lowered worker uses buffered stdout (`hi%out`), so the C18 wrapper flushes it on exit!
+    // Check if any lowered worker uses buffered stdout (`hi%out` or `hi%writeInt`/`hi%writeChar`),
+    // so the C18 wrapper flushes it on exit!
     let needs_flush = lowered_workers.iter().any(|f| {
-        f.blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| i.op == Opcode::Call && i.target == RT_OUT))
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                i.op == Opcode::Call
+                    && matches!(
+                        i.target.as_str(),
+                        RT_OUT | RT_WRITE_INT | RT_WRITE_INT_IO | RT_WRITE_CHAR
+                    )
+            })
+        })
     });
 
     if let Some(ent) = entry {
@@ -547,6 +554,12 @@ pub fn build_with_opts(
         }
     }
 
+    let has_threads = m.functions.iter().any(|f| {
+        f.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| i.op == Opcode::Spawn))
+    });
+
     // Iteratively resolve all needed `hi%*` / `__hi_pow` runtime functions (transitive dependencies like `hi%out -> hi%flush -> hi%writeAll`).
     let mut emitted_rt: DetHashSet<String> = m.functions.iter().map(|f| f.name.clone()).collect();
     loop {
@@ -572,7 +585,7 @@ pub fn build_with_opts(
         needed.dedup();
         let mut added = false;
         for rt in needed {
-            if let Some(rt_fn) = build_runtime_function(&rt, &mut layout.rodata) {
+            if let Some(rt_fn) = build_runtime_function_with(&rt, &mut layout.rodata, has_threads) {
                 emitted_rt.insert(rt);
                 m.functions.push(rt_fn);
                 added = true;
@@ -2856,19 +2869,19 @@ impl Builder {
                 b
             }
             "string_slice" if args.len() == 3 => {
-                // `string_slice(s, start, len)` -> bounds-checked substring copy.
-                let (s, start, slen) = (args[0], args[1], args[2]);
+                // `string_slice(s, lo, hi)` -> bounds-checked substring copy of `s[lo..hi]`.
+                let (s, lo, hi) = (args[0], args[1], args[2]);
                 let total = self.fresh();
                 self.emit(Opcode::Load, total, s, Value::Imm(u64::MAX));
-                self.trap_unless(Cond::Ge, start, Value::Imm(0), "slice_start");
-                self.trap_unless(Cond::Ge, slen, Value::Imm(0), "slice_len");
-                let end = self.fresh();
-                self.emit(Opcode::Add, end, start, slen);
-                self.trap_unless(Cond::Le, end, total, "slice_end");
+                self.trap_unless(Cond::Ge, lo, Value::Imm(0), "slice_lo");
+                self.trap_unless(Cond::Ge, hi, lo, "slice_ord");
+                self.trap_unless(Cond::Le, hi, total, "slice_hi");
+                let slen = self.fresh();
+                self.emit(Opcode::Sub, slen, hi, lo);
                 let dst = self.new_string(slen);
                 self.counted_loop(slen, |b, k| {
                     let src_off = b.fresh();
-                    b.emit(Opcode::Add, src_off, start, k);
+                    b.emit(Opcode::Add, src_off, lo, k);
                     let ch = b.fresh();
                     b.emit(Opcode::LoadByte, ch, s, src_off);
                     b.emit(Opcode::StoreByte, Value::None, dst, k).c = ch;
@@ -2889,19 +2902,19 @@ impl Builder {
                 dst
             }
             "string_of_bytes" if args.len() == 3 => {
-                // `string_of_bytes(byte_array, start, len)` -> bounds-checked slice packed into arena String.
-                let (arr, start, slen) = (args[0], args[1], args[2]);
+                // `string_of_bytes(byte_array, lo, hi)` -> bounds-checked slice `arr[lo..hi]` packed into arena String.
+                let (arr, lo, hi) = (args[0], args[1], args[2]);
                 let total = self.fresh();
                 self.emit(Opcode::Load, total, arr, Value::Imm(u64::MAX));
-                self.trap_unless(Cond::Ge, start, Value::Imm(0), "bytes_start");
-                self.trap_unless(Cond::Ge, slen, Value::Imm(0), "bytes_len");
-                let end = self.fresh();
-                self.emit(Opcode::Add, end, start, slen);
-                self.trap_unless(Cond::Le, end, total, "bytes_end");
+                self.trap_unless(Cond::Ge, lo, Value::Imm(0), "bytes_lo");
+                self.trap_unless(Cond::Ge, hi, lo, "bytes_ord");
+                self.trap_unless(Cond::Le, hi, total, "bytes_hi");
+                let slen = self.fresh();
+                self.emit(Opcode::Sub, slen, hi, lo);
                 let dst = self.new_string(slen);
                 self.counted_loop(slen, |b, k| {
                     let idx = b.fresh();
-                    b.emit(Opcode::Add, idx, start, k);
+                    b.emit(Opcode::Add, idx, lo, k);
                     let w = b.fresh();
                     b.emit(Opcode::Load, w, arr, idx);
                     b.emit(Opcode::StoreByte, Value::None, dst, k).c = w;

@@ -296,18 +296,44 @@ fn build_region_driver(shape: &EvacShape) -> Function {
     entry.insts.push(Inst::new(Opcode::LoadParam, v_mark, Value::None, Value::Imm(1)));
     entry.insts.push(Inst::new(Opcode::HeapMark, v_top, Value::None, Value::None));
     entry.insts.push(Inst::new(Opcode::Sub, v_bytes, v_top, v_mark));
-    entry.term = Term::if_branch(Cond::Le, v_bytes, Value::Imm(0), "empty_region", "alloc_bm");
+    entry.term = Term::if_branch(Cond::Le, v_bytes, Value::Imm(0), "empty_region", "check_chunk");
 
     let mut empty_region = Block::new("empty_region");
     empty_region.term = Term::ret(v_val);
 
+    // Verify `v_mark` is in the same contiguous arena chunk as `v_top` and that the
+    // full evacuation scratch (`bm_total + 1 + v_words`) fits without switching chunks.
+    // On chunked threaded arenas (`wasm32-wasi-threads`), `HeapReset(v_mark)` is a no-op
+    // when `v_mark < chunk_base`, so `v_probe != v_mark` safely skips cross-chunk sliding.
+    let mut check_chunk = Block::new("check_chunk");
+    let (v_w63, v_need1, v_need, v_probe_alloc, v_probe) = (
+        Value::VReg(21),
+        Value::VReg(22),
+        Value::VReg(23),
+        Value::VReg(24),
+        Value::VReg(25),
+    );
+    check_chunk.insts.push(Inst::new(Opcode::HeapReset, Value::None, v_mark, Value::None));
+    check_chunk.insts.push(Inst::new(Opcode::HeapMark, v_probe, Value::None, Value::None));
+    check_chunk.insts.push(Inst::new(Opcode::HeapReset, Value::None, v_top, Value::None));
+    check_chunk.term = Term::if_branch(Cond::Ne, v_probe, v_mark, "empty_region", "reserve_check");
+
+    let mut reserve_check = Block::new("reserve_check");
+    reserve_check.insts.push(Inst::new(Opcode::Sar, v_words, v_bytes, Value::Imm(3)));
+    reserve_check.insts.push(Inst::new(Opcode::Add, v_w63, v_words, Value::Imm(63)));
+    reserve_check.insts.push(Inst::new(Opcode::Sar, v_bm_words, v_w63, Value::Imm(6)));
+    reserve_check.insts.push(Inst::new(Opcode::Add, v_bm_total, v_bm_words, Value::Imm(1)));
+    reserve_check.insts.push(Inst::new(Opcode::Add, v_need1, v_bm_total, Value::Imm(1)));
+    reserve_check.insts.push(Inst::new(Opcode::Add, v_need, v_need1, v_words));
+    reserve_check.insts.push(Inst::new(Opcode::Alloc, v_probe_alloc, v_need, Value::None));
+    let v_probe2 = Value::VReg(26);
+    reserve_check.insts.push(Inst::new(Opcode::HeapReset, Value::None, v_mark, Value::None));
+    reserve_check.insts.push(Inst::new(Opcode::HeapMark, v_probe2, Value::None, Value::None));
+    reserve_check.term = Term::if_branch(Cond::Ne, v_probe2, v_mark, "empty_region", "alloc_bm");
+
     // Allocate forwarding bitmap: 1 bit per word -> `bm_words = ((words + 63) >> 6) + 1`, plus 1 root slot.
     let mut alloc_bm = Block::new("alloc_bm");
-    alloc_bm.insts.push(Inst::new(Opcode::Sar, v_words, v_bytes, Value::Imm(3)));
-    let v_w63 = Value::VReg(21);
-    alloc_bm.insts.push(Inst::new(Opcode::Add, v_w63, v_words, Value::Imm(63)));
-    alloc_bm.insts.push(Inst::new(Opcode::Sar, v_bm_words, v_w63, Value::Imm(6)));
-    alloc_bm.insts.push(Inst::new(Opcode::Add, v_bm_total, v_bm_words, Value::Imm(1)));
+    alloc_bm.insts.push(Inst::new(Opcode::HeapReset, Value::None, v_top, Value::None));
     alloc_bm.insts.push(Inst::new(Opcode::Alloc, v_bm, v_bm_total, Value::None));
     alloc_bm.term = Term::branch("zero_bm");
 
@@ -371,6 +397,8 @@ fn build_region_driver(shape: &EvacShape) -> Function {
     f.blocks = vec![
         entry,
         empty_region,
+        check_chunk,
+        reserve_check,
         alloc_bm,
         zero_bm,
         zero_step,
