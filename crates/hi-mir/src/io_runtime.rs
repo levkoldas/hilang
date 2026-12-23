@@ -2508,7 +2508,9 @@ pub fn build_clock_runtime() -> Function {
     f
 }
 
-/// `hi%sleep(nanos) -> Unit`: sleeps for `nanos` nanoseconds via `nanosleep(ts)`.
+/// `hi%sleep(nanos) -> Unit`: sleeps for at least `nanos` nanoseconds on
+/// `CLOCK_MONOTONIC`, retrying `nanosleep(ts)` until the monotonic deadline is
+/// reached (handles Linux `EINTR` and coarse-tick WASI `poll_oneoff` wakeups).
 pub fn build_sleep_runtime() -> Function {
     let mut f = Function {
         name: RT_SLEEP.to_owned(),
@@ -2516,19 +2518,59 @@ pub fn build_sleep_runtime() -> Function {
         result: Class::Int,
         ..Function::default()
     };
-    let (ns, ts, sec, rem) = (Value::VReg(0), Value::VReg(1), Value::VReg(2), Value::VReg(3));
+    let (
+        ns, ts, sec0, nsec0, mul0, start, deadline, rem, sec1, nsec1, sec2, nsec2, mul2, now,
+        rem_next,
+    ) = (
+        Value::VReg(0),
+        Value::VReg(1),
+        Value::VReg(2),
+        Value::VReg(3),
+        Value::VReg(4),
+        Value::VReg(5),
+        Value::VReg(6),
+        Value::VReg(7),
+        Value::VReg(8),
+        Value::VReg(9),
+        Value::VReg(10),
+        Value::VReg(11),
+        Value::VReg(12),
+        Value::VReg(13),
+        Value::VReg(14),
+    );
     let mut entry = Block::new("entry");
     entry.insts.push(Inst::new(Opcode::LoadParam, ns, Value::None, Value::Imm(0)));
-    entry.term = Term::if_branch(Cond::Le, ns, Value::Imm(0), "done", "do_sleep");
+    entry.term = Term::if_branch(Cond::Le, ns, Value::Imm(0), "done", "init");
+
+    let mut init = Block::new("init");
+    init.insts.push(Inst::new(Opcode::Alloc, ts, Value::Imm(2), Value::None));
+    init.insts.push(Inst {
+        op: Opcode::Sys,
+        target: "clock_gettime".to_owned(),
+        args: SmallVec::from_slice(&[Value::Imm(1), ts]),
+        ..Inst::default()
+    });
+    init.insts.push(Inst::new(Opcode::Load, sec0, ts, Value::Imm(0)));
+    init.insts.push(Inst::new(Opcode::Load, nsec0, ts, Value::Imm(1)));
+    init.insts.push(Inst::new(Opcode::Mul, mul0, sec0, Value::Imm(1_000_000_000)));
+    init.insts.push(Inst::new(Opcode::Add, start, mul0, nsec0));
+    init.insts.push(Inst::new(Opcode::Add, deadline, start, ns));
+    init.term = Term::branch("do_sleep");
 
     let mut do_sleep = Block::new("do_sleep");
-    do_sleep.insts.push(Inst::new(Opcode::Alloc, ts, Value::Imm(2), Value::None));
-    do_sleep.insts.push(Inst::new(Opcode::Div, sec, ns, Value::Imm(1_000_000_000)));
-    do_sleep.insts.push(Inst::new(Opcode::Mod, rem, ns, Value::Imm(1_000_000_000)));
+    do_sleep.insts.push(Inst::phi(
+        rem,
+        vec![
+            PhiArg { pred: "init".into(), value: ns },
+            PhiArg { pred: "do_sleep".into(), value: rem_next },
+        ],
+    ));
+    do_sleep.insts.push(Inst::new(Opcode::Div, sec1, rem, Value::Imm(1_000_000_000)));
+    do_sleep.insts.push(Inst::new(Opcode::Mod, nsec1, rem, Value::Imm(1_000_000_000)));
     let mut s0 = Inst::new(Opcode::Store, Value::None, ts, Value::Imm(0));
-    s0.c = sec;
+    s0.c = sec1;
     let mut s1 = Inst::new(Opcode::Store, Value::None, ts, Value::Imm(1));
-    s1.c = rem;
+    s1.c = nsec1;
     do_sleep.insts.extend([s0, s1]);
     do_sleep.insts.push(Inst {
         op: Opcode::Sys,
@@ -2536,12 +2578,23 @@ pub fn build_sleep_runtime() -> Function {
         args: SmallVec::from_slice(&[ts]),
         ..Inst::default()
     });
-    do_sleep.term = Term::branch("done");
+    do_sleep.insts.push(Inst {
+        op: Opcode::Sys,
+        target: "clock_gettime".to_owned(),
+        args: SmallVec::from_slice(&[Value::Imm(1), ts]),
+        ..Inst::default()
+    });
+    do_sleep.insts.push(Inst::new(Opcode::Load, sec2, ts, Value::Imm(0)));
+    do_sleep.insts.push(Inst::new(Opcode::Load, nsec2, ts, Value::Imm(1)));
+    do_sleep.insts.push(Inst::new(Opcode::Mul, mul2, sec2, Value::Imm(1_000_000_000)));
+    do_sleep.insts.push(Inst::new(Opcode::Add, now, mul2, nsec2));
+    do_sleep.insts.push(Inst::new(Opcode::Sub, rem_next, deadline, now));
+    do_sleep.term = Term::if_branch(Cond::Le, rem_next, Value::Imm(0), "done", "do_sleep");
 
     let mut done = Block::new("done");
     done.term = Term::ret(Value::Imm(0));
 
-    f.blocks = vec![entry, do_sleep, done];
+    f.blocks = vec![entry, init, do_sleep, done];
     f
 }
 

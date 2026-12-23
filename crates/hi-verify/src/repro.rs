@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use hi_hash::Hash;
 use parking_lot::Mutex;
 
-use crate::cross::{CROSS_TARGETS, build_failure, skip_or_fail};
+use crate::cross::{CROSS_TARGETS, build_failure, is_bpf_only_error, skip_or_fail};
 use crate::error::{Case, VerifyError};
 use crate::exec::{TempDir, host_triple};
-use crate::source::Program;
+use crate::source::{BPF_TRIPLE, Program};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -105,6 +105,7 @@ fn build_with_env_and_threads(
 ) -> Result<Vec<u8>, VerifyError> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(32 * 1024 * 1024)
         .build()
         .map_err(|e| VerifyError::msg(format!("rayon {threads}-thread pool: {e}")))?;
 
@@ -134,8 +135,14 @@ pub fn repro_case(p: &Program) -> Vec<Case> {
         Err(e) => return vec![Case::fail(name, "repro", "", e.to_string())],
     };
 
-    let first = match build_with_env_and_threads(&p, &host, 1, &[], p.path.clone()) {
-        Ok(b) => b,
+    let (target, first) = match build_with_env_and_threads(&p, &host, 1, &[], p.path.clone()) {
+        Ok(b) => (host.as_str(), b),
+        Err(e) if is_bpf_only_error(&e) => {
+            match build_with_env_and_threads(&p, BPF_TRIPLE, 1, &[], p.path.clone()) {
+                Ok(b) => (BPF_TRIPLE, b),
+                Err(be) => return skip_or_fail(name, "repro", BPF_TRIPLE, &be),
+            }
+        }
         Err(e) => return skip_or_fail(name, "repro", "", &e),
     };
 
@@ -164,7 +171,7 @@ pub fn repro_case(p: &Program) -> Vec<Case> {
 
     let mut diffs = Vec::new();
     for (vname, threads, env, path) in variants {
-        match build_with_env_and_threads(&p, &host, *threads, env, path.clone()) {
+        match build_with_env_and_threads(&p, target, *threads, env, path.clone()) {
             Err(e) => return vec![Case::fail(name, "repro", "", format!("{vname}: {e}"))],
             Ok(out) => {
                 let r = byte_identical(&first, &out);

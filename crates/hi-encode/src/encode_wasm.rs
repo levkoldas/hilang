@@ -1297,7 +1297,7 @@ fn encode_wasm_function(
     let (regs, slots, vectors, v128s) = wasm_local_layout(&func.blocks);
     let slot_base = param_offset + regs;
     let mut i64_locals = regs + slots;
-    let scratch = if vectors > 0 {
+    let scratch = if vectors > 0 || (env.threads && uses_op(func, Opcode::Join)) {
         let s = param_offset + i64_locals;
         i64_locals += 1;
         s
@@ -2244,15 +2244,16 @@ impl WasmFnEncoder<'_> {
         let task = inst.args[0];
         if self.env.threads {
             let ma = Self::mem_arg(3, 0, 0);
+            let expected = self.scratch;
             self.out.instruction(&WInst::Block(BlockType::Empty));
             self.out.instruction(&WInst::Loop(BlockType::Empty));
             self.address(task, Value::Imm(0))?;
             self.out.instruction(&WInst::I64AtomicLoad(ma));
+            self.out.instruction(&WInst::LocalTee(expected));
             self.out.instruction(&WInst::I64Eqz);
             self.out.instruction(&WInst::BrIf(1));
             self.address(task, Value::Imm(0))?;
-            self.address(task, Value::Imm(0))?;
-            self.out.instruction(&WInst::I64AtomicLoad(ma));
+            self.out.instruction(&WInst::LocalGet(expected));
             self.out.instruction(&WInst::I64Const(-1));
             self.out.instruction(&WInst::MemoryAtomicWait64(ma));
             self.out.instruction(&WInst::Drop);

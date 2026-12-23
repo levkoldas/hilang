@@ -130,6 +130,9 @@ pub fn classify_limit_error(err: &VerifyError) -> Option<Capability> {
         return Some(Capability::LargeFrames);
     }
     if msg.contains("ebpf") || msg.contains("bpf") {
+        if msg.contains("argv") {
+            return Some(Capability::Argv);
+        }
         if msg.contains("recursion") || msg.contains("recursive") {
             return Some(Capability::Recursion);
         }

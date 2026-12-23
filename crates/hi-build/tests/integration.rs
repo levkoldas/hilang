@@ -1914,25 +1914,49 @@ fn test_worker_pool_parallel_checkout_crash_recovery_and_timeout() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Parallel checkout: 3 concurrent threads compile in parallel (distinct PIDs)
-    //    and complete faster than sequential execution.
+    //    and overlap in flight (each worker waits at a filesystem rendezvous until at
+    //    least 2 distinct workers are simultaneously active; serial execution would
+    //    never observe overlap and would fail the assertion).
+    let barrier_dir = tmp.path().join("barrier");
+    fs::create_dir_all(&barrier_dir).unwrap();
     let slow_script = tmp.path().join("slow-worker");
     fs::write(
         &slow_script,
-        r#"#!/usr/bin/env python3
+        format!(
+            r#"#!/usr/bin/env python3
 import base64, json, os, struct, sys, time
-pid = str(os.getpid()).encode()
+pid = str(os.getpid())
+barrier = {barrier:?}
 while True:
     hdr = sys.stdin.buffer.read(4)
     if not hdr:
         break
     (n,) = struct.unpack(">I", hdr)
     req = json.loads(sys.stdin.buffer.read(n))
-    time.sleep(0.15)
-    resp = {"output": base64.b64encode(pid).decode(), "solvers": ["kernel"]}
+    marker = os.path.join(barrier, pid)
+    with open(marker, "w") as f:
+        f.write(pid)
+    try:
+        deadline = time.monotonic() + 2.0
+        peak = 1
+        while time.monotonic() < deadline:
+            peak = max(peak, len(os.listdir(barrier)))
+            if peak >= 2:
+                time.sleep(0.05)
+                break
+            time.sleep(0.01)
+    finally:
+        try:
+            os.remove(marker)
+        except FileNotFoundError:
+            pass
+    resp = {{"output": base64.b64encode(f"{{pid}}:{{peak}}".encode()).decode(), "solvers": ["kernel"]}}
     payload = json.dumps(resp).encode()
     sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
     sys.stdout.buffer.flush()
 "#,
+            barrier = barrier_dir.to_string_lossy(),
+        ),
     )
     .unwrap();
     fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1949,7 +1973,6 @@ while True:
         ..WorkerRequest::default()
     };
 
-    let t0 = Instant::now();
     let handles: Vec<_> = (0..3)
         .map(|_| {
             let p = Arc::clone(&pool);
@@ -1962,15 +1985,21 @@ while True:
             })
         })
         .collect();
-    let pids: BTreeSet<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let elapsed = t0.elapsed();
+    let results: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let mut pids = BTreeSet::new();
+    let mut max_concurrent = 0usize;
+    for r in &results {
+        let (pid, peak) = r.split_once(':').unwrap();
+        pids.insert(pid.to_string());
+        max_concurrent = max_concurrent.max(peak.parse::<usize>().unwrap());
+    }
     assert!(
         pids.len() >= 2,
         "expected parallel worker PIDs, got {pids:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(420),
-        "3x150ms parallel requests should not serialize (took {elapsed:?})"
+        max_concurrent >= 2,
+        "expected >=2 workers simultaneously in flight, got {results:?}"
     );
     pool.stop_all().unwrap();
 
